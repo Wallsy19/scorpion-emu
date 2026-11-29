@@ -6,6 +6,58 @@ handful of fixes and settings on top, put together over a few days in late
 November 2026 and kept level with that project. No files of the title are part
 of it, and none are shared: you need your own dump of a copy you own.
 
+## State, and testers wanted (2026-11-29)
+
+**We need testers. Any and all help is welcome**: other cards (above all
+other NVIDIA cards with 6-12 GB), other CPUs, longer sessions, and reports of
+what draws wrong where. Open an issue with your card, CPU, RAM, the scene, the
+fps line from the top-left corner and the F1 "WHAT LIMITS FPS" box, and the
+log from `logs\` if something broke.
+
+**Where it stands:** boots, menus, open world and missions are playable
+(on foot, driving, gunfights). On the RTX 2060 6 GB below, after the latest
+upstream merge: **8.5-10 real fps, 17-20 shown** with FSR 3 frame generation in
+town (8,000-9,000 draws a frame), up to ~15 / ~30 looking at open country.
+
+- **The limit looks like the emulator's single submitting thread**, about
+  90-100 ms a frame: a 1920x1080 output with DLSS Ultra Performance took the
+  card from ~90% to 75% busy and the frame rate did not move (8.3 against 8.5
+  real fps). F1's box says "GPU fully busy" (97 of 98 ms); the two counts
+  disagree and that is not settled yet. About half of that thread's time is refreshing the card's
+  copies of title buffers (~8,000 refreshes a frame, ~80% of them with
+  nothing new). That is what is being worked on now.
+- The card was overclocked (+100 core, +215 memory) after a repaste: 63-69 C
+  instead of 86-87 C, and no fps change, for the same reason.
+
+**Fixes and additions in this fork since the first release**
+
+- **F4 cheat list**: F4 opens a box (styled like F1) that lists the codes in
+  `cheats.txt` in the emulator's home folder (one per line:
+  `name | what it does | d-pad sequence | unlock`, `## headings`); Enter
+  has the stand-in pad enter the chosen code on the phone. The codes only work
+  once the title has unlocked them. No list is shipped: bring your own.
+- **Pad macros**: button sequences pressed on the stand-in pad, stepped by
+  title frames (`VICTORY_PAD_MACRO_FRAMES`, default 6), from F4 or a
+  `pad-macro.txt` in the home folder (`hold <buttons>` / `release` lines).
+- **No shader preload after every rebuild**: the first-start preload is keyed
+  by the shader translator's fingerprint and the exe's folder, not the exe's
+  bytes, so a rebuild that leaves the translator alone starts in seconds.
+- **Texture defaults restored after the upstream merge** (catch-up 0, 16 ms
+  staging, slot eviction off): 140 ms preparing a frame instead of 185-190,
+  with the merge's NaN scrub kept (it fixes black roads).
+- **Sound no longer breaks up with frame generation**: the XMA decoder thread
+  runs in Windows' "Pro Audio" class at the highest priority.
+- **About 25 ms a frame faster in busy views** with
+  `VICTORY_CARD_BUFFERS_MIN_KB=64`.
+- **Correction:** `VICTORY_SEND_CHANGED=1` did stop the neon green vehicles,
+  but it cost ~110 ms a frame (4 against 8 fps), so it is off. The green
+  vehicles can come back until a cheaper fix exists.
+
+**Known issues:** some vehicles/boats now and then neon green (above);
+character arms that flicker between black and normal; an odd house drawn
+black; interiors at night very dark (lamps glow but light little); one
+freeze (presenting stopped, no error) in ~1 hour of tests tonight.
+
 ## Latest release plays at
 
 Measured 2026-11-29 on the PC listed under [The PC it is measured on](#the-pc-it-is-measured-on),
