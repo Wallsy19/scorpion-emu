@@ -35,6 +35,39 @@ Each row is frame-time samples over 1-3 minutes.
   the driver builds each pipeline the first time it sees it. The shader
   preload (below) builds them ahead of time.
 
+## Since merging upstream (2026-11-29)
+
+All of VIctory-NVIDIA's changes up to 2026-11-29 are merged in (459 commits),
+among them shader translator fixes for wave64 programs no other form lowered
+on 32-lane cards, the tree instance culling, byte and halfword constant buffer
+loads, a shared lock in the copy path, a cap on how long a frame waits for its
+compute pipelines, and the "WHAT LIMITS FPS" box at the top of F1 (F2).
+
+**Found so far**
+
+- **The first start of the merged build is slow: 5 real fps (10 shown), 202 ms
+  a frame**, against ~100 ms on the build before in the same kind of view.
+  The translator changed, so every shader is translated again as the title
+  meets it (4,330 in the first minutes), and the driver builds each pipeline
+  again. The emulator's submitting thread then works ~185-190 ms a frame
+  (~110-120 before) and the card stands idle ~55-65 ms a frame behind it.
+- So the shader preload matters after every update: it translates every
+  shader up front in a few minutes, then builds the pipelines.
+
+**Next**
+
+1. Run the preload, then measure the merged build in the same scenes as the
+   table above, against the same frame-time-to-draws fit.
+2. Check whether the three compute shaders that did not translate before now
+   do, and whether that brings the light back to interiors at night.
+3. Read F1's "WHAT LIMITS FPS" and the emulator's own frame-rate log in busy
+   views, then work on the largest cost found. Candidates from the last
+   profiles: the refreshes of the title's memory before each submission
+   (35-50 ms a frame on the submitting thread), asking Windows which pages
+   were written, and the card waiting for the submitting thread.
+4. Keep measuring each change in a fixed scene, and keep only what is faster
+   with the picture unchanged.
+
 ## What your card runs
 
 | Card | Upscaling | Frame generation |
