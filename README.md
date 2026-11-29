@@ -3,8 +3,8 @@
 An Xbox Series emulator build for NVIDIA cards, tuned and fixed for an RTX 2060.
 It is [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) with a
 handful of fixes and settings on top, put together over a few days in late
-November 2026 and kept level with that project. Personal use only. The title's
-files are not part of it: you need your own dump.
+November 2026 and kept level with that project. No files of the title are part
+of it, and none are shared: you need your own dump of a copy you own.
 
 ## Latest release plays at
 
@@ -177,27 +177,75 @@ Over a few days, by measuring rather than guessing:
 
 ## Credits
 
-This fork is a thin layer over other people's work.
+This fork is a thin layer over a tree of other people's work. Almost all of
+the code is theirs.
 
-- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**
-  and everyone it credits: the whole emulator on NVIDIA (the shader
-  translator, the Direct3D 12 layer, DLSS and FSR 3 frame generation, the F1
-  menu, the shader preload, the relay and late wait that keep the card busy).
-  Also the switch that fixes the green vehicles (`VICTORY_SEND_CHANGED`), the
-  up-copy check that found them, and the A/B tester, timeline and GPU timing
-  behind every measurement here.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
-  the descriptor sync and lock changes VIctory-NVIDIA carries, A/B tested here.
-- **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**:
-  the submission line and write handling VIctory-NVIDIA builds on.
-- **NVIDIA** (DLSS, Streamline), **AMD** (FidelityFX FSR 3 frame generation),
-  **Microsoft** (the Direct3D 12 Agility SDK, PIX, the Windows Performance
-  Toolkit).
+**The project this fork is built on**
+
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**:
+  the whole emulator on NVIDIA (the shader translator, the Direct3D 12 layer,
+  DLSS and FSR 3 frame generation, the F1 menu, the shader preload, the relay
+  and late wait that keep the card busy). Also the switch that fixes the green
+  vehicles here (`VICTORY_SEND_CHANGED`), the up-copy check that found them,
+  and the A/B tester, timeline and GPU timing behind every measurement in this
+  README. Its full history and authorship are in that repository.
+
+**What VIctory-NVIDIA is built on, as its own credits name them**
+
+- **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by readmet3xt-lab:
+  VIctory-NVIDIA's base since 2026-11-26 (see also
+  [docs/README-foxhound.md](docs/README-foxhound.md)).
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
+  contributors: the loader, the runtime services, the Direct3D 12 back end and
+  the shader recompiler.
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**,
+  **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**
+  (among others, the submission line),
+  **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)**,
+  **[DexNom/VIctory](https://github.com/DexNom/VIctory)**,
+  **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**
+  (the descriptor sync and lock changes, A/B tested here), and the others
+  foxhound's README names.
+- Everyone who sent pull requests to VIctory-NVIDIA, and the testers it
+  thanks, including [DueTonight](https://github.com/DueTonight) and
+  [mikan123pro](https://github.com/mikan123pro) for save sharing.
+
+**Other companies' parts and the tools used**
+
+- **NVIDIA**: DLSS, Streamline and Reflex, loaded at run time from NVIDIA's
+  own files (not part of this repository).
+- **AMD**: FidelityFX FSR 3 frame generation, loaded at run time from AMD's
+  own files (not part of this repository).
+- **Microsoft**: the Direct3D 12 Agility SDK (fetched at run time, not part of
+  this repository), PIX and the Windows Performance Toolkit.
 - Measured with **[samply](https://github.com/mstange/samply)**,
   **[PresentMon](https://github.com/GameTechDev/PresentMon)** and **LLVM**'s
-  symbolizer.
+  symbolizer. Much of this fork's code and testing was done with
+  [Claude Code](https://claude.com/claude-code).
+
+## Changes from VIctory-NVIDIA
+
+This is a modified version of VIctory-NVIDIA (GPL-3.0-or-later, section 5).
+Modified in November 2026:
+
+| File | Change |
+| --- | --- |
+| `crates/victory-hle/src/modules/audio.rs` | The XMA decoder thread in Windows' "Pro Audio" class at the highest priority (`VICTORY_AUDIO_PRIORITY`) |
+| `crates/victory-gpu/src/shadow.rs` | `VICTORY_EXACT_MERGE`, a diagnostic switch for merges under shader writes |
+| `crates/victory-gpu/src/host.rs` | Optional PIX frame capture (`VICTORY_PIX`, F11), named queues, a settle count in the frame-rate log |
+| `crates/victory-hle/src/modules/gameinput.rs` | Input handling: an extra stand-in pad and key (upstream's own takes over when it is on) |
+| `crates/victory-hle/src/modules/lifecycle.rs` | The title's window tracked and kept in front while it starts |
+| `PLAY_SCORPION.cmd` | New: starts the title with this fork's settings |
+| `README.md` | Rewritten for this fork |
+
+The settings this fork recommends (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
+`VICTORY_SEND_CHANGED=1` and the others in the table above) are switches
+VIctory-NVIDIA already has.
 
 ## License
 
-GPL-3.0-or-later, as VIctory-NVIDIA. See [LICENSE](LICENSE); the one file it
-does not cover is named in [docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later, as VIctory-NVIDIA and the projects it is built on. See
+[LICENSE](LICENSE); the one file it does not cover is named in
+[docs/asset-policy.md](docs/asset-policy.md). The copyright notices of the
+original authors are kept in the source. The complete source of this version
+is this repository.
