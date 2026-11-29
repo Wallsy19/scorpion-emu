@@ -73,8 +73,22 @@ compute pipelines, and the "WHAT LIMITS FPS" box at the top of F1 (F2).
   `TEXTURE_POOL=0`, `WINDOW_KB=64`, `WINDOW_TAILS=1`, `TEXTURE_ROOM_PERCENT=90`,
   `PIPELINE_LOWEST=0`, `SLOT_EVICT=1`), all together: 10.7 real fps, 21.4 shown,
   outdoors (about 6 and 12 before), but grass, bushes and some trees drew
-  white (their textures never arrived). Being split to keep the speed without
-  the white: first the four that do not touch textures, then the three that do.
+  white (their textures never arrived). The four that do not touch textures
+  on their own (`CARD_ROOM_FOR_TARGETS_MB`, `WINDOW_KB`, `WINDOW_TAILS`,
+  `PIPELINE_LOWEST`) doubled the submitting thread's work (312 against 158 ms
+  a frame, 3 fps): not used.
+- **Why the merged build was slower than the one before it:** upstream's
+  merge raised three texture defaults: `VICTORY_TEXTURE_CATCHUP` 0 -> 1,
+  `VICTORY_TEXTURE_STAGE_MS` 16 -> 24 and `VICTORY_SLOT_EVICT` on. Set back
+  (now the defaults here), the submitting thread works 140 ms a frame instead
+  of 185-190, 10 real fps (20 shown) at ~7,000 draws, and the picture keeps
+  the merge's fixes: `VICTORY_NAN_SCRUB` keeps the roads from drawing black,
+  and without slot eviction no grass or bushes draw white.
+- **Busy areas (9,400-10,900 draws) still drop to 5-6 real fps (9-12 shown).**
+  The card is 91% busy, the game uses ~23 GB of a 32 GB PC (1 GB left, the
+  page file in use) and the 2060 sits at its 87 C limit. Next: where the
+  emulator's memory goes, and the ~7,000 indirect draws a frame that are not
+  joined.
 
 **Next**
 

@@ -86,8 +86,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
-    ("VICTORY_TEXTURE_CATCHUP", "1"),
-    ("VICTORY_TEXTURE_STAGE_MS", "24"),
+    // Scorpion EMU (2026-11-29): catch-up off and 16 ms of uploads a frame, as before the
+    // upstream merge. On a 6 GB RTX 2060 the merge's 1 / 24 cost the submitting thread
+    // 185-190 ms a frame against 140, with the picture the same (no black, no white grass).
+    ("VICTORY_TEXTURE_CATCHUP", "0"),
+    ("VICTORY_TEXTURE_STAGE_MS", "16"),
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
@@ -120,7 +123,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
-    ("VICTORY_SLOT_EVICT", "1"),
+    // Scorpion EMU (2026-11-29): slot eviction off on 6 GB cards: with it textures went
+    // white (grass, bushes) and the merged build was slower.
+    ("VICTORY_SLOT_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
 ];
