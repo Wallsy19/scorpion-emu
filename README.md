@@ -52,7 +52,16 @@ compute pipelines, and the "WHAT LIMITS FPS" box at the top of F1 (F2).
   again. The emulator's submitting thread then works ~185-190 ms a frame
   (~110-120 before) and the card stands idle ~55-65 ms a frame behind it.
 - So the shader preload matters after every update: it translates every
-  shader up front in a few minutes, then builds the pipelines.
+  shader up front in a few minutes, then builds the pipelines. **It must run
+  with the same settings as the game** (`PLAY_SCORPION.cmd preload`, or F1):
+  a bare `victory.exe preload` built a cache under another key, and the title
+  translated 4,330 shaders again in its first minutes, with the CPU 94% busy.
+- **`VICTORY_SEND_CHANGED=1` was the largest cost**, not the merge: with it
+  241 ms a frame (4 fps), 255,000 upload ranges a frame and 92 ms waiting for
+  the card; without it 124-132 ms (8 fps, 15 shown), 33,600 ranges and 27 ms.
+  It is no longer on by default.
+- F1's "WHAT LIMITS FPS" box said: limit the CPU (the card waits 63 of every
+  230 ms), and video memory full (5.2 of 4.9 GB) on the 6 GB card.
 
 **Next**
 
@@ -126,7 +135,6 @@ settings:
 | --- | --- | --- |
 | Console profile | Series S | Fits a 6 GB card and runs faster than Series X |
 | `VICTORY_CARD_BUFFERS_MIN_KB` | `64` | Small buffers compared on the card: ~25 ms a frame faster |
-| `VICTORY_SEND_CHANGED` | `1` | Fixes vehicles, boats and clothes drawn neon green |
 | `VICTORY_DISPLAY_MODE` | `2560x1440` | Your display's size: change it in the file to match yours (e.g. `1920x1080`) |
 | `VICTORY_CARD_AWAKE` | `0` | Same speed, less heat |
 | `VICTORY_ALLOCATOR_TRIM`, `VICTORY_BUDGET_PACK` | `1` | Keeps free RAM from shrinking over long sessions |
@@ -145,12 +153,17 @@ settings:
 F1, PRELOAD SHADERS, or with the title closed:
 
 ```
-victory.exe preload "<the title's folder>"
+PLAY_SCORPION.cmd preload
 ```
 
 It translates every shader and builds every known pipeline (about 90,000):
-a few hours on this PC. It can be stopped at any time and goes on where it
-was. A new build or a new NVIDIA driver starts it over.
+a few hours on this PC, then starts the title. It can be stopped at any time
+and goes on where it was. A new build or a new NVIDIA driver starts it over.
+
+Run it this way, not as a bare `victory.exe preload`: the shader cache is
+keyed by the settings a start uses, and a bare preload builds a cache the
+title, started with this fork's settings, does not read. It then translates
+everything again while you move around.
 
 ## On a faster PC: what to try, and how to report
 
@@ -186,7 +199,6 @@ Each fix was measured on the PC below.
 
 | Fix | What was wrong | What it does now |
 | --- | --- | --- |
-| **Neon green vehicles, boats and clothes** | Some cars, trucks, boats and people's clothes drew in one flat neon green (with red rims), or see-through green, beside identical ones drawn right. Shaders write per-object tints into buffers through views the emulator does not see declared, and each refresh sent the CPU's whole, older page up over them | `VICTORY_SEND_CHANGED=1`: only the words the title really changed go up, so the shaders' values stay. The emulator's own up-copy check showed 74% fewer older values sent up, and the green vehicles were gone in busy traffic |
 | **~25 ms a frame faster in busy views** | Title buffers under 1 MB were copied and compared on the CPU, about 25 MB a frame | `VICTORY_CARD_BUFFERS_MIN_KB=64`: compared on the card instead. 120 -> 95 ms a frame at the same draw count, 36 of 36 samples faster, the picture unchanged |
 | **Sound breaking up with frame generation on** | With frame generation on, the emulator's threads kept every processor busy and the audio decoder fell behind | The decoder runs in Windows' "Pro Audio" class at the highest priority (`VICTORY_AUDIO_PRIORITY=0` turns this off): clean sound at full frame rate |
 | **Sharper picture, no cost** | Output at 1920x1080, stretched to the display | Output at the display's size. The title renders 960x540 either way, so only DLSS and frame generation do more: no measurable cost |
@@ -202,6 +214,18 @@ Each fix was measured on the PC below.
   frame slower.
 - Settling instead of merging under shader writes (`VICTORY_EXACT_MERGE=pc`):
   right colours, 53 ms a frame slower. Kept as a diagnostic switch.
+- `VICTORY_SEND_CHANGED=1`: **fixes the neon green vehicles** (only the words
+  the title changed go up, so what shaders wrote through views nobody declared
+  stays; the up-copy check showed 74% fewer older values sent up), but it
+  turned ~33,600 upload ranges a frame into ~255,000 and cost **~110 ms a
+  frame** (8 -> 4 fps). Not on by default; try it on a fast CPU.
+
+**The neon green vehicles, boats and clothes, explained**: some draw in one
+flat neon green (with red rims) or see-through green beside identical ones
+drawn right. Shaders write per-object tints into buffers through views the
+emulator does not see declared, and refreshes send the CPU's whole, older
+page up over them. `VICTORY_SEND_CHANGED=1` and `VICTORY_PORT_CONSTANTS=1`
+both fix it, each at a cost; a cheaper fix is still to be found.
 
 ## The PC it is measured on
 
@@ -217,7 +241,7 @@ Each fix was measured on the PC below.
 
 - Interiors at night are very dark: lamps glow but light little around them.
 - Now and then a single house draws black.
-- A vehicle may still show a flat tint now and then.
+- Some vehicles, boats and clothes draw flat neon green (see above).
 
 ## How it was put together
 
@@ -234,7 +258,8 @@ Over a few days, by measuring rather than guessing:
    within one session. Only what measured better was kept.
 4. **Tracked down the green vehicles** with the emulator's up-copy check: it
    showed older values going up over what shaders had written through
-   undeclared views, which `VICTORY_SEND_CHANGED` prevents.
+   undeclared views. `VICTORY_SEND_CHANGED` prevents it, but costs too much on
+   this PC, so the cause is known and a cheaper fix is still open.
 
 ## Credits
 
@@ -247,7 +272,7 @@ the code is theirs.
   the whole emulator on NVIDIA (the shader translator, the Direct3D 12 layer,
   DLSS and FSR 3 frame generation, the F1 menu, the shader preload, the relay
   and late wait that keep the card busy). Also the switch that fixes the green
-  vehicles here (`VICTORY_SEND_CHANGED`), the up-copy check that found them,
+  vehicles (`VICTORY_SEND_CHANGED`, at a cost here), the up-copy check that found them,
   and the A/B tester, timeline and GPU timing behind every measurement in this
   README. Its full history and authorship are in that repository.
 
@@ -299,8 +324,8 @@ Modified in November 2026:
 | `PLAY_SCORPION.cmd` | New: starts the title with this fork's settings |
 | `README.md` | Rewritten for this fork |
 
-The settings this fork recommends (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
-`VICTORY_SEND_CHANGED=1` and the others in the table above) are switches
+The settings this fork recommends (`VICTORY_CARD_BUFFERS_MIN_KB=64` and the
+others in the table above) are switches
 VIctory-NVIDIA already has.
 
 ## License
