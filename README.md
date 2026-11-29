@@ -152,6 +152,34 @@ It translates every shader and builds every known pipeline (about 90,000):
 a few hours on this PC. It can be stopped at any time and goes on where it
 was. A new build or a new NVIDIA driver starts it over.
 
+## On a faster PC: what to try, and how to report
+
+The settings above are tuned for a 6 GB RTX 2060. With more card memory or a
+faster GPU, these are worth testing. Change one at a time and compare in the
+same place.
+
+| Try | What it gives | What it costs |
+| --- | --- | --- |
+| `VICTORY_THIN=0` (add `--set VICTORY_THIN=0` in `PLAY_SCORPION.cmd`) | **Strand hair renders, and no character heads go missing** (F1 warns of this as THIN LISTS (HEADS MAY BE MISSING)) | ~18% fewer fps in a public test on an RTX 4080 SUPER (28 -> 23 rendered). Left off here: the 2060 has no frames to spare |
+| DLSS Quality instead of Performance (F1) | A sharper picture | More GPU time |
+| DLSS frame generation (RTX 40 and 50; F1, FRAME GEN TYPE) | Smoother than FSR 3, more than 2x on RTX 50 | Not available on RTX 20 and 30 |
+| Series X profile (F1, CONSOLE) | Higher internal resolution | Needs more card memory; slower than Series S on 6 GB |
+| Ray tracing (F1, RAY TRACING) | Ray-traced light | Marked slow and unfinished in the menu |
+
+**Reporting results**: open an issue in this repository with:
+
+- GPU (and its memory), CPU, RAM, Windows 10 or 11, and the build (the commit).
+- The settings you changed.
+- Frame rate in the same places as the table above (the fps line at the top
+  of the picture, or F3's panel), and how long a session ran without a crash.
+- What looked wrong, if anything, and the play log from the run:
+  `%LOCALAPPDATA%\victory\logs\victory-nvidia-play-<date>-<time>-<number>.log`
+  (or under `VICTORY_HOME` if you set it). F1's "WHAT LIMITS FPS" box (F2)
+  says what held the frame rate back; include it if you can.
+
+No screenshots of the title in issues, please: describe what you see, or link
+a recording.
+
 ## What this fork changes
 
 Each fix was measured on the PC below.
