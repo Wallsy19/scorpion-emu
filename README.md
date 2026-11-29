@@ -62,6 +62,19 @@ compute pipelines, and the "WHAT LIMITS FPS" box at the top of F1 (F2).
   It is no longer on by default.
 - F1's "WHAT LIMITS FPS" box said: limit the CPU (the card waits 63 of every
   230 ms), and video memory full (5.2 of 4.9 GB) on the 6 GB card.
+- **Close the game with its window's X or Alt+F4, never by ending the process.**
+  The compiled pipeline library (`host-pipelines.bin`) is only written when
+  the title is closed that way (it is suspended, the library is saved, then
+  the process ends; 5 s here). Here the game had been ended from outside for a
+  whole night: the library stayed as it was, and every launch built the same
+  ~1,700 pipelines again, with the stutter that comes with them. Shaders were
+  not affected: they come from the shader cache (4,229 hits, 0 misses).
+- **The 6 GB settings from VIctory-Lite** (`VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024`,
+  `TEXTURE_POOL=0`, `WINDOW_KB=64`, `WINDOW_TAILS=1`, `TEXTURE_ROOM_PERCENT=90`,
+  `PIPELINE_LOWEST=0`, `SLOT_EVICT=1`), all together: 10.7 real fps, 21.4 shown,
+  outdoors (about 6 and 12 before), but grass, bushes and some trees drew
+  white (their textures never arrived). Being split to keep the speed without
+  the white: first the four that do not touch textures, then the three that do.
 
 **Next**
 
@@ -242,6 +255,8 @@ both fix it, each at a cost; a cheaper fix is still to be found.
 - Interiors at night are very dark: lamps glow but light little around them.
 - Now and then a single house draws black.
 - Some vehicles, boats and clothes draw flat neon green (see above).
+- Ending the game from outside (Task Manager, a script that kills it) loses the
+  pipelines it compiled that session: close it with the X or Alt+F4 instead.
 
 ## How it was put together
 
