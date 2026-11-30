@@ -19,15 +19,21 @@ log from `logs\` if something broke.
 upstream merge: **8.5-10 real fps, 17-20 shown** with FSR 3 frame generation in
 town (8,000-9,000 draws a frame), up to ~15 / ~30 looking at open country.
 
-- **The limit looks like the emulator's single submitting thread**, about
-  90-100 ms a frame: a 1920x1080 output with DLSS Ultra Performance took the
-  card from ~90% to 75% busy and the frame rate did not move (8.3 against 8.5
-  real fps). F1's box says "GPU fully busy" (97 of 98 ms); the two counts
-  disagree and that is not settled yet. About half of that thread's time is refreshing the card's
-  copies of title buffers (~8,000 refreshes a frame, ~80% of them with
-  nothing new). That is what is being worked on now.
+- **The limit is the card running the title's translated shaders.** The
+  layer's own card meter: 85-100 ms of card time a frame, ~70-90 ms of it the
+  title's own lists, against ~5 ms for the layer's copies and compares; the
+  emulator's submitting thread waits 7-28 ms a frame for the card. The time
+  is spread over ~1,200 kinds of commands (the largest 3.6 ms), so no one
+  shader is to blame, and it is not barriers (dropping the title's waits
+  for earlier shader writes changed nothing: 18.5-19.5 ms per 1,000 draws
+  in every mode), video memory (cutting texture room by 10 points or card
+  buffer copies by half did not help) or the output size (1080p with DLSS
+  Ultra Performance: same fps; the title renders at 960x540 either way).
+  More fps needs faster shader translation, which upstream works on.
 - The card was overclocked (+100 core, +215 memory) after a repaste: 63-69 C
-  instead of 86-87 C, and no fps change, for the same reason.
+  instead of 86-87 C. No fps change at this level.
+- `VICTORY_NEW_BATCH=1`, `VICTORY_MEMORY_NO_WAIT=1` and
+  `VICTORY_FLUSH_SIFT=1` are on by default now (slightly faster in two runs).
 
 **Fixes and additions in this fork since the first release**
 
@@ -53,9 +59,11 @@ town (8,000-9,000 draws a frame), up to ~15 / ~30 looking at open country.
   but it cost ~110 ms a frame (4 against 8 fps), so it is off. The green
   vehicles can come back until a cheaper fix exists.
 
+**Fixed by the second upstream merge:** interiors at night (lamps now light the room).
+
 **Known issues:** some vehicles/boats now and then neon green (above);
 character arms that flicker between black and normal; an odd house drawn
-black; interiors at night very dark (lamps glow but light little); one
+black; one
 freeze (presenting stopped, no error) in ~1 hour of tests tonight.
 
 ## Latest release plays at
