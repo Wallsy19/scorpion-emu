@@ -780,6 +780,8 @@ pub fn run(
     unsafe { victory_hle::cheatunlock::install(image.base()) };
     // SAFETY: as above.
     unsafe { victory_hle::natives::install(image.base(), image.info().size_of_image as usize) };
+    // SAFETY: as above.
+    unsafe { victory_hle::scriptvm::install(image.base()) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.

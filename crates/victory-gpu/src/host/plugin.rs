@@ -47,7 +47,7 @@ pub struct Frame {
 #[repr(C)]
 pub struct Calls {
     pub version: u32,
-    /// Has the stand-in pad enter a cheat code: its d-pad sequence ("Up, Right, ...").
+    /// Removed (does nothing): it entered a cheat code with the stand-in pad.
     pub cheat: extern "C" fn(*const u8, usize),
     /// Has the stand-in pad press a pad macro as it is written (`gameinput`'s format).
     pub pad_macro: extern "C" fn(*const u8, usize),
@@ -74,10 +74,9 @@ fn text(at: *const u8, len: usize) -> String {
     String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(at, len) }).into_owned()
 }
 
+/// Entering cheat codes was removed (2026-11-30): the slot stays so the table's layout holds.
 extern "C" fn cheat(at: *const u8, len: usize) {
-    let code = text(at, len);
-    tracing::info!(%code, "mod menu: entering a cheat code");
-    crate::ask_pad_macro(super::menu::cheat_steps(&code));
+    tracing::info!(code = %text(at, len), "mod menu: entering cheat codes was removed; nothing done");
 }
 
 extern "C" fn pad_macro(at: *const u8, len: usize) {
@@ -156,11 +155,6 @@ impl WideNul for std::ffi::OsStr {
         use std::os::windows::ffi::OsStrExt;
         self.encode_wide().chain([0]).collect()
     }
-}
-
-/// Whether a mod menu DLL is loaded (then F4 is its, not the cheat list's).
-pub(super) fn loaded() -> bool {
-    plugin().is_some()
 }
 
 /// Records the DLL's drawing onto `back` (in the copy-destination state, left so).

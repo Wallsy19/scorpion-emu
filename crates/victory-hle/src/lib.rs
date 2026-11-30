@@ -44,6 +44,7 @@ pub mod modules;
 pub mod cheatunlock;
 pub mod mousehook;
 pub mod natives;
+pub mod scriptvm;
 mod registry;
 pub mod runtime;
 

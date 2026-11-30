@@ -164,6 +164,13 @@ fn draw_ui(ui: &imgui::Ui, fonts: [FontId; 3], m: &menu::Menu, splash: Option<f3
                     "OFF"
                 }
             }
+            menu::Does::InfiniteAmmo => {
+                if m.repeating.contains(&0x4a90c30) {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            }
             menu::Does::NeverWanted => {
                 if m.repeating.contains(&0x3e90ff0) {
                     "ON"
@@ -244,7 +251,6 @@ fn wrap_text(ui: &imgui::Ui, text: &str, width: f32) -> Vec<String> {
 
 fn send(calls: &Calls, ask: menu::Ask) {
     match ask {
-        menu::Ask::Cheat(seq) => (calls.cheat)(seq.as_ptr(), seq.len()),
         menu::Ask::Log(line) => (calls.log)(line.as_ptr(), line.len()),
         // u32::MAX: stop the repeat, then call once (a toggle's "off").
         menu::Ask::Native(rva, extra, every) if calls.version >= 3 => {

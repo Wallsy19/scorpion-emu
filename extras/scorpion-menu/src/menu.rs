@@ -12,7 +12,6 @@ pub enum Page {
     Weapons,
     World,
     Teleport,
-    Cheats,
     Settings,
     /// Natives being tried out, to see which does what.
     Lab,
@@ -29,7 +28,6 @@ impl Page {
             Page::Weapons => "WEAPONS",
             Page::World => "WORLD",
             Page::Teleport => "TELEPORT",
-            Page::Cheats => "CHEAT CODES",
             Page::Settings => "SETTINGS",
             Page::Lab => "NATIVES (TEST)",
             Page::VehicleClass(_) => "VEHICLES",
@@ -41,8 +39,6 @@ impl Page {
 #[derive(Clone, Debug)]
 pub enum Does {
     Open(Page),
-    /// A cheat code: its d-pad sequence.
-    Cheat(String),
     Vehicle(String),
     /// Needs the game's own functions, not found yet.
     Soon,
@@ -54,6 +50,8 @@ pub enum Does {
     NativeToggle(u64, Vec<u64>, Option<Vec<u64>>),
     /// Police ignore + no stars (several natives at once).
     NeverWanted,
+    /// No reloading and the reserve never drops.
+    InfiniteAmmo,
     RightSide,
     Size,
     /// A heading: not selectable.
@@ -76,6 +74,8 @@ const POLICE_IGNORE: u64 = 0x3e90ff0; // SET_POLICE_IGNORE_PLAYER(player, on)
 /// Bit 63: a native that takes no player.
 const NO_PLAYER: u64 = 1 << 63;
 const MAX_WANTED: u64 = 0x3e90b70 | NO_PLAYER; // SET_MAX_WANTED_LEVEL(n)
+const INFINITE_CLIP: u64 = 0x4a90c30; // SET_PED_INFINITE_AMMO_CLIP(ped, on)
+const INFINITE_AMMO: u64 = 0x4a90bd0; // (unnamed) what the game's own Infinite Ammo cheat calls with (ped, on)
 
 fn row(label: &str, note: &str, does: Does) -> Row {
     Row { label: label.to_owned(), note: note.to_owned(), does }
@@ -94,7 +94,6 @@ struct Vehicle {
 
 /// What the DLL asks victory for, after a key.
 pub enum Ask {
-    Cheat(String),
     Log(String),
     UnlockCheats(bool),
     Native(u64, Vec<u64>, u32),
@@ -113,7 +112,6 @@ pub struct Menu {
     /// Percent.
     pub size: u32,
     pub toast: Option<(String, std::time::Instant)>,
-    cheats: Vec<Row>,
     vehicles: Vec<Row>,
     /// Class names in menu order, and per vehicle row its class index.
     classes: Vec<String>,
@@ -128,29 +126,6 @@ pub struct Menu {
 
 fn home() -> Option<PathBuf> {
     std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
-}
-
-fn load_cheats() -> Vec<Row> {
-    let path = std::env::var_os("VICTORY_CHEATS").map(PathBuf::from).or_else(|| home().map(|h| h.join("cheats.txt")));
-    let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) else {
-        return vec![row("No cheats.txt", "Put cheats.txt in the victory home folder (name | effect | d-pad sequence | unlock).", Does::Heading)];
-    };
-    let mut rows = Vec::new();
-    for line in text.lines().map(|l| l.trim_start_matches('\u{feff}').trim()) {
-        if let Some(h) = line.strip_prefix("##") {
-            rows.push(row(&h.trim().to_uppercase(), "", Does::Heading));
-        } else if line.is_empty() || line.starts_with('#') {
-            continue;
-        } else {
-            let parts: Vec<&str> = line.split('|').map(str::trim).collect();
-            if parts.len() >= 3 && !parts[2].is_empty() {
-                let unlock = parts.get(3).copied().unwrap_or("");
-                let note = if unlock.is_empty() { parts[1].to_owned() } else { format!("{} (unlock: {unlock})", parts[1]) };
-                rows.push(Row { label: parts[0].to_owned(), note, does: Does::Cheat(parts[2].to_owned()) });
-            }
-        }
-    }
-    rows
 }
 
 /// A class's name in the menu, from the game's enum name (VC_SPORT_CLASSIC -> Sports Classics).
@@ -211,15 +186,6 @@ fn load_vehicles() -> (Vec<Row>, Vec<String>, Vec<usize>) {
     (rows, classes, of)
 }
 
-/// A row that enters one of the game's own cheat codes, found in cheats.txt by name.
-fn cheat_row(cheats: &[Row], label: &str, name: &str) -> Row {
-    let want = name.to_lowercase();
-    match cheats.iter().find(|r| r.label.trim_end_matches(" ?").to_lowercase() == want) {
-        Some(c) => Row { label: label.to_owned(), note: format!("The game's own cheat. {}", c.note), does: c.does.clone() },
-        None => row(label, "Coming: needs the game's own function found first.", Does::Soon),
-    }
-}
-
 impl Menu {
     pub fn new() -> Self {
         Self {
@@ -231,7 +197,6 @@ impl Menu {
             right_side: false,
             size: 100,
             toast: None,
-            cheats: Vec::new(),
             vehicles: Vec::new(),
             classes: Vec::new(),
             vehicle_class: Vec::new(),
@@ -256,30 +221,20 @@ impl Menu {
                 row("World", "Time of day and weather.", Does::Open(Page::World)),
                 row("Teleport", "Go to the waypoint or a place.", Does::Open(Page::Teleport)),
                 row("Natives (test)", "Natives being tried out: watch what each does and report it.", Does::Open(Page::Lab)),
-                row("Cheat Codes", "The game's own codes, entered on the phone for you. They work once the game unlocks them.", Does::Open(Page::Cheats)),
                 row("Settings", "Menu side and size.", Does::Open(Page::Settings)),
             ],
             Page::Player => vec![
-                unlock.clone(),
+                unlock,
                 row("God Mode", "Nothing hurts you while on.", Does::NativeToggle(INVINCIBLE, vec![1], Some(vec![0]))),
-                cheat_row(&self.cheats, "Body Armour", "Body Armor"),
                 row("Never Wanted", "Police ignore you and no stars, while on.", Does::NeverWanted),
                 row("Clear Wanted Level", "Clears it once.", Does::Native(CLEAR_WANTED, vec![])),
                 row("Wanted Level: 5 Stars", "Sets 5 stars (a test that natives work).", Does::Native(SET_WANTED, vec![5])),
-                cheat_row(&self.cheats, "Raise Wanted Level", "Raise Wanted Level"),
-                cheat_row(&self.cheats, "Lower Wanted Level", "Lower Wanted Level"),
-                cheat_row(&self.cheats, "Give $250,000", "$250,000"),
                 row("Set Money", SOON, Does::Soon),
             ],
             Page::Weapons => vec![
+                row("Infinite Ammo", "No reloading, and your ammo never runs out, while on.", Does::InfiniteAmmo),
                 row("Weapon Spawner", "Pick any weapon. Coming: needs the game's give-weapon function.", Does::Soon),
-                cheat_row(&self.cheats, "Infinite Ammo", "Infinite Ammo"),
-                cheat_row(&self.cheats, "No Reload", "No Reload"),
-                cheat_row(&self.cheats, "Max Ammo", "Max Ammo"),
                 row("Explosive Ammo", SOON, Does::Soon),
-                cheat_row(&self.cheats, "Incendiary Ammo", "Incendiary Ammo"),
-                cheat_row(&self.cheats, "All Explosive Weapons", "All Explosive Weapons"),
-                cheat_row(&self.cheats, "Explosive Shotgun", "Explosive Shotgun"),
             ],
             Page::World => vec![row("Time of Day", SOON, Does::Soon), row("Weather", SOON, Does::Soon), row("Freeze Time", SOON, Does::Soon)],
             Page::Teleport => vec![row("To Waypoint", SOON, Does::Soon), row("To Safehouse", SOON, Does::Soon)],
@@ -288,7 +243,6 @@ impl Menu {
                 "Natives are tried from native-ask.txt in the victory home folder now; nothing to pick here.",
                 Does::Heading,
             )],
-            Page::Cheats => std::iter::once(unlock).chain(self.cheats.iter().cloned()).collect(),
             Page::Vehicles if self.search.is_empty() && self.classes.len() > 1 => self
                 .classes
                 .iter()
@@ -344,7 +298,6 @@ impl Menu {
         if key == Key::Toggle {
             self.open = !self.open;
             if self.open {
-                self.cheats = load_cheats();
                 (self.vehicles, self.classes, self.vehicle_class) = load_vehicles();
                 let rows = self.rows();
                 self.settle(&rows, 1);
@@ -384,12 +337,6 @@ impl Menu {
                         let rows = self.rows();
                         self.settle(&rows, 1);
                     }
-                    Does::Cheat(seq) => {
-                        // Closed, so the stand-in pad's presses reach the game.
-                        self.open = false;
-                        self.say(format!("Entering: {}", r.label));
-                        return Some(Ask::Cheat(seq));
-                    }
                     Does::Vehicle(hash) => {
                         self.say("Spawning is not wired yet");
                         return Some(Ask::Log(format!("vehicle picked: {} (0x{hash})", r.label)));
@@ -417,6 +364,19 @@ impl Menu {
                             self.repeating.push(rva);
                             self.say(format!("{}: on", r.label));
                             return Some(Ask::Native(rva, on, 1000));
+                        }
+                    }
+                    Does::InfiniteAmmo => {
+                        if !self.natives {
+                            self.say("Needs a newer victory.exe");
+                        } else if let Some(i) = self.repeating.iter().position(|&x| x == INFINITE_CLIP) {
+                            self.repeating.remove(i);
+                            self.say("Infinite Ammo: off");
+                            return Some(Ask::Many(vec![Ask::Native(INFINITE_CLIP, vec![0], u32::MAX), Ask::Native(INFINITE_AMMO, vec![0], u32::MAX)]));
+                        } else {
+                            self.repeating.push(INFINITE_CLIP);
+                            self.say("Infinite Ammo: on");
+                            return Some(Ask::Many(vec![Ask::Native(INFINITE_CLIP, vec![1], 1000), Ask::Native(INFINITE_AMMO, vec![1], 1000)]));
                         }
                     }
                     Does::NeverWanted => {

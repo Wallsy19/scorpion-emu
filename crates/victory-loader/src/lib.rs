@@ -46,7 +46,7 @@ mod threads;
 #[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
-mod tls;
+pub mod tls;
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]

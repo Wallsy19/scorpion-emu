@@ -56,29 +56,27 @@ only). State of each row:
 
 | Row | State |
 |---|---|
+| Player: God Mode | works |
+| Player: Never Wanted | works (police ignore you, no stars) |
 | Player: Wanted Level 5 stars | works |
 | Player: Clear Wanted Level | stops the police coming; the stars stay |
-| Player: God Mode, Never Wanted | new, testers wanted |
-| Unlock All Cheats | the hook is in; whether a code then works is not confirmed |
-| Cheat Codes, Weapons | enter the title's own codes on the phone (slow) |
+| Player: Unlock All Cheats | the hook is in; whether a code then works is not confirmed |
+| Weapons: Infinite Ammo | works (no reload, ammo never runs out) |
 | Vehicles | lists vehicles; spawning is being worked on |
 | Money | not found by anyone yet |
 
-The menu reads `cheats.txt`, `vehicles.json` and `cheat-unlocks.txt` from
+The menu reads `vehicles.json` and `cheat-unlocks.txt` from
 the home folder if they are there. None of them is shipped: bring your own.
 `native-ask.txt` in the home folder calls a native for testing, a line each:
 `rva [slots] [every=ms] [stop]`.
 
 **Fixes and additions in this fork since the first release**
 
-- **F4 cheat list**: F4 opens a box (styled like F1) that lists the codes in
-  `cheats.txt` in the emulator's home folder (one per line:
-  `name | what it does | d-pad sequence | unlock`, `## headings`); Enter
-  has the stand-in pad enter the chosen code on the phone. The codes only work
-  once the title has unlocked them. No list is shipped: bring your own.
+- **Cheat codes typed for you were removed**: the F4 list and the menu rows
+  that entered codes on the phone are gone; the menu sets things directly.
 - **Pad macros**: button sequences pressed on the stand-in pad, stepped by
   title frames (`VICTORY_PAD_MACRO_FRAMES`, default 6) and the clock (taps of
-  `VICTORY_PAD_MACRO_PRESS_MS`, 200, gaps of `VICTORY_PAD_MACRO_MS`, 1000), from F4 or a
+  `VICTORY_PAD_MACRO_PRESS_MS`, 200, gaps of `VICTORY_PAD_MACRO_MS`, 1000), from a
   `pad-macro.txt` in the home folder (`hold <buttons>` / `release` lines).
 - **No shader preload after every rebuild**: the first-start preload is keyed
   by the shader translator's fingerprint and the exe's folder, not the exe's
