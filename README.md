@@ -35,6 +35,40 @@ town (8,000-9,000 draws a frame), up to ~15 / ~30 looking at open country.
 - `VICTORY_NEW_BATCH=1`, `VICTORY_MEMORY_NO_WAIT=1` and
   `VICTORY_FLUSH_SIFT=1` are on by default now (slightly faster in two runs).
 
+**Optional: the Scorpion menu (F4)**
+
+An optional mod menu in `extras/scorpion-menu`, a DLL of its own. victory
+runs exactly as before without it; with `scorpion-menu.dll` beside
+`victory.exe` it loads at start and takes F4 (`VICTORY_MENU_PLUGIN=0`
+turns it off). Build it on its own (it has its own lockfile, so it never
+touches the shader cache):
+
+    cd extras\scorpion-menu
+    cargo build --release
+    copy target\release\scorpion_menu.dll ..\..\target\release\scorpion-menu.dll
+elease\scorpion_menu.dll ..\..	arget
+elease\scorpion-menu.dll
+elease\scorpion_menu.dll ..\..	arget
+elease\scorpion-menu.dll
+
+It calls the title's own functions on its script thread (single player
+only). State of each row:
+
+| Row | State |
+|---|---|
+| Player: Wanted Level 5 stars | works |
+| Player: Clear Wanted Level | stops the police coming; the stars stay |
+| Player: God Mode, Never Wanted | new, testers wanted |
+| Unlock All Cheats | the hook is in; whether a code then works is not confirmed |
+| Cheat Codes, Weapons | enter the title's own codes on the phone (slow) |
+| Vehicles | lists vehicles; spawning is being worked on |
+| Money | not found by anyone yet |
+
+The menu reads `cheats.txt`, `vehicles.json` and `cheat-unlocks.txt` from
+the home folder if they are there. None of them is shipped: bring your own.
+`native-ask.txt` in the home folder calls a native for testing, a line each:
+`rva [slots] [every=ms] [stop]`.
+
 **Fixes and additions in this fork since the first release**
 
 - **F4 cheat list**: F4 opens a box (styled like F1) that lists the codes in
@@ -43,7 +77,8 @@ town (8,000-9,000 draws a frame), up to ~15 / ~30 looking at open country.
   has the stand-in pad enter the chosen code on the phone. The codes only work
   once the title has unlocked them. No list is shipped: bring your own.
 - **Pad macros**: button sequences pressed on the stand-in pad, stepped by
-  title frames (`VICTORY_PAD_MACRO_FRAMES`, default 6), from F4 or a
+  title frames (`VICTORY_PAD_MACRO_FRAMES`, default 6) and the clock (taps of
+  `VICTORY_PAD_MACRO_PRESS_MS`, 200, gaps of `VICTORY_PAD_MACRO_MS`, 1000), from F4 or a
   `pad-macro.txt` in the home folder (`hold <buttons>` / `release` lines).
 - **No shader preload after every rebuild**: the first-start preload is keyed
   by the shader translator's fingerprint and the exe's folder, not the exe's

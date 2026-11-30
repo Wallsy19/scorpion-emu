@@ -6391,6 +6391,7 @@ mod lazy;
 mod membench;
 pub(crate) mod gaps;
 mod menu;
+mod plugin;
 pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
 pub(crate) mod place;
@@ -14894,6 +14895,7 @@ impl Host {
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
+            plugin::draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {

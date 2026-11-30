@@ -719,7 +719,7 @@ extern "system" fn window_proc(
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
         // F1 open: the arrow, for the mouse is free then.
-        let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+        let menu = victory_gpu::input_taken();
         unsafe {
             wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
         };
@@ -736,7 +736,7 @@ extern "system" fn window_proc(
     if message == wm::WM_SETCURSOR
         && (lparam as usize & 0xffff) as u32 == wm::HTCLIENT
         && *HIDE.get_or_init(|| std::env::var_os("VICTORY_HIDE_CURSOR").is_none_or(|v| v != "0"))
-        && !victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+        && !victory_gpu::input_taken()
     {
         // SAFETY: no cursor for our window's client area.
         unsafe { wm::SetCursor(std::ptr::null_mut()) };
@@ -772,7 +772,7 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+    let f1_open = victory_gpu::input_taken();
     match message {
         wm::WM_SETCURSOR => {
             if super::gameinput::native_mouse_enabled()

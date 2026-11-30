@@ -41,7 +41,9 @@ pub use victory_gpu::frames_begun;
 pub mod awake;
 pub mod modules;
 #[cfg(windows)]
+pub mod cheatunlock;
 pub mod mousehook;
+pub mod natives;
 mod registry;
 pub mod runtime;
 

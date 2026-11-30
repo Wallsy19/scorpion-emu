@@ -2265,6 +2265,12 @@ mod tests {
         assert_eq!(Then::ClearShaders.switch(), "$env:VICTORY_CLEAR_SHADERS='1'; ");
     }
 }
+/// The pad macro that enters a cheat code (its d-pad sequence) on the phone, for the mod menu DLL
+/// ([`super::plugin`]) as for the F4 list.
+pub(super) fn cheat_steps(code: &str) -> String {
+    cheats::steps(code)
+}
+
 
 /// Scorpion EMU: the F4 cheat list. F4 shows it (in the settings menu's box; the title sees no
 /// keyboard meanwhile), Up/Down pick, Enter closes it and has the stand-in pad press the code picked
@@ -2355,6 +2361,9 @@ mod cheats {
     /// Handles a key; whether it was the list's (F4, or any key while it is open).
     pub(super) fn key(vk: u16) -> bool {
         let mut l = LIST.lock().unwrap_or_else(|e| e.into_inner());
+        if vk == VK_F4 && !l.open && super::super::plugin::loaded() {
+            return false; // The mod menu DLL has F4.
+        }
         if vk == VK_F4 && !l.open {
             if crate::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
                 return false; // F1's menu is open: F4 is not taken from it.

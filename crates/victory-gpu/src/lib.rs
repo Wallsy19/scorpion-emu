@@ -84,6 +84,93 @@ pub fn settings_pad_mode() -> SettingsPadMode {
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Scorpion EMU: the mod menu DLL (`host/plugin.rs`) is open: the title gets no keyboard or mouse
+/// buttons, as with F1, but F1's own box stays shut.
+pub static MOD_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Scorpion EMU: the title's own cheat codes answer as unlocked (`victory_hle::cheatunlock`, when
+/// its id list is there); the mod menu turns it off and on.
+pub static CHEATS_UNLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Scorpion EMU: natives of the title the mod menu asks to have called, with the player's handle
+/// first (`victory_hle::natives` calls them on the title's script thread).
+pub mod native_asks {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct Repeat {
+        rva: usize,
+        extra: Vec<u64>,
+        every: Duration,
+        last: Option<Instant>,
+    }
+
+    struct Asks {
+        once: Vec<(usize, Vec<u64>)>,
+        repeat: Vec<Repeat>,
+    }
+
+    static ASKS: Mutex<Asks> = Mutex::new(Asks { once: Vec::new(), repeat: Vec::new() });
+    /// Anything asked: read on every call of the hooked native, so it stays a load when idle.
+    pub static ANY: AtomicBool = AtomicBool::new(false);
+
+    fn settle(a: &Asks) {
+        ANY.store(!a.once.is_empty() || !a.repeat.is_empty(), Ordering::Relaxed);
+    }
+
+    /// Calls native `rva` (the title's image) with the player and `extra` once, or with
+    /// `every_ms` > 0 that often until [`stop`] (replacing an earlier repeat of the same native).
+    pub fn ask(rva: usize, extra: Vec<u64>, every_ms: u32) {
+        let mut a = ASKS.lock().unwrap_or_else(|e| e.into_inner());
+        if every_ms == 0 {
+            a.once.push((rva, extra));
+        } else {
+            a.repeat.retain(|r| r.rva != rva);
+            a.repeat.push(Repeat { rva, extra, every: Duration::from_millis(u64::from(every_ms)), last: None });
+        }
+        settle(&a);
+    }
+
+    /// Ends the repeat of native `rva`.
+    pub fn stop(rva: usize) {
+        let mut a = ASKS.lock().unwrap_or_else(|e| e.into_inner());
+        a.repeat.retain(|r| r.rva != rva);
+        settle(&a);
+    }
+
+    /// The calls due now: every one-off, and each repeat whose time has come.
+    pub fn due() -> Vec<(usize, Vec<u64>)> {
+        let mut a = ASKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = std::mem::take(&mut a.once);
+        for r in &mut a.repeat {
+            if r.last.is_none_or(|t| t.elapsed() >= r.every) {
+                r.last = Some(Instant::now());
+                out.push((r.rva, r.extra.clone()));
+            }
+        }
+        settle(&a);
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn once_runs_once_and_repeats_until_stopped() {
+            ask(0x10, vec![1], 0);
+            ask(0x20, vec![], 60_000);
+            let first = due();
+            assert!(first.contains(&(0x10, vec![1])) && first.contains(&(0x20, vec![])));
+            assert!(due().iter().all(|c| c.0 != 0x10 && c.0 != 0x20));
+            stop(0x20);
+            assert!(!ANY.load(Ordering::Relaxed) || due().iter().all(|c| c.0 != 0x20));
+        }
+    }
+}
+/// Whether a menu of ours has the keyboard and mouse (F1's, the F4 list, or the mod menu DLL).
+pub fn input_taken() -> bool {
+    SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || MOD_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// The shader translator's fingerprint (BLAKE3 of its sources, `build.rs`): the translations,
 /// and so the pipelines made from them, last as long as it does.
 pub const TRANSLATOR: &str = env!("VICTORY_TRANSLATOR");

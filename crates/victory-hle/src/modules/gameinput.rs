@@ -209,7 +209,8 @@ struct PadState {
 /// `VICTORY_PAD_MACRO=<file>`) is looked for four times a second; when it is
 /// there it is read and removed, and its steps are pressed one after another:
 /// each step held for `VICTORY_PAD_MACRO_FRAMES` frames of the title (3 by
-/// default) and then let go for as many, so that no press is lost or joined
+/// default; and at least `VICTORY_PAD_MACRO_MS` on the clock, 1000 by default)
+/// and then let go for as long, so that no press is lost or joined
 /// to the next however slowly the title runs (it reads the pad once a frame).
 /// Steps are separated by commas or new lines: buttons joined by `+` (`Up`,
 /// `Down`, `Left`, `Right`, `A`, `B`, `X`, `Y`, `LB`, `RB`, `Menu`, `View`,
@@ -224,6 +225,9 @@ mod padmacro {
         at: usize,
         /// The frame the current step (or its release) began, and whether it is the release.
         since: u64,
+        /// When it began on the clock: a step also lasts `ms()` per unit, so
+        /// a fast frame count (frame generation) cannot shorten a press.
+        since_at: std::time::Instant,
         releasing: bool,
     }
 
@@ -242,6 +246,21 @@ mod padmacro {
         *N.get_or_init(|| {
             std::env::var("VICTORY_PAD_MACRO_FRAMES").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(6)
         })
+    }
+
+    /// The least a step (and its release) lasts, per unit, on the clock:
+    /// `VICTORY_PAD_MACRO_MS`, 1000 by default (the phone missed shorter presses).
+    fn ms() -> u64 {
+        static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *N.get_or_init(|| std::env::var("VICTORY_PAD_MACRO_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000))
+    }
+
+    /// How long a press of a button (not a wait or a hold) lasts at least, on the clock:
+    /// `VICTORY_PAD_MACRO_PRESS_MS`, 200 by default. Longer, and the phone takes a press for a
+    /// hold (a held Up opens an app; held directions repeat); the gap after it is `ms()`.
+    fn press_ms() -> u64 {
+        static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *N.get_or_init(|| std::env::var("VICTORY_PAD_MACRO_PRESS_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(200))
     }
 
     fn button(name: &str) -> Option<u32> {
@@ -310,7 +329,7 @@ mod padmacro {
                         Some(steps) if !steps.is_empty() => {
                             tracing::info!(steps = steps.len(), "pad macro: playing");
                             *PLAYING.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(Playing { steps, at: 0, since: frame, releasing: false });
+                                Some(Playing { steps, at: 0, since: frame, since_at: std::time::Instant::now(), releasing: false });
                         }
                         _ => tracing::warn!(text = %text.trim(), "pad macro: a step names no known button"),
                     }
@@ -327,10 +346,17 @@ mod padmacro {
                 *playing = None;
                 return 0;
             };
-            if frame.saturating_sub(p.since) < held {
+            let units = held / frames().max(1);
+            // A press is a tap (at least its frames, then at least `press_ms`); waits, holds and
+            // every gap last at least `ms` a unit.
+            let tap = buttons != 0 && !p.releasing;
+            let floor = if tap { press_ms() } else { units.max(1) * ms() };
+            let frames_due = if tap { held.min(frames()) } else { held };
+            if frame.saturating_sub(p.since) < frames_due || (p.since_at.elapsed().as_millis() as u64) < floor {
                 return if p.releasing { down } else { buttons | down };
             }
             p.since = frame;
+            p.since_at = std::time::Instant::now();
             if p.releasing {
                 p.at += 1;
             }
@@ -2852,7 +2878,7 @@ mod host {
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
-            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let menu_open = victory_gpu::input_taken();
             let buttons = if menu_open {
                 0
             } else {
@@ -2863,7 +2889,7 @@ mod host {
             Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open))
         }
         fn overlay(&mut self, pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> PadOverlay {
-            let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let f1_open = victory_gpu::input_taken();
             let prev_f1_open = super::WAS_MENU_OPEN.swap(f1_open, Ordering::Relaxed);
             if f1_open || prev_f1_open {
                 crate::mousehook::sync_vehicle_auto_center_from_env();
@@ -3018,7 +3044,7 @@ mod host {
         fn keys(&mut self) -> Vec<KeyState> {
             // The F1 settings menu takes the keyboard while it is shown.
             if matches!(controls(), Controls::Gamepad | Controls::DualSense)
-                || victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+                || victory_gpu::input_taken()
             {
                 return Vec::new();
             }
@@ -3292,7 +3318,7 @@ mod host {
         });
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+        let menu = victory_gpu::input_taken();
         // The title's own window, not just any window of ours (the console).
         let game = crate::modules::lifecycle::GAME_WINDOW.load(std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a plain query.

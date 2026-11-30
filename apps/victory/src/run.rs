@@ -776,6 +776,10 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { victory_hle::mousehook::install(image.base()) };
+    // SAFETY: as above.
+    unsafe { victory_hle::cheatunlock::install(image.base()) };
+    // SAFETY: as above.
+    unsafe { victory_hle::natives::install(image.base(), image.info().size_of_image as usize) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.
