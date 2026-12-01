@@ -112,6 +112,23 @@ pub mod native_asks {
     static ASKS: Mutex<Asks> = Mutex::new(Asks { once: Vec::new(), repeat: Vec::new() });
     /// Anything asked: read on every call of the hooked native, so it stays a load when idle.
     pub static ANY: AtomicBool = AtomicBool::new(false);
+    static TELEPORT_WAYPOINT: AtomicBool = AtomicBool::new(false);
+
+    /// Requests the built-in waypoint sequence on the title's script thread.
+    pub fn teleport_waypoint() {
+        TELEPORT_WAYPOINT.store(true, Ordering::Relaxed);
+        ANY.store(true, Ordering::Relaxed);
+    }
+
+    /// Takes one pending waypoint request from the script-thread hook.
+    pub fn take_teleport_waypoint() -> bool {
+        TELEPORT_WAYPOINT.swap(false, Ordering::Relaxed)
+    }
+
+    /// Keeps the script-thread hook active while a built-in sequence is waiting for its next tick.
+    pub fn wake() {
+        ANY.store(true, Ordering::Relaxed);
+    }
 
     fn settle(a: &Asks) {
         ANY.store(!a.once.is_empty() || !a.repeat.is_empty(), Ordering::Relaxed);

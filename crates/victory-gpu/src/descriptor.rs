@@ -3382,6 +3382,9 @@ mod dynamic_slots_tests {
     /// indices below `host.count()`, and mixed valid/stale/dropped heap entries.
     #[test]
     fn release_dynamic_batch_handles_empty_single_multi_wrong_id_and_stale() {
+        if !crate::host::test_descriptor_heap_indexing() {
+            return;
+        }
         // Empty batch is a safe no-op.
         release_dynamic_batch(&[], true);
 

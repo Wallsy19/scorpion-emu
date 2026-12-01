@@ -1498,6 +1498,9 @@ mod tests {
     /// The passes compile with the system's compiler and the host takes them.
     #[test]
     fn the_passes_build() {
+        if !crate::host::test_descriptor_heap_indexing() {
+            return;
+        }
         let Some(host) = host() else {
             return;
         };

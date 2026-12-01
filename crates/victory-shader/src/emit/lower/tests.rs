@@ -10,6 +10,21 @@ const S_ENDPGM: u32 = 0xBF81_0000;
 thread_local! {
     pub(super) static INSPECT_OFFSETS: std::cell::Cell<Option<fn(&super::super::bitcode::Module)>> =
         const { std::cell::Cell::new(None) };
+    static HANDLE_COUNTS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+fn inspect_handle_counts(m: &super::super::bitcode::Module) {
+    HANDLE_COUNTS.set(Some((
+        m.call_args("dx.op.createHandleFromHeap").count(),
+        m.call_args("dx.op.annotateHandle").count(),
+    )));
+}
+
+fn lower_handle_counts(words: &[u32], layout: Vec<RootParam>, used: Vec<UsedResource>) -> (usize, usize) {
+    HANDLE_COUNTS.set(None);
+    INSPECT_OFFSETS.set(Some(inspect_handle_counts));
+    lower_with(words, layout, used).unwrap();
+    HANDLE_COUNTS.take().expect("lowering inspected handle calls")
 }
 
 
@@ -551,6 +566,153 @@ fn scalar_table_load_uses_the_base_index_and_computed_soffset() {
     )
     .unwrap();
     assert!(INSPECT_OFFSETS.get().is_none());
+}
+
+#[test]
+fn repeated_accesses_in_one_block_reuse_one_handle() {
+    let words = [
+        0x8F06_8501, // s_lshl_b32 s6, s1, 5
+        0x8004_0600, // s_add_u32 s4, s0, s6
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x8F07_8502, // s_lshl_b32 s7, s2, 5
+        0xF408_0202,
+        0x0E00_0020, // s_load_dwordx4 s[8:11], s[4:5], s7 offset:32
+        0xE030_0000, 0x8002_0100, // first buffer load
+        0xE030_0000, 0x8002_0200, // same descriptor and index, second load
+        0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+        0xD834_0000, 0x0000_0200, // ds_write_b32 v0, v2
+        S_ENDPGM,
+    ];
+    let layout = vec![
+        root(RootType::Table, 0, 0),
+        RootParam { sgprs: 2, ..root(RootType::Constants, 1, 1) },
+    ];
+    let used = vec![UsedResource {
+        kind: ResourceType::Srv,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 0,
+        slot: 0,
+    }];
+    let one = lower_handle_counts(&resource::tests::TWO_TERM_TABLE_LOAD, layout.clone(), used.clone());
+    let two = lower_handle_counts(&words, layout, used);
+    assert_eq!(two, one, "the second equivalent access added a heap handle");
+}
+
+#[test]
+fn a_dynamic_scalar_index_reuses_only_where_the_same_value_dominates() {
+    // `TWO_TERM_TABLE_LOAD` computes its descriptor index from s1 and s2.
+    // The repeated form has the same two scalar inputs and must retain their
+    // single SSA index while lowering both accesses in the same block.
+    let words = [
+        0x8F06_8501, 0x8004_0600, 0xBE85_0380, 0x8F07_8502,
+        0xF408_0202, 0x0E00_0020,
+        0xE030_0000, 0x8002_0100, 0xE030_0000, 0x8002_0200,
+        0xD834_0000, 0x0000_0100, 0xD834_0000, 0x0000_0200,
+        S_ENDPGM,
+    ];
+    let layout = vec![root(RootType::Table, 0, 0), RootParam {
+        sgprs: 2, ..root(RootType::Constants, 1, 1)
+    }];
+    let used = vec![UsedResource {
+        kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0,
+        lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0,
+    }];
+    let single = lower_handle_counts(&resource::tests::TWO_TERM_TABLE_LOAD, layout.clone(), used.clone());
+    assert_eq!(lower_handle_counts(&words, layout, used), single);
+}
+
+#[test]
+fn the_same_index_with_other_props_or_sampler_class_gets_its_own_handle() {
+    let words = [
+        0xBE84_0300, 0xBE85_0380, 0xF408_0202, 0xFA00_0000,
+        0xE030_0000, 0x8002_0100, // read through the descriptor
+        0xE070_0000, 0x8002_0000, // write through the same descriptor
+        0xD834_0000, 0x0000_0100,
+        S_ENDPGM,
+    ];
+    let layout = vec![root(RootType::Table, 0, 0)];
+    let used = vec![UsedResource {
+        kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0,
+        lower_bound: 0, stride: 4, dwords: 4, user_data: 0, slot: 0,
+    }];
+    let (heaps, annotations) = lower_handle_counts(&words, layout, used);
+    assert!(heaps >= 2, "read and write properties need separate handles: {heaps}");
+    assert!(annotations >= heaps, "each heap handle is annotated");
+}
+
+fn branch_handle_fixture(body: &[u32]) -> (Vec<u32>, Vec<RootParam>, Vec<UsedResource>) {
+    let prefix = [0x8F06_8501, 0x8004_0600, 0xBE85_0380, 0x8F07_8502,
+        0xF408_0202, 0x0E00_0020];
+    let mut words = prefix.to_vec();
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    (words, vec![root(RootType::Table, 0, 0), RootParam {
+        sgprs: 2, ..root(RootType::Constants, 1, 1)
+    }], vec![UsedResource {
+        kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0,
+        lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0,
+    }])
+}
+
+#[test]
+fn accesses_in_a_dominated_block_reuse_the_handle() {
+    let (words, layout, used) = branch_handle_fixture(&[
+        0xBF00_8001, // s_cmp_eq_u32 s1, 0
+        0xBF84_0000, // branch to the dominated block
+        0xBF82_0000, // s_branch to the dominated block
+        0xE030_0000, 0x8002_0100, // first access
+        0xE030_0000, 0x8002_0200, // repeated access
+        0xD834_0000, 0x0000_0100, S_ENDPGM,
+    ]);
+    let (handles, _) = lower_handle_counts(&words, layout.clone(), used.clone());
+    let (single, _) = lower_handle_counts(&resource::tests::TWO_TERM_TABLE_LOAD, layout, used);
+    assert_eq!(handles, single, "dominated accesses should share one handle");
+}
+
+#[test]
+fn sibling_blocks_do_not_share_a_handle() {
+    let (words, layout, used) = branch_handle_fixture(&[
+        0xBF00_8001, // s_cmp_eq_u32 s1, 0
+        0xBF84_0005, // branch to else arm
+        0xE030_0000, 0x8002_0100, // then arm
+        0xBF82_0004, // branch to join
+        0xE030_0000, 0x8002_0100, // else arm
+        0xE030_0000, 0x8002_0200, // join: must not reuse either arm's handle
+        0xD834_0000, 0x0000_0100, S_ENDPGM,
+    ]);
+    let (handles, _) = lower_handle_counts(&words, layout, used);
+    assert_eq!(handles, 3, "each arm and the join need a dominating handle");
+}
+
+#[test]
+fn per_lane_waterfall_handles_stay_separate_and_nonuniform() {
+    use crate::resource::tests::WATERFALL_FETCHED_WAVE32;
+    let (layout, used) = texture_tables();
+    let l = lower_wave(WATERFALL_FETCHED_WAVE32, layout, used, false).unwrap();
+    assert_eq!(l.nonuniform_handles, 1, "VGPR-indexed handle must remain NonUniform");
+}
+
+#[test]
+fn a_phi_selected_descriptor_still_creates_its_handle_after_the_join() {
+    // Both paths define the descriptor index in s2; the join's phi is the
+    // value used by the table lookup and its handle must be created there.
+    let (words, layout, used) = branch_handle_fixture(&[
+        0xBF00_8001, // s_cmp_eq_u32 s1, 0
+        0xBF84_0005, // branch to else arm
+        0xBE82_0381, // s_mov_b32 s2, 1
+        0xBF82_0004, // branch to join
+        0xBE82_0382, // else: s_mov_b32 s2, 2
+        0x8F07_8502, // join: s_lshl_b32 s7, s2, 5
+        0xF408_0202, 0x0E00_0020,
+        0xE030_0000, 0x8002_0100,
+        0xD834_0000, 0x0000_0100, S_ENDPGM,
+    ]);
+    let (handles, _) = lower_handle_counts(&words, layout, used);
+    assert_eq!(handles, 2, "the join needs its descriptor handle and size-query handle");
 }
 
 #[test]

@@ -3364,3 +3364,71 @@ fn a_counted_dispatch_keeps_the_meetings_as_they_were() {
     let plain = in_the_pair_form(&native, &p, &wide);
     assert!(plain.root_uavs.contains(&super::SLOT_PAIR_MISSES));
 }
+
+/// A synthetic EXEC-masked ballot loop: both EXEC-zero gates lead to its mask reduction and
+/// the SCC latch returns to saveexec. No title bytes are involved.
+fn exec_masked_loop(mask: u32) -> NativeProgram {
+    native(&[
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBF88_0007, // s_cbranch_execz end (pre-loop gate)
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0005, // s_cbranch_execz end (narrowed-EXEC gate)
+        0x7E02_0287, // v_mov_b32 v1, 7 (must retain its EXEC guard)
+        mask,        // s_and_b64 s[18:19], vcc, exec
+        0x8B92_1214, // s_orn2_b64 s[18:19], s[20:21], s[18:19]
+        0xBF84_FFFA, // s_cbranch_scc0 saveexec
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ])
+}
+
+fn exec_mask_loop_selection(native: &NativeProgram) -> (ir::Program, structure::Structured, Vec<usize>) {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("synthetic ISA");
+    let st = structure::structure(&p).expect("structure");
+    let selected = lower::exec_mask_loop_branches(&p, &st).unwrap_or_default();
+    (p, st, selected)
+}
+
+#[test]
+fn widens_every_exec_zero_gate_before_an_exec_masked_wave64_loop_exchange() {
+    let native = exec_masked_loop(0x8792_7E6A);
+    let (p, _, selected) = exec_mask_loop_selection(&native);
+    let gates: Vec<_> = p.blocks.iter().enumerate().filter_map(|(b, block)| {
+        block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz").then_some(b)
+    }).collect();
+    assert_eq!(gates.len(), 2);
+    assert!(gates.iter().all(|b| selected.contains(b)), "selected {selected:?}, gates {gates:?}");
+}
+
+#[test]
+fn keeps_the_vector_guard_when_both_halves_enter_a_widened_exec_zero_region() {
+    let native = exec_masked_loop(0x8792_7E6A);
+    let (p, _, selected) = exec_mask_loop_selection(&native);
+    let wide: HashSet<_> = selected.into_iter().collect();
+    let st = structure::structure_wide(&p, &wide).expect("wide structure");
+    let vector = p.blocks.iter().position(|b| b.insts.iter().any(|i| i.name() == "v_mov_b32"))
+        .expect("vector instruction");
+    assert!(st.guards[vector].iter().any(Option::is_some), "vector guard was lost");
+}
+
+#[test]
+fn takes_the_loop_latch_while_either_half_has_a_lane_left() {
+    let native = exec_masked_loop(0x8792_7E6A);
+    let (p, _, selected) = exec_mask_loop_selection(&native);
+    let latch = p.blocks.iter().position(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_scc0"))
+        .expect("SCC latch");
+    assert!(selected.contains(&latch), "latch not selected: {selected:?}");
+    let st = structure::structure_wide(&p, &HashSet::from([latch])).expect("wide latch");
+    assert!(st.wide.contains(&latch));
+}
+
+#[test]
+fn still_refuses_a_divergent_mask_exchange_outside_the_recognised_loop_pattern() {
+    let native = native_of(&LANE_COUNT_WORDS, true, 64);
+    let (p, _, selected) = exec_mask_loop_selection(&native);
+    assert!(selected.is_empty(), "unexpected widening: {selected:?}");
+    let err = match lowered(&native, &p, &HashSet::new()) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("divergent exchange was accepted"),
+    };
+    assert!(err.contains("lane mask"), "expected the existing lane-mask refusal, got: {err}");
+}

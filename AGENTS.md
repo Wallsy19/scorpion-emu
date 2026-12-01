@@ -107,3 +107,15 @@ Running a title: `victory run <exe> --console series-s|series-x --execute`, or t
 - `#[ignore]` means "needs a rig", and the reason is the runbook: `#[ignore = "benchmark"]`, `#[ignore = "a measurement, not a check"]`, `#[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]`. Run them as `cargo test --release -p <crate> <name> -- --ignored --nocapture`. The only `[[bench]]` target is `cargo bench -p victory-shader` (`guard_runs`, `harness = false`, not run by CI).
 - **Coverage trap**: `cargo test --workspace` never compiles `crates/victory-gpu/tests/replay*.rs` — they are `#![cfg(all(windows, feature = "diagnostics"))]`, and CI only type-checks them in the `--all-features` clippy step. Use `cargo test -p victory-gpu --features diagnostics` when touching replay.
 - Before committing, assume `cargo xtask policy --staged` will run: a new `.bin`, `.png`, `.log` or any file over 640 KiB is refused, as is any long hex/base64 run. Allowed extensions are listed in `xtask/src/policy.rs:17-19`; the single exception in the tree is `crates/victory-formats/src/bcpack-tables.bin`, and `docs/asset-policy.md` says nothing else of that kind is accepted. A violation that lands needs a history rewrite, not a follow-up commit.
+
+## Committing (agents, including Codex)
+
+Commit only when the task says to, and only what the task changed.
+
+- **Author:** `git -c user.email=noreply@users.noreply.github.com commit ...`. Never put a real name, an email address, a Windows user folder, local play paths or the title's real name in a commit, a file, a comment or a file name.
+- **Stage by name** (`git add <files>`), never `git add -A` / `.`: other agents may have uncommitted work in the same tree. Never stash (the stash is shared), never reset, rebase, amend or force anything.
+- **Before every commit** run `cargo xtask policy --staged`; if it refuses a file, do not commit it. Nothing from the game: no assets, bytes, disassembly, shader dumps, logs or screenshots.
+- **Never commit** `Cargo.lock` churn (it is hashed into the shader cache key) or reformatting of lines the change did not need (no `cargo fmt`).
+- **Message:** a short summary line, then a body that says what changed and why, with the measurement or test result behind it (hardware, before/after, test counts) and what is not yet verified. End with one trailer line naming the agent, e.g. `Co-Authored-By: Codex <noreply@openai.com>`.
+- **Never push** and never open pull requests: publishing is done by a person (or the lead agent after asking them), from a scrubbed snapshot.
+- If a test you did not touch fails, say so in the report; do not change or skip it to get a commit through.

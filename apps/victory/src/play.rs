@@ -73,6 +73,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_NEW_BATCH", "1"),
     ("VICTORY_MEMORY_NO_WAIT", "1"),
     ("VICTORY_FLUSH_SIFT", "1"),
+    // The RDNA legacy multiply's shortcut on every card (plain fmul where it cannot differ, else
+    // one compare; only a zero's sign can change): on an RTX 2060 6 GB, 8.46 ms of card time per
+    // 1,000 draws against 9.10, back to back on the same drive (2026-11-30). The pink flicker seen
+    // then was in both runs. Its translations are their own cache entries (one preload).
+    ("VICTORY_HOST_RDNA", "1"),
+    ("VICTORY_RDNA_FLOAT", "2"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_UPLOAD_AHEAD", "1"),

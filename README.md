@@ -46,29 +46,31 @@ touches the shader cache):
     cd extras\scorpion-menu
     cargo build --release
     copy target\release\scorpion_menu.dll ..\..\target\release\scorpion-menu.dll
-elease\scorpion_menu.dll ..\..	arget
-elease\scorpion-menu.dll
-elease\scorpion_menu.dll ..\..	arget
-elease\scorpion-menu.dll
 
 It calls the title's own functions on its script thread (single player
 only). State of each row:
 
 | Row | State |
 |---|---|
-| Player: God Mode | works |
-| Player: Never Wanted | works (police ignore you, no stars) |
-| Player: Wanted Level 5 stars | works |
-| Player: Clear Wanted Level | stops the police coming; the stars stay |
-| Player: Unlock All Cheats | the hook is in; whether a code then works is not confirmed |
-| Weapons: Infinite Ammo | works (no reload, ammo never runs out) |
-| Vehicles | lists vehicles; spawning is being worked on |
-| Money | not found by anyone yet |
+| Player: God Mode | working in game |
+| Player: Never Wanted | working in game (police ignore you, no stars) |
+| Player: Wanted Level 5 stars | working in game |
+| Weapons: Infinite Ammo | working in game (no reload, ammo never runs out) |
+| Time of day | working in game |
+| Freeze time | working in game |
+| Weather | working in game |
+| Heal | working in game |
+| Vehicle spawn | experimental: set `VICTORY_SCRIPT_VEHICLE=1`; supply `vehicles.tsv`; the vehicle stays inert until touched |
+| Weapons: Give All Weapons | coming |
+| Set Money | coming |
 
 The menu reads `vehicles.json` and `cheat-unlocks.txt` from
 the home folder if they are there. None of them is shipped: bring your own.
-`native-ask.txt` in the home folder calls a native for testing, a line each:
-`rva [slots] [every=ms] [stop]`.
+For how the script calls work and their current limits, see
+[docs/script-calls.md](docs/script-calls.md). The experimental vehicle route
+follows the description in the [scripthook-vi project](https://github.com/modpapi/scripthook-vi);
+none of its code is used. Native facts use its NativeDB data, licensed
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 **Fixes and additions in this fork since the first release**
 

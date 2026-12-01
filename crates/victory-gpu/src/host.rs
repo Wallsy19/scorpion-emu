@@ -1608,6 +1608,54 @@ fn create() -> anyhow::Result<Host> {
 }
 
 impl Host {
+    /// Whether tests which use directly indexed descriptor heaps can run here.
+    pub(crate) fn descriptor_heap_indexing(&self) -> bool {
+        static INDEXING: OnceLock<bool> = OnceLock::new();
+        *INDEXING.get_or_init(|| {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FEATURE_DATA_SHADER_MODEL,
+            D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_SHADER_MODEL, D3D_SHADER_MODEL_6_6,
+        };
+
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: each query writes its own structure of the given size.
+        let queried = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut model).cast(),
+                size_of_val(&model) as u32,
+            ).is_ok()
+                && self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                ).is_ok()
+        };
+        queried
+            && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0
+            && options.ResourceBindingTier.0 >= 3
+            && root_with_direct_heaps(&self.device)
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_descriptor_heap_indexing() -> bool {
+    let Some(host) = host() else {
+        eprintln!("skipping: no D3D12 host for descriptor heap indexing");
+        return false;
+    };
+    if !host.descriptor_heap_indexing() {
+        eprintln!("skipping: requires Shader Model 6.6 and resource descriptor heap indexing");
+        return false;
+    }
+    true
+}
+
+impl Host {
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -16286,14 +16334,18 @@ fn require_direct_heaps(device: &ID3D12Device) {
     if model_ok && root_ok {
         return;
     }
+    #[cfg(not(test))]
     let text = format!(
         "Error: this PC's Direct3D 12 cannot run the translated shaders: they need Shader Model 6.6 with directly indexed descriptor heaps (highest shader model here {:#x}; such a root signature was {}). Windows 10's built-in Direct3D 12 does not have it, Windows 11 does; a current graphics driver is needed too.",
         model.HighestShaderModel.0,
         if root_ok { "made" } else { "refused" }
     );
-    tracing::error!("{text}");
-    println!("{text}");
-    std::process::exit(3);
+    #[cfg(not(test))]
+    {
+        tracing::error!("{text}");
+        println!("{text}");
+        std::process::exit(3);
+    }
 }
 
 fn root_with_direct_heaps(device: &ID3D12Device) -> bool {

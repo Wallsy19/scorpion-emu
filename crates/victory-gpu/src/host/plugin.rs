@@ -16,7 +16,7 @@
 //! the title's) and returns bit 0 set while it is open, when the title gets no
 //! keyboard or mouse buttons (`crate::MOD_MENU_OPEN`). It asks for things
 //! through [`Calls`] (`version` 2 added `unlock_cheats` at its end, 3
-//! `native` and `native_stop`; an older DLL never reads them).
+//! `native` and `native_stop`, 4 `teleport_waypoint`; an older DLL never reads them).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -62,6 +62,8 @@ pub struct Calls {
     /// `every_ms` until `native_stop(rva)` (`crate::native_asks`).
     pub native: extern "C" fn(u64, *const u64, usize, u32),
     pub native_stop: extern "C" fn(u64),
+    /// Version 4: runs the built-in waypoint teleport sequence on the script thread.
+    pub teleport_waypoint: extern "C" fn(),
 }
 
 type FrameFn = unsafe extern "C" fn(*const Frame) -> u32;
@@ -111,7 +113,11 @@ extern "C" fn native_stop(rva: u64) {
     crate::native_asks::stop(rva as usize);
 }
 
-static CALLS: Calls = Calls { version: 3, cheat, pad_macro, log, unlock_cheats, native, native_stop };
+extern "C" fn teleport_waypoint() {
+    crate::native_asks::teleport_waypoint();
+}
+
+static CALLS: Calls = Calls { version: 4, cheat, pad_macro, log, unlock_cheats, native, native_stop, teleport_waypoint };
 
 /// The DLL's frame function, looked for once.
 fn plugin() -> Option<FrameFn> {

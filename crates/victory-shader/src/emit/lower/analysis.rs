@@ -185,6 +185,79 @@ pub(in crate::emit) fn branches_around(st: &Structured, needs: &[usize]) -> Opti
     Some(out)
 }
 
+/// The EXEC-zero gates before an EXEC-masked wave64 ballot reduction and its backward SCC
+/// latch. Two host halves must reach the ballot together, while vector instructions retain
+/// their per-lane EXEC guards; the latch is then one decision for the console wave.
+/// shortcut: recognise only a single, SSA-linked `s_and_b64` → `s_orn2_b64` → SCC latch loop.
+pub(in crate::emit) fn exec_mask_loop_branches(p: &Program, st: &Structured) -> Option<Vec<usize>> {
+    if !p.wave64 || p.blocks.len() != st.exits.len() {
+        return None;
+    }
+    let mut saves = Vec::new();
+    let mut masks = Vec::new();
+    let mut reductions = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            match inst.name() {
+                "s_and_saveexec_b64" => saves.push(b),
+                "s_and_b64" if inst.read(Reg::S(126)).is_some() => {
+                    if let Some((_, value)) = inst.writes.iter().find(|(r, _)| matches!(r, Reg::S(_))) {
+                        masks.push((b, *value));
+                    }
+                }
+                "s_orn2_b64" => {
+                    if let Some(scc) = inst.write(Reg::Scc) {
+                        reductions.push((b, i, inst.reads.clone(), scc));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if saves.len() != 1 || masks.len() != 1 || reductions.len() != 1 {
+        return None;
+    }
+    let save_b = saves[0];
+    let (mask_b, mask_v) = masks[0];
+    let (reduce_b, reduce_i, reduce_reads, scc) = &reductions[0];
+    if !reduce_reads.iter().any(|(_, value)| *value == mask_v) || !(save_b <= mask_b && mask_b <= *reduce_b) {
+        return None;
+    }
+    let latches: Vec<usize> = p.blocks.iter().enumerate().filter_map(|(b, block)| {
+        (block.insts.last().is_some_and(|i| i.name() == "s_cbranch_scc0" && i.read(Reg::Scc) == Some(*scc))
+            && matches!(block.exit, Exit::Branch { taken, .. } if taken <= b && taken <= save_b)).then_some(b)
+    }).collect();
+    let [latch] = latches.as_slice() else { return None };
+    let reaches = |from: usize, target: usize| {
+        let mut seen = vec![false; p.blocks.len()];
+        let mut todo = vec![from];
+        while let Some(b) = todo.pop() {
+            if b == target { return true; }
+            if b >= seen.len() || seen[b] { continue; }
+            seen[b] = true;
+            todo.extend(p.blocks[b].exit.successors());
+        }
+        false
+    };
+    let mut out = vec![*latch];
+    for (b, block) in p.blocks.iter().enumerate() {
+        if !matches!(block.exit, Exit::Branch { .. })
+            || !block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
+            || st.wide.contains(&b)
+        { continue; }
+        let Exit::Branch { taken, not_taken } = block.exit else { continue };
+        let enters_path = [taken, not_taken].into_iter().any(|t| reaches(t, save_b) || reaches(t, mask_b));
+        let splits_path = [taken, not_taken].into_iter().any(|t| !reaches(t, save_b) && !reaches(t, mask_b));
+        let before_reduce = b < *reduce_b || b == *reduce_b && block.insts.len() <= *reduce_i;
+        if enters_path && splits_path && before_reduce
+            && st.wave_any.get(b).copied().flatten().is_some()
+        {
+            out.push(b);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// The per-lane branches (by block) that close a loop or leave one, whose wave-wide meaning
 /// is known ([`Structured::wave_any`]): the ones a host wave takes together
 /// ([`crate::structure::structure_wide_host`]) so that its lanes stay one wave behind the

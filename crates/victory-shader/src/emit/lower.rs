@@ -321,6 +321,9 @@ struct Lower<'a> {
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
+    /// Scalar descriptor indices made from a load's SSA inputs. Reusing the
+    /// computed value keeps equivalent accesses on the same handle key.
+    heap_index_cache: HashMap<(Site, u8, bool), Vec<(V, usize)>>,
     /// See [`ordered_section`] (pixel programs).
     ordered: HashSet<Site>,
     /// Raw UAV buffers (see [`Lower::entry`]) the program loads from past its
@@ -356,7 +359,11 @@ struct Lower<'a> {
     readers: OnceCell<HashMap<Value, Vec<&'a Inst>>>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// Heap handles by their final SSA index and annotation. The defining IR
+    /// block matters: only reuse a handle along a path it dominates.
+    /// shortcut: per-lane indices are never memoised; their lane identity is
+    /// part of the handle even when the scalar SSA index happens to match.
+    handles: HashMap<(V, bool, (u32, u32), bool), Vec<(V, usize)>>,
     /// The title's heap index of each texture handle made from the heap,
     /// for [`Lower::mark_sampled`].
     heap_indices: HashMap<V, (V, bool)>,
@@ -592,6 +599,7 @@ pub use analysis::with_program;
 pub use analysis::{lds_clamped, lds_clamped_mesh};
 pub(super) use analysis::last_resort_wanted;
 pub(in crate::emit) use analysis::lane_regions;
+pub(in crate::emit) use analysis::exec_mask_loop_branches;
 pub(in crate::emit) use analysis::once_per_thread;
 use analysis::{CLAMPED, CLAMPED_MESH, lds_mesh_free};
 pub(super) use analysis::{
@@ -1517,6 +1525,7 @@ impl<'a> Lower<'a> {
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
+            heap_index_cache: HashMap::new(),
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
@@ -8195,17 +8204,24 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first, sampler, props);
-                if let Some(&h) = self.handles.get(&key) {
-                    return Ok(h);
-                }
                 let index = self.heap_index(*load, *first, sampler)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
+                let key = (index, sampler, props, bounded);
+                if !per_lane {
+                    let entries = self.handles.get(&key).cloned().unwrap_or_default();
+                    for (h, def) in entries.into_iter().rev() {
+                        if self.block_dominates(def, self.cur_ir) {
+                            return Ok(h);
+                        }
+                    }
+                }
                 let h = self.heap_handle_noted(index, sampler, per_lane, props, bounded);
-                self.handles.insert(key, h);
+                if !per_lane {
+                    self.handles.entry(key).or_default().push((h, self.cur_ir));
+                }
                 Ok(h)
             }
             Source::Constant(words) if sampler => {
@@ -8282,6 +8298,24 @@ impl<'a> Lower<'a> {
                 Ok(self.heap_handle_noted(index, sampler, true, props, bounded))
             }
         }
+    }
+
+    /// Whether IR block `a` dominates `b`, using the function's existing
+    /// dominator tree. Handles are defined at their first use, never hoisted.
+    fn block_dominates(&mut self, a: usize, b: usize) -> bool {
+        if a == b { return true; }
+        if self.idom.is_none() {
+            let p = self.x.p;
+            let order = crate::ir::reverse_postorder(&p.blocks);
+            self.idom = Some(crate::ir::idoms(&p.blocks, &order, &self.rpo));
+        }
+        let idom = self.idom.as_ref().expect("made above");
+        let mut d = b;
+        while d < idom.len() && idom[d] != d && idom[d] != usize::MAX {
+            d = idom[d];
+            if d == a { return true; }
+        }
+        false
     }
 
     /// The heap index to read descriptor `src` at, `index` being the title's:
@@ -8675,6 +8709,19 @@ impl<'a> Lower<'a> {
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+        let key = (load, first, sampler);
+        let entries = self.heap_index_cache.get(&key).cloned().unwrap_or_default();
+        for (index, def) in entries.into_iter().rev() {
+            if self.block_dominates(def, self.cur_ir) {
+                return Ok(index);
+            }
+        }
+        let index = self.heap_index_uncached(load, first, sampler)?;
+        self.heap_index_cache.entry(key).or_default().push((index, self.cur_ir));
+        Ok(index)
+    }
+
+    fn heap_index_uncached(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
         let a = *self
             .scalar
             .get(&load)

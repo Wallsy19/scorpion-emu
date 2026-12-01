@@ -42,12 +42,15 @@ pub enum Does {
     Vehicle(String),
     /// Needs the game's own functions, not found yet.
     Soon,
+    TeleportWaypoint,
     /// victory's switch: the game's cheat codes answer as unlocked.
     UnlockCheats,
     /// The game's native at this RVA, called once with the player and these slots.
     Native(u64, Vec<u64>),
     /// The same every second while on; when turned off, once with the second slots (if any).
     NativeToggle(u64, Vec<u64>, Option<Vec<u64>>),
+    /// Calls once on activation and once on deactivation.
+    NativeSwitch(u64, Vec<u64>, Vec<u64>),
     /// Police ignore + no stars (several natives at once).
     NeverWanted,
     /// No reloading and the reserve never drops.
@@ -76,6 +79,11 @@ const NO_PLAYER: u64 = 1 << 63;
 const MAX_WANTED: u64 = 0x3e90b70 | NO_PLAYER; // SET_MAX_WANTED_LEVEL(n)
 const INFINITE_CLIP: u64 = 0x4a90c30; // SET_PED_INFINITE_AMMO_CLIP(ped, on)
 const INFINITE_AMMO: u64 = 0x4a90bd0; // (unnamed) what the game's own Infinite Ammo cheat calls with (ped, on)
+const SET_CLOCK_TIME: u64 = 0x3cd69a0 | NO_PLAYER; // SET_CLOCK_TIME(hour, minute, second, network)
+const PAUSE_CLOCK: u64 = 0x3cd53c0 | NO_PLAYER; // PAUSE_CLOCK(on, pause)
+const SET_WEATHER_TYPE: u64 = 0x3e920d0 | NO_PLAYER; // SET_WEATHER_TYPE(hash, ...); flags are a best guess.
+const CLEAR_WEATHER_TYPE_PERSIST: u64 = 0x3e83470 | NO_PLAYER; // CLEAR_WEATHER_TYPE_PERSIST()
+const SET_ENTITY_HEALTH: u64 = 0x3c13be0; // SET_ENTITY_HEALTH(entity, health, killer, flags)
 
 fn row(label: &str, note: &str, does: Does) -> Row {
     Row { label: label.to_owned(), note: note.to_owned(), does }
@@ -83,6 +91,8 @@ fn row(label: &str, note: &str, does: Does) -> Row {
 
 #[derive(serde::Deserialize)]
 struct Vehicle {
+    #[serde(alias = "modelName")]
+    model: Option<String>,
     #[serde(rename = "modelHash")]
     model_hash: Option<String>,
     #[serde(rename = "displayName")]
@@ -98,6 +108,7 @@ pub enum Ask {
     UnlockCheats(bool),
     Native(u64, Vec<u64>, u32),
     NativeStop(u64),
+    TeleportWaypoint,
     Many(Vec<Ask>),
 }
 
@@ -120,6 +131,8 @@ pub struct Menu {
     pub unlocked: Option<bool>,
     /// victory can call natives (Calls version 3 on).
     pub natives: bool,
+    /// victory can run the waypoint sequence (Calls version 4 on).
+    pub waypoint: bool,
     /// Natives repeating now, by RVA.
     pub repeating: Vec<u64>,
 }
@@ -152,24 +165,44 @@ fn class_name(vc: &str) -> String {
 
 /// The vehicles as rows, their classes in menu order, and each row's class index.
 fn load_vehicles() -> (Vec<Row>, Vec<String>, Vec<usize>) {
-    let path = std::env::var_os("SCORPION_VEHICLES").map(PathBuf::from).or_else(|| home().map(|h| h.join("vehicles.json")));
-    let parsed: Option<Vec<Vehicle>> =
-        path.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok());
-    let Some(list) = parsed else {
-        return (vec![row("No vehicles.json", "Put vehicles.json in the victory home folder.", Does::Heading)], Vec::new(), vec![0]);
+    let Some(home) = home() else {
+        return (vec![row("No vehicles.tsv", "Set VICTORY_HOME to the folder containing vehicles.tsv.", Does::Heading)], Vec::new(), vec![0]);
     };
-    let mut items: Vec<(Row, String)> = list
-        .into_iter()
-        .filter_map(|v| {
-            let hash = v.model_hash.filter(|h| !h.trim_start_matches('0').is_empty())?;
-            let name = v.display_name.unwrap_or_else(|| format!("0x{hash}"));
-            let make = v.make.unwrap_or_default();
-            let label = if make.is_empty() { name } else { format!("{make} {name}") };
-            let class = v.class.as_deref().map(class_name).unwrap_or_else(|| "All Vehicles".into());
-            let note = format!("Model 0x{hash}. Spawning needs the game's create-vehicle function: not wired yet.");
-            Some((Row { label, note, does: Does::Vehicle(hash) }, class))
-        })
-        .collect();
+    let Ok(contents) = std::fs::read_to_string(home.join("vehicles.tsv")) else {
+        return (vec![row("No vehicles.tsv", "Put vehicles.tsv in the victory home folder.", Does::Heading)], Vec::new(), vec![0]);
+    };
+    let json_path = std::env::var_os("SCORPION_VEHICLES").map(PathBuf::from).unwrap_or_else(|| home.join("vehicles.json"));
+    let classes: Vec<Vehicle> = std::fs::read_to_string(json_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default();
+    let mut by_model = std::collections::HashMap::new();
+    let mut by_hash = std::collections::HashMap::new();
+    for v in classes {
+        let class = v.class.map(|c| class_name(&c));
+        if let (Some(model), Some(class)) = (v.model, class.clone()) { by_model.insert(model.to_ascii_lowercase(), class); }
+        if let (Some(hash), Some(class)) = (v.model_hash, class) {
+            if let Some(hash) = parse_hex(&hash) { by_hash.insert(hash as u32, class); }
+        }
+    }
+    let mut lines = contents.lines();
+    let _header = lines.next();
+    let mut items: Vec<(Row, String)> = lines.filter_map(|line| {
+        let mut fields = line.split('\t');
+        let model = fields.next()?.trim();
+        let key = parse_hex(fields.next()?.trim())?;
+        let _label = fields.next()?;
+        let display = fields.next().unwrap_or("").trim();
+        if model.is_empty() { return None; }
+        let name = if display.is_empty() { model } else { display };
+        let class = by_model.get(&model.to_ascii_lowercase()).cloned()
+            .or_else(|| by_hash.get(&(key as u32)).cloned()).unwrap_or_else(|| "Misc".into());
+        let note = format!("Select to ask for {name}.");
+        Some((Row { label: name.to_owned(), note, does: Does::Vehicle(format!("{key:016X}")) }, class))
+    }).collect();
+    if items.is_empty() {
+        return (vec![row("No vehicles", "vehicles.tsv has no usable vehicle rows.", Does::Heading)], Vec::new(), vec![0]);
+    }
     items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.label.to_lowercase().cmp(&b.0.label.to_lowercase())));
     let (mut classes, mut of, mut rows) = (Vec::<String>::new(), Vec::new(), Vec::new());
     for (r, c) in items {
@@ -184,6 +217,26 @@ fn load_vehicles() -> (Vec<Row>, Vec<String>, Vec<usize>) {
         rows.push(r);
     }
     (rows, classes, of)
+}
+
+fn parse_hex(value: &str) -> Option<u64> {
+    let value = value.trim().trim_start_matches("0x").trim_start_matches("0X");
+    u64::from_str_radix(value, 16).ok()
+}
+
+fn write_vehicle_ask(key: &str) -> std::io::Result<()> {
+    let home = home().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "VICTORY_HOME is not set"))?;
+    let target = home.join("vehicle-ask.txt");
+    let temp = home.join("vehicle-ask.txt.tmp");
+    std::fs::write(&temp, format!("0x{key}\n"))?;
+    match std::fs::rename(&temp, &target) {
+        Ok(()) => Ok(()),
+        Err(e) if target.exists() => {
+            std::fs::remove_file(&target)?;
+            std::fs::rename(&temp, &target).map_err(|_| e)
+        }
+        Err(e) => { let _ = std::fs::remove_file(temp); Err(e) }
+    }
 }
 
 impl Menu {
@@ -202,6 +255,7 @@ impl Menu {
             vehicle_class: Vec::new(),
             unlocked: None,
             natives: false,
+            waypoint: false,
             repeating: Vec::new(),
         }
     }
@@ -226,6 +280,7 @@ impl Menu {
             Page::Player => vec![
                 unlock,
                 row("God Mode", "Nothing hurts you while on.", Does::NativeToggle(INVINCIBLE, vec![1], Some(vec![0]))),
+                row("Heal", "Restores health to 200.", Does::Native(SET_ENTITY_HEALTH, vec![200, 0, 0, 0, 0])),
                 row("Never Wanted", "Police ignore you and no stars, while on.", Does::NeverWanted),
                 row("Clear Wanted Level", "Clears it once.", Does::Native(CLEAR_WANTED, vec![])),
                 row("Wanted Level: 5 Stars", "Sets 5 stars (a test that natives work).", Does::Native(SET_WANTED, vec![5])),
@@ -233,11 +288,27 @@ impl Menu {
             ],
             Page::Weapons => vec![
                 row("Infinite Ammo", "No reloading, and your ammo never runs out, while on.", Does::InfiniteAmmo),
+                // Weapon collections are NPC loadouts: on the player they only take weapons away
+                // (2026-11-30). The player's weapons come from the async give-item native, which
+                // needs the script-call path (as vehicles do).
+                row("Give All Weapons", "Coming: needs the game's give-weapon function.", Does::Soon),
                 row("Weapon Spawner", "Pick any weapon. Coming: needs the game's give-weapon function.", Does::Soon),
                 row("Explosive Ammo", SOON, Does::Soon),
             ],
-            Page::World => vec![row("Time of Day", SOON, Does::Soon), row("Weather", SOON, Does::Soon), row("Freeze Time", SOON, Does::Soon)],
-            Page::Teleport => vec![row("To Waypoint", SOON, Does::Soon), row("To Safehouse", SOON, Does::Soon)],
+            Page::World => vec![
+                row("Time: Morning (08:00)", "Sets the clock to 08:00.", Does::Native(SET_CLOCK_TIME, vec![8, 0, 0, 0])),
+                row("Time: Noon (12:00)", "Sets the clock to 12:00.", Does::Native(SET_CLOCK_TIME, vec![12, 0, 0, 0])),
+                row("Time: Evening (19:00)", "Sets the clock to 19:00.", Does::Native(SET_CLOCK_TIME, vec![19, 0, 0, 0])),
+                row("Time: Night (00:00)", "Sets the clock to 00:00.", Does::Native(SET_CLOCK_TIME, vec![0, 0, 0, 0])),
+                row("Freeze Time", "Pauses or resumes the clock.", Does::NativeSwitch(PAUSE_CLOCK, vec![1, 0], vec![0, 0])),
+                row("Weather: Sunny", "Sets sunny weather.", Does::Native(SET_WEATHER_TYPE, vec![0x614a1f91, 1, 0, 1, 2.0f32.to_bits() as u64, 0, 0])),
+                row("Weather: Fog", "Sets foggy weather.", Does::Native(SET_WEATHER_TYPE, vec![0xd61bde01, 1, 0, 1, 2.0f32.to_bits() as u64, 0, 0])),
+                row("Weather: Overcast", "Sets overcast weather.", Does::Native(SET_WEATHER_TYPE, vec![0xbb898d2d, 1, 0, 1, 2.0f32.to_bits() as u64, 0, 0])),
+                row("Weather: Thunderstorm", "Sets thunderstorm weather.", Does::Native(SET_WEATHER_TYPE, vec![0x7c1c4a13, 1, 0, 1, 2.0f32.to_bits() as u64, 0, 0])),
+                row("Weather: Hurricane", "Sets hurricane weather.", Does::Native(SET_WEATHER_TYPE, vec![0x320d0951, 1, 0, 1, 2.0f32.to_bits() as u64, 0, 0])),
+                row("Weather: Clear Override", "Clears the persistent weather override.", Does::Native(CLEAR_WEATHER_TYPE_PERSIST, vec![])),
+            ],
+            Page::Teleport => vec![row("To Waypoint", "Moves you to the active waypoint.", Does::TeleportWaypoint), row("To Safehouse", SOON, Does::Soon)],
             Page::Lab => vec![row(
                 "Live tests",
                 "Natives are tried from native-ask.txt in the victory home folder now; nothing to pick here.",
@@ -338,10 +409,19 @@ impl Menu {
                         self.settle(&rows, 1);
                     }
                     Does::Vehicle(hash) => {
-                        self.say("Spawning is not wired yet");
-                        return Some(Ask::Log(format!("vehicle picked: {} (0x{hash})", r.label)));
+                        match write_vehicle_ask(&hash) {
+                            Ok(()) => self.say(format!("Spawn asked: {} (needs VICTORY_SCRIPT_VEHICLE=1)", r.label)),
+                            Err(e) => self.say(format!("Could not write vehicle ask: {e}")),
+                        }
                     }
                     Does::Soon => self.say("Coming soon"),
+                    Does::TeleportWaypoint => {
+                        if self.waypoint {
+                            self.say("Teleporting to waypoint");
+                            return Some(Ask::TeleportWaypoint);
+                        }
+                        self.say("Needs a newer victory.exe");
+                    }
                     Does::Native(rva, extra) => {
                         if !self.natives {
                             self.say("Needs a newer victory.exe");
@@ -364,6 +444,19 @@ impl Menu {
                             self.repeating.push(rva);
                             self.say(format!("{}: on", r.label));
                             return Some(Ask::Native(rva, on, 1000));
+                        }
+                    }
+                    Does::NativeSwitch(rva, on, off) => {
+                        if !self.natives {
+                            self.say("Needs a newer victory.exe");
+                        } else if let Some(i) = self.repeating.iter().position(|&x| x == rva) {
+                            self.repeating.remove(i);
+                            self.say(format!("{}: off", r.label));
+                            return Some(Ask::Native(rva, off, 0));
+                        } else {
+                            self.repeating.push(rva);
+                            self.say(format!("{}: on", r.label));
+                            return Some(Ask::Native(rva, on, 0));
                         }
                     }
                     Does::InfiniteAmmo => {

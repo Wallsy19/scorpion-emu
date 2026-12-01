@@ -45,6 +45,11 @@ pub mod cheatunlock;
 pub mod mousehook;
 pub mod natives;
 pub mod scriptvm;
+#[cfg(windows)]
+pub mod moneycall;
+#[cfg(windows)]
+pub mod vehspawn;
+pub mod writewatch;
 mod registry;
 pub mod runtime;
 
