@@ -16,7 +16,8 @@
 //! script. With nothing asked it costs one load a call.
 //!
 //! An RVA with bit 63 set names a native that takes no player: its slots
-//! are only the extra ones. `VICTORY_HOME\native-ask.txt` (read and removed
+//! are only the extra ones. Bit 62 set: not a native but an action of
+//! `trainer.rs` (the title's engine functions: cash, weapons, proofs). `VICTORY_HOME\native-ask.txt` (read and removed
 //! twice a second while the hook is in) asks the same from a file, a line
 //! each: `rva [slots...] [every=ms] [stop]`, hex RVA, decimal or 0x slots;
 //! for trying natives in a running game without a rebuild.
@@ -361,7 +362,7 @@ unsafe extern "C" fn entered(regs: *mut Regs) {
 ///
 /// # Safety
 /// `rva` is a native's handler in the mapped image, and `args` what it takes.
-unsafe fn call(base: usize, rva: usize, args: &[u64]) -> [u64; 8] {
+pub(crate) unsafe fn call(base: usize, rva: usize, args: &[u64]) -> [u64; 8] {
     let mut slots = [0u64; 16];
     slots[..args.len()].copy_from_slice(args);
     let mut results = [0u64; 8];
@@ -392,6 +393,11 @@ unsafe extern "C" fn returned(_rax: u64, slot: *mut u64) {
     };
     let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
     for (asked, extra) in victory_gpu::native_asks::due() {
+        if asked & crate::trainer::ENGINE != 0 {
+            // SAFETY: the script thread between two natives; `trainer::run` checks the image.
+            unsafe { crate::trainer::run(base, size, player, asked & !(crate::trainer::ENGINE | NO_PLAYER), &extra) };
+            continue;
+        }
         let (rva, with_player) = (asked & !NO_PLAYER, asked & NO_PLAYER == 0);
         if rva >= size || extra.len() > 14 {
             tracing::warn!(rva = format_args!("{rva:#x}"), "native call refused: outside the image or too many slots");

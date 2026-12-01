@@ -6,6 +6,44 @@ handful of fixes and settings on top, put together over a few days in late
 November 2026 and kept level with that project. No files of the title are part
 of it, and none are shared: you need your own dump of a copy you own.
 
+## Latest (2026-12-01)
+
+- **Upstream merged again**: VIctory-NVIDIA up to 2026-11-30. The hair bug
+  that came with it (long spiky strands on every character, from upstream PR
+  #2357's shader integer folds) is taken out with upstream's own revert
+  (PR #4567). Checked in game on the RTX 2060: hair draws normally.
+- **More of the Scorpion menu (F4)**, ported from
+  [Z-ROX](https://git.gtahub.st/recklessfish/Z-ROX--mod-menu) (see the table
+  below). Working in game: add cash, give all weapons, unlimited carry, the
+  damage proofs, infinite stamina, no ragdoll. Cash stops at $20,000 in the
+  wallet: the game refuses more. New and not yet tried in game: a Current
+  Vehicle page, fast run, slow motion, clear area, skip cutscene, and
+  **Density** (people and traffic at 100/50/25/0 %, to see whether fewer of
+  them helps the frame rate).
+- **"Device hung" (0x887A0006) 40-190 s into the world**: upstream PR #3686
+  matches it. NVIDIA caps a descriptor heap at 1,000,000 views, and since the
+  emulator took more of them for itself, the title's highest slots can point
+  at other draws' tables. A 10-minute session on this build did not hang. If
+  it hangs for you, try `VICTORY_DYNAMIC_SLOTS=262144` and report: it gives
+  the title its slots back, at the risk of dropped draws where a new area
+  streams in fast.
+- **Pipelines compiled again every session**: the pipeline library now saves
+  early in a session (after 200 new pipelines or 30 s in the world, upstream
+  PR #3702). It used to save every 2-4 minutes, and a crash before that lost
+  everything the session had compiled. The library keeps the pipelines of
+  every translator version and only grows (3.7 GB here, which makes each
+  save slower): deleting `cache\pipelines\adapters\<your card>\host-pipelines.bin`
+  and running one full preload shrinks it.
+- **Memory climbing in long sessions**: a pipeline the driver refuses for
+  lack of memory is now tried six times, 1-16 s apart, and then left for the
+  rest of the session (upstream PR #4694), instead of being retried forever.
+- `VICTORY_PRELOAD_QUICK=1`: the preload warms only the pipelines earlier
+  sessions used.
+- **The frame rate is still the main problem.** The merged build is not
+  measured yet. A first look: 5.9 real fps (11.8 shown) on a balcony just
+  after start, with video memory over budget (5.5 of 4.9 GB) and shaders
+  still compiling.
+
 ## State, and testers wanted (2026-11-29)
 
 **We need testers. Any and all help is welcome**: other cards (above all
@@ -61,8 +99,16 @@ only). State of each row:
 | Weather | working in game |
 | Heal | working in game |
 | Vehicle spawn | experimental: set `VICTORY_SCRIPT_VEHICLE=1`; supply `vehicles.tsv`; the vehicle stays inert until touched |
-| Weapons: Give All Weapons | coming |
-| Set Money | coming |
+| Player: Add $10,000 to $10,000,000 | working in game, up to $20,000 in the wallet (the game refuses more) |
+| Player: Bulletproof, Fireproof, Explosion-proof, No Fall Damage | working in game |
+| Player: Infinite Stamina, No Ragdoll | working in game |
+| Weapons: Give All Weapons | working in game (65 weapons given in the test, with ammo) |
+| Weapons: Unlimited Carry | working in game |
+| World: No Traffic | may not work as named; Density is the frame-by-frame way |
+| World: Density 100/50/25/0 % | new, not yet tried in game |
+| Player: Fast Run; World: Slow Motion, Clear Area, Skip Cutscene | new, not yet tried in game |
+| Current Vehicle: Repair & Clean, Flip Upright, Boost, Invincible, More Power | new, not yet tried in game |
+| Weapons: Weapon Spawner, Explosive Ammo; Noclip | coming |
 
 The menu reads `vehicles.json` and `cheat-unlocks.txt` from
 the home folder if they are there. None of them is shipped: bring your own.
@@ -70,7 +116,12 @@ For how the script calls work and their current limits, see
 [docs/script-calls.md](docs/script-calls.md). The experimental vehicle route
 follows the description in the [scripthook-vi project](https://github.com/modpapi/scripthook-vi);
 none of its code is used. Native facts use its NativeDB data, licensed
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The cash, weapon,
+vehicle and world rows (`crates/victory-hle/src/trainer.rs`) are ported from
+[Z-ROX](https://git.gtahub.st/recklessfish/Z-ROX--mod-menu) by Zettrox
+(GPL-3.0-or-later, like this repository). Each address is checked before
+use against a hash of the bytes Z-ROX expects there, and on another build
+of the title every one of those rows turns off.
 
 **Fixes and additions in this fork since the first release**
 
@@ -430,7 +481,9 @@ the code is theirs.
   this repository), PIX and the Windows Performance Toolkit.
 - Measured with **[samply](https://github.com/mstange/samply)**,
   **[PresentMon](https://github.com/GameTechDev/PresentMon)** and **LLVM**'s
-  symbolizer. Much of this fork's code and testing was done with
+  symbolizer. The mod menu's engine actions are ported from
+  **[Z-ROX](https://git.gtahub.st/recklessfish/Z-ROX--mod-menu)** by Zettrox
+  (GPL-3.0-or-later). Much of this fork's code and testing was done with
   [Claude Code](https://claude.com/claude-code).
 
 ## Changes from VIctory-NVIDIA
@@ -446,6 +499,8 @@ Modified in November 2026:
 | `crates/victory-hle/src/modules/gameinput.rs` | Input handling: an extra stand-in pad and key (upstream's own takes over when it is on) |
 | `crates/victory-hle/src/modules/lifecycle.rs` | The title's window tracked and kept in front while it starts |
 | `PLAY_SCORPION.cmd` | New: starts the title with this fork's settings |
+| `crates/victory-hle/src/trainer.rs` | New (December 2026): the mod menu's engine actions (cash, weapons, carry limits, proofs, vehicle, world), ported from Z-ROX |
+| `extras/scorpion-menu/src/menu.rs` | The menu rows that ask for those actions, and Density |
 | `README.md` | Rewritten for this fork |
 
 The settings this fork recommends (`VICTORY_CARD_BUFFERS_MIN_KB=64` and the

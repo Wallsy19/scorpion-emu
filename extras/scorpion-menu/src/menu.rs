@@ -9,6 +9,8 @@ pub enum Page {
     Main,
     Player,
     Vehicles,
+    /// The vehicle the player is in: repair, flip, boost, invincible, power.
+    CurrentVehicle,
     Weapons,
     World,
     Teleport,
@@ -25,6 +27,7 @@ impl Page {
             Page::Main => "MAIN MENU",
             Page::Player => "PLAYER",
             Page::Vehicles => "VEHICLES",
+            Page::CurrentVehicle => "CURRENT VEHICLE",
             Page::Weapons => "WEAPONS",
             Page::World => "WORLD",
             Page::Teleport => "TELEPORT",
@@ -57,6 +60,8 @@ pub enum Does {
     InfiniteAmmo,
     RightSide,
     Size,
+    /// Fewer people and cars: the next of [`DENSITIES`].
+    Density,
     /// A heading: not selectable.
     Heading,
 }
@@ -84,6 +89,52 @@ const PAUSE_CLOCK: u64 = 0x3cd53c0 | NO_PLAYER; // PAUSE_CLOCK(on, pause)
 const SET_WEATHER_TYPE: u64 = 0x3e920d0 | NO_PLAYER; // SET_WEATHER_TYPE(hash, ...); flags are a best guess.
 const CLEAR_WEATHER_TYPE_PERSIST: u64 = 0x3e83470 | NO_PLAYER; // CLEAR_WEATHER_TYPE_PERSIST()
 const SET_ENTITY_HEALTH: u64 = 0x3c13be0; // SET_ENTITY_HEALTH(entity, health, killer, flags)
+const SET_PED_CONFIG_FLAG: u64 = 0x4bd8670; // SET_PED_CONFIG_FLAG(ped, flag, on); flag 540: stamina never drains (Z-ROX)
+const SET_PED_CAN_RAGDOLL: u64 = 0x4bd7ef0; // SET_PED_CAN_RAGDOLL(ped, can)
+/// Bit 62: one of victory's trainer actions (`crates/victory-hle/src/trainer.rs`, ported from
+/// Z-ROX), which call the game's engine functions; the slots are the action's own.
+const ENGINE: u64 = 1 << 62;
+const GIVE_CASH: u64 = ENGINE | 1; // [amount], 1 to 10,000,000
+const GIVE_ALL_WEAPONS: u64 = ENGINE | 2; // [ammo]
+const CARRY: u64 = ENGINE | 3; // [on]
+const NO_TRAFFIC: u64 = ENGINE | 4; // [on]
+const PROOF: u64 = ENGINE | 0x100; // | damage kind, [on]
+const VEHICLE_REPAIR: u64 = ENGINE | 5; // []
+const VEHICLE_FLIP: u64 = ENGINE | 6; // []
+const VEHICLE_BOOST: u64 = ENGINE | 7; // [m/s], up to 150
+const VEHICLE_INVINCIBLE: u64 = ENGINE | 8; // [on]
+const VEHICLE_POWER: u64 = ENGINE | 9; // [on]
+const FAST_RUN: u64 = ENGINE | 10; // [on]
+const SLOW_MOTION: u64 = ENGINE | 11; // [on]
+const CLEAR_AREA: u64 = ENGINE | 12; // [radius m], up to 500
+const SKIP_CUTSCENE: u64 = ENGINE | 13; // []
+/// The density choices, percent, in the order Enter steps through them.
+const DENSITIES: [u32; 4] = [100, 50, 25, 0];
+/// `..._THIS_FRAME(f32 multiplier)` natives: each holds for one frame only, so a density below
+/// 100% repeats them every millisecond the hook allows (the scripts call the hooked native in a
+/// burst each frame, so that is once or a few times a frame, never a frame left out).
+/// (NativeDB for this build: all but the first corroborated, the first inferred.)
+const DENSITY_NATIVES: [u64; 5] = [
+    0x4bd8960 | NO_PLAYER, // SET_PED_DENSITY_MULTIPLIER_THIS_FRAME
+    0x4bdb5e0 | NO_PLAYER, // SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME
+    0x4a92990 | NO_PLAYER, // SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME
+    0x4a90fd0 | NO_PLAYER, // SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME
+    0x4a908c0 | NO_PLAYER, // SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME
+];
+const EVERY_FRAME_MS: u32 = 1;
+
+/// What a density of `percent` asks for: the natives repeating with that multiplier (each repeat
+/// replaces the one before for the same native), or at 100% their repeats stopped.
+fn density_asks(percent: u32) -> Ask {
+    let multiplier = u64::from((percent as f32 / 100.0).to_bits());
+    Ask::Many(
+        DENSITY_NATIVES
+            .iter()
+            .map(|&rva| if percent >= 100 { Ask::NativeStop(rva) } else { Ask::Native(rva, vec![multiplier], EVERY_FRAME_MS) })
+            .collect(),
+    )
+}
+const ADD_CASH_NOTE: &str = "Adds it to your wallet the way picking up cash does; the HUD shows it a moment later.";
 
 fn row(label: &str, note: &str, does: Does) -> Row {
     Row { label: label.to_owned(), note: note.to_owned(), does }
@@ -122,6 +173,8 @@ pub struct Menu {
     pub right_side: bool,
     /// Percent.
     pub size: u32,
+    /// People and traffic density, percent: one of [`DENSITIES`] (100 is the game's own).
+    pub density: u32,
     pub toast: Option<(String, std::time::Instant)>,
     vehicles: Vec<Row>,
     /// Class names in menu order, and per vehicle row its class index.
@@ -249,6 +302,7 @@ impl Menu {
             search: String::new(),
             right_side: false,
             size: 100,
+            density: 100,
             toast: None,
             vehicles: Vec::new(),
             classes: Vec::new(),
@@ -271,6 +325,7 @@ impl Menu {
             Page::Main => vec![
                 row("Player", "God mode, wanted level, money.", Does::Open(Page::Player)),
                 row("Vehicles", "Every vehicle by make and name. Type letters to search.", Does::Open(Page::Vehicles)),
+                row("Current Vehicle", "Repair, flip, boost and protect the vehicle you're in.", Does::Open(Page::CurrentVehicle)),
                 row("Weapons", "Weapons and ammo.", Does::Open(Page::Weapons)),
                 row("World", "Time of day and weather.", Does::Open(Page::World)),
                 row("Teleport", "Go to the waypoint or a place.", Does::Open(Page::Teleport)),
@@ -284,15 +339,26 @@ impl Menu {
                 row("Never Wanted", "Police ignore you and no stars, while on.", Does::NeverWanted),
                 row("Clear Wanted Level", "Clears it once.", Does::Native(CLEAR_WANTED, vec![])),
                 row("Wanted Level: 5 Stars", "Sets 5 stars (a test that natives work).", Does::Native(SET_WANTED, vec![5])),
-                row("Set Money", SOON, Does::Soon),
+                row("Add $10,000", ADD_CASH_NOTE, Does::Native(GIVE_CASH, vec![10_000])),
+                row("Add $100,000", ADD_CASH_NOTE, Does::Native(GIVE_CASH, vec![100_000])),
+                row("Add $1,000,000", ADD_CASH_NOTE, Does::Native(GIVE_CASH, vec![1_000_000])),
+                row("Add $10,000,000", ADD_CASH_NOTE, Does::Native(GIVE_CASH, vec![10_000_000])),
+                row("Infinite Stamina", "Sprint and swim without tiring, while on.", Does::NativeToggle(SET_PED_CONFIG_FLAG, vec![540, 1], Some(vec![540, 0]))),
+                row("No Ragdoll", "You stay on your feet when hit, while on.", Does::NativeToggle(SET_PED_CAN_RAGDOLL, vec![0], Some(vec![1]))),
+                row("Fast Run", "Sprint half again as fast, while on.", Does::NativeToggle(FAST_RUN, vec![1], Some(vec![0]))),
+                row("Bulletproof", "Guns don't hurt you, while on.", Does::NativeToggle(PROOF | 4, vec![1], Some(vec![0]))),
+                row("Fireproof", "Fire doesn't hurt you, while on.", Does::NativeToggle(PROOF | 8, vec![1], Some(vec![0]))),
+                row("Explosion-proof", "Explosions don't hurt you, while on.", Does::NativeToggle(PROOF | 7, vec![1], Some(vec![0]))),
+                row("No Fall Damage", "Falls don't hurt you, while on.", Does::NativeToggle(PROOF | 10, vec![1], Some(vec![0]))),
             ],
             Page::Weapons => vec![
                 row("Infinite Ammo", "No reloading, and your ammo never runs out, while on.", Does::InfiniteAmmo),
                 // Weapon collections are NPC loadouts: on the player they only take weapons away
-                // (2026-11-30). The player's weapons come from the async give-item native, which
-                // needs the script-call path (as vehicles do).
-                row("Give All Weapons", "Coming: needs the game's give-weapon function.", Does::Soon),
-                row("Weapon Spawner", "Pick any weapon. Coming: needs the game's give-weapon function.", Does::Soon),
+                // (2026-11-30). Weapons go into the inventory the way pickups add them (victory's
+                // trainer actions, from Z-ROX).
+                row("Give All Weapons", "Every weapon, 9999 rounds each; lifts the carry limits first. They appear within a moment.", Does::Native(GIVE_ALL_WEAPONS, vec![9999])),
+                row("Unlimited Carry", "Carry any number of weapons of each kind, while on.", Does::NativeToggle(CARRY, vec![1], Some(vec![0]))),
+                row("Weapon Spawner", "Pick any weapon. Coming: needs the weapons' names.", Does::Soon),
                 row("Explosive Ammo", SOON, Does::Soon),
             ],
             Page::World => vec![
@@ -307,6 +373,26 @@ impl Menu {
                 row("Weather: Thunderstorm", "Sets thunderstorm weather.", Does::Native(SET_WEATHER_TYPE, vec![0x7c1c4a13, 1, 0, 1, 2.0f32.to_bits() as u64, 0, 0])),
                 row("Weather: Hurricane", "Sets hurricane weather.", Does::Native(SET_WEATHER_TYPE, vec![0x320d0951, 1, 0, 1, 2.0f32.to_bits() as u64, 0, 0])),
                 row("Weather: Clear Override", "Clears the persistent weather override.", Does::Native(CLEAR_WEATHER_TYPE_PERSIST, vec![])),
+                row("No Traffic", "No new traffic or parked cars, while on; cars already out drive on.", Does::NativeToggle(NO_TRAFFIC, vec![1], Some(vec![0]))),
+                row("Slow Motion", "The game runs at 0.3 speed, while on (not while the game itself is slowing time).", Does::NativeToggle(SLOW_MOTION, vec![1], Some(vec![0]))),
+                row("Clear Area", "Removes the traffic and people within 60 m, a few people at a time: repeat in a crowd.", Does::Native(CLEAR_AREA, vec![60])),
+                row("Skip Cutscene", "Skips the cutscene playing, as holding the skip button does, once the game allows it.", Does::Native(SKIP_CUTSCENE, vec![])),
+                row(
+                    &format!("Density: {}%", self.density),
+                    "Fewer people and cars, for speed. Enter or Left/Right: 100% (the game's own), 50%, 25% or none.",
+                    Does::Density,
+                ),
+            ],
+            Page::CurrentVehicle => vec![
+                row("Repair & Clean", "Fixes and cleans the vehicle you're in; it shows on the next frame.", Does::Native(VEHICLE_REPAIR, vec![])),
+                row("Flip Upright", "Puts the vehicle you're in back on its wheels.", Does::Native(VEHICLE_FLIP, vec![])),
+                row("Boost", "Shoots the vehicle you're in forward at about 180 km/h.", Does::Native(VEHICLE_BOOST, vec![50])),
+                row(
+                    "Invincible Vehicle",
+                    "The vehicle you're in takes no damage and its tyres and wheels hold, while on.",
+                    Does::NativeToggle(VEHICLE_INVINCIBLE, vec![1], Some(vec![0])),
+                ),
+                row("More Power", "Half again the top speed and pull of the vehicle you're in, while on.", Does::NativeToggle(VEHICLE_POWER, vec![1], Some(vec![0]))),
             ],
             Page::Teleport => vec![row("To Waypoint", "Moves you to the active waypoint.", Does::TeleportWaypoint), row("To Safehouse", SOON, Does::Soon)],
             Page::Lab => vec![row(
@@ -364,6 +450,18 @@ impl Menu {
         self.toast = Some((text.into(), std::time::Instant::now()));
     }
 
+    /// Moves the density `dir` choices along (wrapping) and asks for it.
+    fn step_density(&mut self, dir: isize) -> Option<Ask> {
+        if !self.natives {
+            self.say("Needs a newer victory.exe");
+            return None;
+        }
+        let at = DENSITIES.iter().position(|&d| d == self.density).unwrap_or(0) as isize;
+        self.density = DENSITIES[(at + dir).rem_euclid(DENSITIES.len() as isize) as usize];
+        self.say(format!("Density: {}%", self.density));
+        Some(density_asks(self.density))
+    }
+
     /// One key; what to ask victory for, if anything.
     pub fn key(&mut self, key: Key) -> Option<Ask> {
         if key == Key::Toggle {
@@ -391,6 +489,8 @@ impl Menu {
                 let dir: isize = if key == Key::Left { -1 } else { 1 };
                 if matches!(rows.get(self.at).map(|r| &r.does), Some(Does::Size)) {
                     self.size = (self.size as isize + dir * 10).clamp(70, 160) as u32;
+                } else if matches!(rows.get(self.at).map(|r| &r.does), Some(Does::Density)) {
+                    return self.step_density(dir);
                 } else if !rows.is_empty() {
                     // A page of ten at a time in long lists.
                     self.at = (self.at as isize + dir * 10).clamp(0, rows.len() as isize - 1) as usize;
@@ -502,6 +602,7 @@ impl Menu {
                         None => self.say("Needs a newer victory.exe"),
                     },
                     Does::RightSide => self.right_side = !self.right_side,
+                    Does::Density => return self.step_density(1),
                     Does::Size | Does::Heading => {}
                 }
             }
