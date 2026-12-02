@@ -3720,7 +3720,16 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
             need_vp.push(block);
         }
     }
-    for block in need_vp {
+    // Neighbouring blocks in one call (`VICTORY_UNGUARD_RUNS`, on unless 0):
+    // each call takes the process's address-space lock, which the title's
+    // faults and the write watch's askings wait on (timeline 2026-12-01: one
+    // CopyPageMappings 28.8 ms of a frame's chain, one call per 64 KiB). A run
+    // the kernel refuses (two allocations) or that held other memory's
+    // protection goes block by block, as before.
+    need_vp.sort_unstable();
+    need_vp.dedup();
+    let runs = unguard_runs();
+    let one = |block: usize| {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
@@ -3732,12 +3741,44 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
                 VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
             }
         }
-        PROTECTED.clear(block);
+    };
+    let mut i = 0;
+    while i < need_vp.len() {
+        let mut j = i + 1;
+        while runs && j < need_vp.len() && need_vp[j] == need_vp[j - 1] + 1 {
+            j += 1;
+        }
+        let (first, n) = (need_vp[i], j - i);
+        // One protection over the whole run, read-only or writable, in one
+        // allocation: the kernel's region of like pages covers it.
+        let alike = n > 1 && {
+            use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+            // SAFETY: a plain query into a local.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe { VirtualQuery((first * BLOCK) as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            got != 0
+                && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
+                && info.BaseAddress as usize + info.RegionSize >= (first + n) * BLOCK
+        };
+        let mut old = 0;
+        // SAFETY: blocks we made read-only, all of one protection (above).
+        if !alike || unsafe { VirtualProtect((first * BLOCK) as *const _, n * BLOCK, PAGE_READWRITE, &mut old) } == 0 {
+            need_vp[i..j].iter().for_each(|&block| one(block));
+        }
+        need_vp[i..j].iter().for_each(|&block| PROTECTED.clear(block));
+        i = j;
     }
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
         tally(8, started.elapsed().as_nanos() as u64);
     }
+}
+
+/// `VICTORY_UNGUARD_RUNS`: [`unguard`] opens neighbouring blocks in one
+/// `VirtualProtect` (on unless `0`).
+fn unguard_runs() -> bool {
+    static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RUNS.get_or_init(|| std::env::var("VICTORY_UNGUARD_RUNS").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Before our own write into title memory `[at, at + len)` through the

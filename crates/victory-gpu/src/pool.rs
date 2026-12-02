@@ -620,6 +620,24 @@ static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT,
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
 static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
 
+/// The card's texture blocks now, for the memory report (`VICTORY_MEMORY_REPORT`): of the pool
+/// of 64 KiB textures and of the small ones, the blocks' bytes, the bytes their pieces hold
+/// (resting ones count) and the empty blocks kept. Blocks minus held is what the pool has made
+/// on the card and no texture uses.
+pub(crate) fn card_blocks() -> [[u64; 3]; 2] {
+    let one = |pool: &'static Mutex<Pool<ID3D12Heap>>| {
+        let p = lock(pool);
+        let mut out = [0u64; 3];
+        for block in p.blocks.iter().flatten() {
+            out[0] += block.size;
+            out[1] += block.held;
+            out[2] += u64::from(block.held == 0);
+        }
+        out
+    };
+    [one(&TEXTURES), one(&SMALL)]
+}
+
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }

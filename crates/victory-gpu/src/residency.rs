@@ -178,6 +178,7 @@ fn volume_space(root: &str) -> Option<(u64, u64)> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -211,6 +212,7 @@ fn sample_commit(now: u64) -> u64 {
         && let Some(status) = memory_status()
     {
         AVAILABLE_COMMIT.store(available_commit(&status), Ordering::Relaxed);
+        AVAILABLE_PHYSICAL.store(status.ullAvailPhys, Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
@@ -258,6 +260,22 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     has_upload_reserve(sample_commit(now), bake)
 }
 
+/// The physical memory a new staging buffer for texture work ahead of need
+/// leaves free, at least (`VICTORY_STAGING_RAM_RESERVE_MB`; unset: none).
+/// Windows commits such a buffer from the page file as readily as from RAM, so
+/// on a 16 GB PC the title and its copies page each other out (from
+/// fauxn9/Project-Echidna 0759650: a median 351 MB free and 1,100 pages read a
+/// second on an RTX 2060 PC without it).
+fn physical_reserve() -> u64 {
+    static RESERVE: OnceLock<u64> = OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        std::env::var("VICTORY_STAGING_RAM_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |mb| mb.saturating_mul(MIB))
+    })
+}
+
 /// Whether the staging allocator may commit a brand-new OS upload buffer
 /// (reusing existing free ranges in already-committed pool blocks stays open
 /// whenever `admit_texture_pass` is true).
@@ -266,7 +284,7 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    has_growth_reserve(sample_commit(now), bake) && AVAILABLE_PHYSICAL.load(Ordering::Relaxed) >= physical_reserve()
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -346,6 +364,40 @@ pub(crate) fn physical_free() -> u64 {
 
 pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
+}
+
+static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the PC's memory shared with the card (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`, the L0
+/// heaps; Windows caps it at half the RAM whatever the pagefile) is pressed: from 78 % of its
+/// budget, until under 70 % again. (From Dipuuu111/VIctory-NVIDIA-Lite 79777405.)
+fn next_shared_pressure(was: bool, budget: u64, used: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let line = if was { 70 } else { 78 };
+    u128::from(used) * 100 >= u128::from(budget) * line
+}
+
+/// Called by the once-per-second sweep with `Host::video_memory`'s numbers; without them the
+/// last state stays.
+pub(crate) fn note_shared(memory: Option<[u64; 4]>) {
+    let Some([_, _, budget, used]) = memory else { return };
+    let was = SHARED_PRESSURED.load(Ordering::Relaxed);
+    let now = next_shared_pressure(was, budget, used);
+    if now != was {
+        SHARED_PRESSURED.store(now, Ordering::Relaxed);
+        tracing::info!(
+            pressured = now,
+            shared_used_mib = used >> 20,
+            shared_budget_mib = budget >> 20,
+            "shared GPU memory pressure"
+        );
+    }
+}
+
+pub(crate) fn shared_pressured() -> bool {
+    SHARED_PRESSURED.load(Ordering::Relaxed)
 }
 
 /// How long host copies of placed textures whose title memory is no longer
@@ -757,6 +809,38 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
          GPU-visible side is system memory, alive {live_count} ({live_mb} MB){detail}, {total_count} ({total_mb} MB) \
          made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB"
     );
+    card_kinds_line(local_used, local_budget);
+}
+
+/// The card's memory by kind, in MB, next to the placement line: the texture pool's blocks (of
+/// the 64 KiB textures and the small ones) against what their textures hold, and the empty blocks
+/// kept; the copies' card sides; and the rest of what DXGI counts in use (textures of their own:
+/// render targets, depth and their twins, big textures; the swap chain, upscaling and frame
+/// generation; the driver). Blocks not held is what a pool that packs or moves textures could
+/// give back.
+fn card_kinds_line(local_used: u64, local_budget: u64) {
+    let [big, small] = crate::pool::card_blocks();
+    let [buffers, twins, windows, arenas] = crate::shadow::card_kinds();
+    let mb = |b: u64| b >> 20;
+    let known = mb(big[0] + small[0] + buffers + twins + windows + arenas);
+    tracing::info!(
+        "the card's memory by kind: texture blocks {} MB holding {} MB ({} MB not held, {} empty blocks), small-texture blocks {} MB holding {} MB ({} empty); \
+         card sides of title buffers {} MB, their before-twins {} MB, windows {} MB, arenas {} MB; \
+         the rest {} MB (textures of their own: targets, depth and twins, big ones; swap chain, upscaling, frame generation; the driver); \
+         in use {local_used} of {local_budget} MB",
+        mb(big[0]),
+        mb(big[1]),
+        mb(big[0].saturating_sub(big[1])),
+        big[2],
+        mb(small[0]),
+        mb(small[1]),
+        small[2],
+        mb(buffers),
+        mb(twins),
+        mb(windows),
+        mb(arenas),
+        local_used.saturating_sub(known),
+    );
 }
 
 #[cfg(test)]
@@ -915,5 +999,16 @@ mod tests {
         // bigger machines.
         assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
         assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
+    }
+
+    #[test]
+    fn shared_pressure_starts_at_78_percent_and_ends_under_70() {
+        let budget = 100 * MIB;
+        assert!(!next_shared_pressure(false, budget, 77 * MIB));
+        assert!(next_shared_pressure(false, budget, 78 * MIB));
+        assert!(next_shared_pressure(true, budget, 70 * MIB));
+        assert!(!next_shared_pressure(true, budget, 69 * MIB));
+        assert!(!next_shared_pressure(true, 0, 69 * MIB));
+        assert!(!next_shared_pressure(false, 0, u64::MAX));
     }
 }

@@ -62,4 +62,16 @@ fn main() {
     println!("cargo:rustc-env=VICTORY_SHADER_SOURCE_HASH={:016x}{:016x}", state[0], state[1]);
     let joined: Vec<_> = switches.into_iter().collect();
     println!("cargo:rustc-env=VICTORY_SHADER_SWITCHES={}", joined.join(","));
+    // `VICTORY_TEST_AGILITY=1`, for `cargo test -p victory-shader --lib` only:
+    // the unit tests' executable exports what Direct3D 12 reads to load the
+    // newer runtime beside it (lib.rs `agility`). Cargo has no directive for
+    // a library's unit tests alone, and this package's benches lack the
+    // symbols, so it is asked for.
+    println!("cargo:rerun-if-env-changed=VICTORY_TEST_AGILITY");
+    if std::env::var("VICTORY_TEST_AGILITY").as_deref() == Ok("1")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKPath,DATA");
+    }
 }

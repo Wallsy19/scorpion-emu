@@ -82,10 +82,11 @@ pub const BARRIERS: u32 = 256;
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=511` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// The passes that run when nothing says which: every one. [`WIDE`] is worth
+/// nothing on AMD, whose driver joins the loads, but on an RTX 2060 the
+/// title's GPU work went 74.8 -> 71.0 ms a frame with it (runs T30, T32,
+/// 2026-12-01); `VICTORY_SHADER_OPT=447` leaves it out.
+pub const DEFAULT: u32 = ALL;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -745,6 +746,59 @@ impl Module {
             }
             _ => None,
         }
+    }
+
+    /// Whether a float is finite where everything the program reads (memory,
+    /// inputs, constants) is: only reciprocals, roots, logarithms, exponentials
+    /// and divisions can make an infinity or no number of finite values here
+    /// (overflow left aside). For `VICTORY_LEGACY_MUL=data`.
+    pub(crate) fn finite_data(&self, v: V) -> bool {
+        let mut memo = HashMap::new();
+        let (mut open, mut assumed) = (Vec::new(), 0u32);
+        self.finite_in(v, 64, &mut memo, &mut open, &mut assumed)
+    }
+
+    fn finite_in(&self, v: V, depth: u32, memo: &mut HashMap<u32, bool>, open: &mut Vec<u32>, assumed: &mut u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite();
+        }
+        let V::Inst(i) = v else { return false };
+        if let Some(&f) = memo.get(&i) {
+            return f;
+        }
+        // A loop: finite if what enters it from outside is.
+        if open.contains(&i) {
+            *assumed += 1;
+            return true;
+        }
+        let Some(depth) = depth.checked_sub(1) else { return false };
+        let before = *assumed;
+        open.push(i);
+        let mut all = |xs: &[V]| xs.iter().all(|&x| self.finite_in(x, depth, memo, open, assumed));
+        let f = match &self.insts[i as usize].op {
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => all(&[*a, *b]),
+            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) | Op::Extract(..) | Op::Load(_) | Op::VolatileLoad(_) => true,
+            Op::Cast(Cast::Bitcast, x) => self.type_of(*x) != self.type_of(v) || all(&[*x]),
+            Op::Select(_, a, b) => all(&[*a, *b]),
+            Op::Phi(ins) => {
+                let ins: Vec<V> = ins.iter().map(|(x, _)| *x).collect();
+                all(&ins)
+            }
+            Op::Call(_, args) => match self.int_k(args.first().copied().unwrap_or(v)).map(|(_, c)| c) {
+                // An input, a half widened.
+                Some(4 | 131) => true,
+                // Absolute, saturate, cosine, sine, fraction, roundings, minimum, maximum, multiply-adds,
+                // a lane's value read by the others.
+                Some(6 | 7 | 12 | 13 | 22 | 26..=29 | 35 | 36 | 46 | 47 | 117 | 118) => all(&args[1..]),
+                _ => false,
+            },
+            _ => false,
+        };
+        open.pop();
+        if !f || *assumed == before {
+            memo.insert(i, f);
+        }
+        f
     }
 
     /// The constant `x` of the integer type `ty`, kept sign-extended as

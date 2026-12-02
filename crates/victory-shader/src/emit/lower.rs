@@ -1024,6 +1024,57 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// A form of `v_mul_legacy_f32` and its kin ([`legacy_form`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LegacyForm {
+    Exact,
+    Bounded,
+    Data,
+    Ieee,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`legacy_form`], for its thread only.
+    pub(super) static TEST_LEGACY: std::cell::Cell<Option<LegacyForm>> = const { std::cell::Cell::new(None) };
+}
+
+/// How `v_mul_legacy_f32` and its kin are written (`VICTORY_LEGACY_MUL`):
+/// - `exact`: both factors tested for zero, whatever the host.
+/// - `bounded`: the RDNA host's form ([`super::rdna::LEGACY`]): a plain product
+///   where neither factor can be an infinity or no number against a zero of
+///   the other, whatever the program reads (`bitcode::Module::bounded`); else one
+///   comparison. Only a zero's sign can differ.
+/// - `data`: as `bounded`, and a factor also counts as finite where the
+///   title's data is (`bitcode::Module::finite_data`): what it reads, and a float
+///   taken from an integer register, a join or a move. A 0 against an
+///   infinity or NaN in memory, or carried there by such a register, gives
+///   NaN where the console gives 0.
+/// - `ieee`: a plain product always (0 x inf is NaN).
+/// - unset: `bounded` on a host with [`super::rdna::LEGACY`] (an RDNA card, or
+///   `VICTORY_HOST_RDNA=1` with that bit of `VICTORY_RDNA_FLOAT`), as before;
+///   `data` on others (VIctory-Turing's default on NVIDIA).
+///
+/// RTX 2060, open world (VIctory-Turing, a build with #2357's integer folds and
+/// without the RDNA bit): the title's GPU work 78.4 ms a frame exact, 74.8
+/// data, 71.5 ieee (its runs T26, T30, T29, 2026-12-01). Part of the
+/// translation: the shader cache keys on the switch by name.
+pub(super) fn legacy_form() -> LegacyForm {
+    #[cfg(test)]
+    if let Some(form) = TEST_LEGACY.get() {
+        return form;
+    }
+    static ASKED: std::sync::OnceLock<Option<LegacyForm>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("VICTORY_LEGACY_MUL").as_deref().map(str::trim) {
+        Ok("bounded") => Some(LegacyForm::Bounded),
+        Ok("ieee") => Some(LegacyForm::Ieee),
+        Ok("exact") => Some(LegacyForm::Exact),
+        Ok("data") => Some(LegacyForm::Data),
+        _ => None,
+    });
+    asked.unwrap_or(if host_rdna() & super::rdna::LEGACY != 0 { LegacyForm::Bounded } else { LegacyForm::Data })
+}
+
 /// The bits of [`super::rdna`] that count on this host.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
@@ -4535,36 +4586,42 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 × anything = 0`, as in D3D9.
+    /// `0 × anything = 0`, as in D3D9, in the form [`legacy_form`] picks.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
-            let zero = self.s.m.f32(0);
-            // A product is not 0 only where one factor is 0 and the other an
-            // infinity or no number: never of a value with itself, nor of two
-            // finite ones, and only where the finite one of two is 0.
-            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
-            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
-                return m;
-            }
-            let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
-                _ => {
-                    let (a, b) = (self.unary(6, a), self.unary(6, b));
-                    self.binary(36, a, b)
-                }
-            };
-            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-            return self.s.m.select(c, z, zero, m);
-        }
+        let form = legacy_form();
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        match form {
+            LegacyForm::Ieee => return m,
+            LegacyForm::Exact => {
+                let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+                let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+                let z = self.s.m.bin(c, Bin::Or, az, bz);
+                return self.s.m.select(c, z, zero, m);
+            }
+            LegacyForm::Bounded | LegacyForm::Data => {}
+        }
+        // A product is not 0 only where one factor is 0 and the other an
+        // infinity or no number: never of a value with itself, nor of two
+        // finite ones, and only where the finite one of two is 0.
+        let data = form == LegacyForm::Data;
+        let finite = |l: &Self, x: V| l.s.m.bounded(x, 12).is_some() || data && l.s.m.finite_data(x);
+        let (fa, fb) = (finite(self, a), finite(self, b));
+        let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+        if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+            return m;
+        }
+        let asked = match (fa, fb) {
+            (true, _) => a,
+            (_, true) => b,
+            _ => {
+                // (the host's minimum gives the other of a NaN: 0 against NaN is 0)
+                let (a, b) = (self.unary(6, a), self.unary(6, b));
+                self.binary(36, a, b)
+            }
+        };
+        let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
         self.s.m.select(c, z, zero, m)
     }
 

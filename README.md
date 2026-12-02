@@ -6,7 +6,63 @@ handful of fixes and settings on top, put together over a few days in late
 November 2026 and kept level with that project. No files of the title are part
 of it, and none are shared: you need your own dump of a copy you own.
 
-## Latest (2026-12-01)
+## Latest (2026-12-02)
+
+### What is known
+
+Measured at the spawn on the RTX 2060 below (median of world frames, FSR 3
+frame generation on, DLSS Performance at 1080p):
+
+| Build / change | Real fps | Stalls over 0.3 s |
+| --- | --- | --- |
+| 2026-12-01 build | 6.3 | 7, up to 11 s |
+| This build | 7.9 (7.5 with frame generation) | 0 |
+| + `VICTORY_GUARD_HOT=50` | 8.4 | 0 |
+| + `VICTORY_AHEAD_GAP_KB=65536` | 8.6 | 0 |
+| Same, with the RAM moved to **dual channel** | **11.2** (~22 shown) | 0 |
+
+- **The stalls (0.4-11 s) are gone.** They came from two ports taken in
+  2026-11-30: the weak-reference buffer sweep and the tier-by-tier buffer
+  lookup. Both are reverted.
+- **RAM in dual channel gave +30%.** Both sticks were in one channel. If your
+  board has four slots, put two sticks in A2 and B2 (the second and fourth slot
+  from the CPU). The emulator spends much of each frame copying title memory,
+  so memory bandwidth counts.
+- **FSR 3 frame generation stays on.** It used to switch off whenever a frame
+  came late; now it allows two late frames first (`VICTORY_FG_PREPARE_GRACE`,
+  from the idea of upstream PR #3863).
+- **Where a frame goes** (~89 ms): about 52 ms copying title memory between
+  RAM and the card (4,500 copies a frame), about 41 ms waiting for results to
+  come back, and the card itself 87-97 ms running the translated shaders. All
+  12 CPU threads are close to busy.
+- **Video memory is over budget**: 5.6-5.85 GB in use against 5.14 GB. Roads
+  in the distance that load and then turn white are most likely this.
+- **Skipped draws**: about 780 ray-tracing passes a frame are left out on
+  purpose (no structure builder yet). They cost no card time.
+- Kept as defaults in the launcher: `VICTORY_GUARD_HOT=50`,
+  `VICTORY_AHEAD_GAP_KB=65536`. Tried and dropped: `VICTORY_LIST_PRIORITY=-1`
+  (7.4), title memory in place (`VICTORY_INPLACE=3`, 8.1: the card could map
+  only 108 of 1,760 windows).
+- Also in this build: neighbouring write-guarded blocks are opened in one
+  call (`VICTORY_UNGUARD_RUNS`); cheaper forms of the console's legacy
+  multiply and four-dword loads in the translator (from VIctory-Turing, about
+  78 -> 71 ms of card time a frame there); the Skip Cutscene site in the
+  Scorpion menu fixed (not yet tried in game); shader unit tests pass 546 of
+  546 on the card with `VICTORY_TEST_AGILITY=1`.
+
+### What we are working towards
+
+1. **Less video memory without a worse picture.** The memory report now splits
+   the card's memory by kind (texture blocks, title buffers, windows). Next run
+   reads it to see what is held and wasted.
+2. **Fewer buffers made and freed.** About 35 card buffers a second are
+   created and dropped; NVIDIA's driver is slow at that (RPCS3 fixed the same
+   problem by reusing them).
+3. **Less CPU work per frame**: fewer copies of title memory, and a probe of
+   whether the NVIDIA driver can map title memory onto the card without a copy.
+4. Whether the white roads come from memory pressure or the translator.
+
+## 2026-12-01
 
 - **Upstream merged again**: VIctory-NVIDIA up to 2026-11-30. The hair bug
   that came with it (long spiky strands on every character, from upstream PR
@@ -406,7 +462,7 @@ both fix it, each at a cost; a cheaper fix is still to be found.
 | --- | --- |
 | CPU | AMD Ryzen 5 5600X (6 cores, 12 threads), Windows power plan High performance |
 | GPU | NVIDIA GeForce RTX 2060, 6 GB; undervolted to 1800 MHz at 900 mV, memory +496 MHz |
-| RAM | 32 GB DDR4-3200 |
+| RAM | 32 GB DDR4-2666, dual channel (2x16 GB) |
 | OS | Windows 10 (19045), D3D12 Agility SDK 1.614.1 |
 | Display | 2560x1440 |
 

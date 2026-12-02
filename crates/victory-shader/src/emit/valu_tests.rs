@@ -2374,7 +2374,11 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         let mut written = Vec::new();
         for bits in [0, super::rdna::ALL] {
             lower::TEST_RDNA.set(Some(bits));
+            // (the exact legacy multiply against the RDNA host's, which an
+            // unset VICTORY_LEGACY_MUL picks where the RDNA bit is on)
+            lower::TEST_LEGACY.set((bits == 0).then_some(lower::LegacyForm::Exact));
             let shader = build_valu_cs(&body);
+            lower::TEST_LEGACY.set(None);
             lower::TEST_RDNA.set(None);
             written.push(shader.dxil.clone());
             let mut all = Vec::new();

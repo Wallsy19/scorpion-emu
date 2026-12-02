@@ -346,6 +346,8 @@ struct Live {
     reported_presents: bool,
     /// The generation rectangle (`VICTORY_FG_RECT`; the whole back buffer by default).
     bars: super::fg_rect::Bars,
+    /// Presents in a row without a prepare dispatch (for [`prepare_grace`]).
+    missed: u32,
 }
 
 // SAFETY: FidelityFX contexts, used under the lock by one thread at a time.
@@ -626,7 +628,7 @@ fn make_swap_chain(
         swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None,
         frame_id: 0, refused: None, ml, missing_camera: Default::default(), reset_history: true,
         first_present_count: None, generated_start: 0, prepare_start: 0, reported_presents: false,
-        bars: super::fg_rect::Bars::new(),
+        bars: super::fg_rect::Bars::new(), missed: 0,
     });
     ML_ACTIVE.store(ml.is_some(), Release);
     SWAP_CHAIN.store(true, Release);
@@ -924,7 +926,20 @@ pub(crate) fn before_present(
             once!(warn, code, "FSR 3 frame generation: the prepare dispatch failed");
         }
     }
-    let on = prepared && wanted;
+    // Prepare grace (the idea of upstream PR #3863, written here from its
+    // description: the upstream diff could not be fetched). On a fast camera
+    // pan with a CPU-bound submit, a present can come before the upscaling
+    // that belongs to it, so there is nothing to prepare; switching generation
+    // off for that one present dropped the picture to the base frame rate and
+    // re-armed it a present later. While generation ran on the last present,
+    // it stays on for up to `VICTORY_FG_PREPARE_GRACE` presents in a row
+    // without a prepare (default 2, 0: off as before). FidelityFX then
+    // generates from the last prepared depth and motion vectors (its two
+    // prepare slots, `MAX_QUEUED_FRAMES` = 2 in SDK 2.4) and from fresh optical
+    // flow. FSR 3 only: FSR 4 without a matched camera keeps resetting.
+    live.missed = if prepared { 0 } else { live.missed.saturating_add(1) };
+    let grace_hold = !prepared && wanted && live.ml.is_none() && ON.load(Relaxed) && live.missed <= prepare_grace();
+    let on = (prepared || grace_hold) && wanted;
     let mut configure = ConfigureFrameGeneration {
         header: Header::new(CONFIGURE_FRAMEGENERATION),
         swap_chain: swap_chain.as_raw(),
@@ -962,7 +977,7 @@ pub(crate) fn before_present(
         }
     }
     if ON.swap(on, Relaxed) != on {
-        tracing::info!(on, frame_id, "FSR 3 frame generation switched");
+        tracing::info!(on, frame_id, prepared, grace_hold, missed = live.missed, "FSR 3 frame generation switched");
     }
     if on {
         PRESENTS_ON.fetch_add(1, Relaxed);
@@ -1080,6 +1095,18 @@ fn create_flags(camera: &plan::Camera, format: DXGI_FORMAT) -> u32 {
         flags |= FG_HIGH_DYNAMIC_RANGE;
     }
     flags
+}
+
+/// `VICTORY_FG_PREPARE_GRACE`: presents in a row without a prepare dispatch
+/// that FSR 3 frame generation stays on through (default 2, at most 2: the
+/// SDK keeps two prepare slots; 0 turns it off). Upstream PR #3863.
+fn prepare_grace() -> u32 {
+    static GRACE: OnceLock<u32> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let grace = std::env::var("VICTORY_FG_PREPARE_GRACE").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(2).min(2);
+        tracing::info!(grace, "FSR 3 frame generation: prepare grace (VICTORY_FG_PREPARE_GRACE)");
+        grace
+    })
 }
 
 /// `VICTORY_FSR_FRAMEGEN_DEBUG=1`: tear and pacing lines drawn.

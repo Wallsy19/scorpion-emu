@@ -300,7 +300,8 @@ const SITES: [(&str, usize, usize, u64); 39] = [
     ("anim scene manager read", 0x0315_6012, 7, 0x27B2_78EA_5FDD_8C82),
     ("anim scene manager lock read", 0x0315_6001, 7, 0xDF5D_38B8_542D_0F27),
     ("ReadLock_Enter", READ_LOCK_ENTER, 24, 0x7FEE_7B36_B9E8_60C3),
-    ("ReadLock_Leave", READ_LOCK_LEAVE, 24, 0x9AD8_3DC9_8D18_56EF),
+    // 16 bytes, not Z-ROX's 24: the load of the TLS array at +16 is rewritten at load ([`CUTSCENE_SITES`]).
+    ("ReadLock_Leave", READ_LOCK_LEAVE, 16, 0xFFEC_BC99_1AEB_6DF8),
     ("AnimScene_CanSkipById", ANIM_SCENE_CAN_SKIP, 24, 0xD7E9_0747_2EEE_877F),
     ("AnimScene_TriggerSkipById", ANIM_SCENE_SKIP, 24, 0x259A_194A_6751_00EF),
 ];
@@ -319,19 +320,61 @@ fn read_bytes(at: usize, n: usize) -> Option<Vec<u8>> {
     (ok && got == n).then_some(out)
 }
 
-/// Whether every site holds what Z-ROX expects (checked once).
-fn verified(base: usize, size: usize) -> bool {
-    static OK: OnceLock<bool> = OnceLock::new();
+/// The sites only Skip Cutscene uses. One of them differing turns that action off, not all.
+///
+/// On the RTX 2060 PC (2026-12-01) `ReadLock_Leave` matched on disk but not in the running
+/// image at the first action, 19:34, and every action went off with it: weapons, carry, the
+/// proofs, fast run. The rest matched. The cause is the loader's static TLS redirect
+/// (`victory_loader` `tls::redirect`, right after the image is mapped: index 25 and 26 in those
+/// runs, 53,246 loads): it makes every `mov r64, gs:[58h]` a `call` of its thunk and four nops,
+/// and the function's first such load starts 16 bytes in, so 8 of its 9 bytes lay in the site.
+/// The call's displacement depends on where the thunk page landed, so the site now stops before
+/// the load (16 bytes), as `heap_sites` rows do.
+const CUTSCENE_SITES: [&str; 6] = [
+    "anim scene manager read",
+    "anim scene manager lock read",
+    "ReadLock_Enter",
+    "ReadLock_Leave",
+    "AnimScene_CanSkipById",
+    "AnimScene_TriggerSkipById",
+];
+
+/// Which of the trainer's actions the running image allows ([`verified`]).
+#[derive(Clone, Copy)]
+struct Verified {
+    /// Every site but [`CUTSCENE_SITES`] holds what Z-ROX expects: the actions.
+    core: bool,
+    /// [`CUTSCENE_SITES`] do too: Skip Cutscene.
+    cutscene: bool,
+}
+
+/// Whether the sites hold what Z-ROX expects (checked once), every site that differs named.
+fn verified(base: usize, size: usize) -> Verified {
+    static OK: OnceLock<Verified> = OnceLock::new();
     *OK.get_or_init(|| {
+        let mut ok = Verified { core: true, cutscene: true };
         for (name, rva, len, want) in SITES {
             let got = (rva + len <= size).then(|| read_bytes(base + rva, len)).flatten().map(|b| fnv1a(&b));
             if got != Some(want) {
-                tracing::warn!(site = name, rva = format_args!("{rva:#x}"), "trainer actions off: the title differs from Series 1.0.2.1 here");
-                return false;
+                let cutscene = CUTSCENE_SITES.contains(&name);
+                tracing::warn!(
+                    site = name,
+                    rva = format_args!("{rva:#x}"),
+                    readable = got.is_some(),
+                    off = if cutscene { "Skip Cutscene" } else { "every trainer action" },
+                    "trainer: the title differs from Series 1.0.2.1 here"
+                );
+                if cutscene {
+                    ok.cutscene = false;
+                } else {
+                    ok.core = false;
+                }
             }
         }
-        tracing::info!(sites = SITES.len(), "trainer actions ready (Series 1.0.2.1)");
-        true
+        if ok.core {
+            tracing::info!(sites = SITES.len(), skip_cutscene = ok.cutscene, "trainer actions ready (Series 1.0.2.1)");
+        }
+        ok
     })
 }
 
@@ -880,7 +923,14 @@ unsafe fn skip_cutscenes(base: usize) -> (usize, usize) {
 pub unsafe fn run(base: usize, size: usize, player: [u64; 2], id: usize, extra: &[u64]) {
     static LOGGED: AtomicUsize = AtomicUsize::new(0);
     let first = |n: usize| LOGGED.fetch_add(1, Ordering::Relaxed) < n;
-    if !verified(base, size) {
+    let ok = verified(base, size);
+    if !ok.core {
+        return;
+    }
+    if id == SKIP_CUTSCENE && !ok.cutscene {
+        if first(40) {
+            tracing::warn!("trainer: Skip Cutscene off, its sites differ (the other actions stay on)");
+        }
         return;
     }
     let arg = extra.first().copied().unwrap_or(0);

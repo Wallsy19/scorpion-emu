@@ -3643,6 +3643,7 @@ fn still_refuses_a_divergent_mask_exchange_outside_the_recognised_loop_pattern()
         Ok(_) => panic!("divergent exchange was accepted"),
     };
     assert!(err.contains("lane mask"), "expected the existing lane-mask refusal, got: {err}");
+}
 
 /// Builds a 64-thread console wave64 compute program with no lane reads and no LDS where
 /// `writer` loads, increments, and stores `uav[2 * group_id]`, and `reader` subsequently loads

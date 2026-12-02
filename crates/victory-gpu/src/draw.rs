@@ -1341,6 +1341,13 @@ mod first_upload_window_tests {
         assert_eq!(crate::resource::placed_bytes(&buf), None);
         assert_ne!(buf[0], tex2d[0]);
     }
+
+    #[test]
+    fn full_card_hold_gives_cold_slots_a_bounded_retry_and_sampled_wake() {
+        use crate::descriptor::host::Told;
+        assert!(matches!(super::full_card_hold(500, 120, false), Told::Held { due: 740, wake_on_sample: true }));
+        assert!(matches!(super::full_card_hold(500, 120, true), Told::Held { due: 620, wake_on_sample: false }));
+    }
 }
 
 /// The look count of a slot a look found changed with nothing told of it
@@ -1409,8 +1416,8 @@ pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 /// Whether a pass over the textures picked by index on a full card holds
 /// back the slots that need a new host copy (`VICTORY_FULL_CARD_PASS=0`:
 /// no, as before: they stay due, each pass looks at the same ones again
-/// and stops at the 257th). Held back, such a slot is looked at again
-/// after about four seconds or as soon as the card has room, and the pass
+/// and stops at the 257th). Held back, such a slot has a retry deadline
+/// and wakes sooner when the card has room; the pass
 /// goes on to the slots behind it: the ones whose host copy exists and
 /// only wants bringing up to date, and the ones whose memory went (letting
 /// their host copies go is what makes room). What is uploaded while the
@@ -1418,6 +1425,20 @@ pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 fn full_card_pass() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").is_none_or(|v| v != "0"))
+}
+
+/// A full card's cold slots get twice the usual retry delay to limit queue
+/// churn. Indefinite holds could leave a visible texture untried in #3832's
+/// pier test when neither a sampled mark nor room returned. A sampled mark
+/// can still wake a cold slot before its deadline. Visible slots, those
+/// retaining an older view, and those hitting the small-copy cap keep the
+/// usual delay and do not wake early on every pass.
+fn full_card_hold(frame: u64, most: u64, regular_retry: bool) -> crate::descriptor::host::Told {
+    let delay = if regular_retry { most } else { 2 * most };
+    crate::descriptor::host::Told::Held {
+        due: frame.saturating_add(delay),
+        wake_on_sample: !regular_retry,
+    }
 }
 
 /// Whether a texture that has its host copy is still brought up to date
@@ -1566,7 +1587,7 @@ impl Tells<'_> {
                     host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
                 }
                 Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
-                Told::Held(due) => host.texture_slot_held(index, write, due),
+                Told::Held { due, wake_on_sample } => host.texture_slot_held(index, write, due, wake_on_sample),
             });
             return;
         }
@@ -4567,6 +4588,12 @@ impl State {
             let mut placed_len = 1u64;
             let mut is_texture = false;
             let mut first_upload = false;
+            // Pre-checked for `View::Placed` on a full card so slots with no
+            // host copy that cannot be admitted as a first upload or small copy
+            // skip the kernel `VirtualQuery` (`mapped_bytes`) and `away` lock.
+            let mut made_checked: Option<bool> = None;
+            let mut room_first_checked: Option<(bool, bool)> = None;
+            let mut revisit_placed = false;
             // The view the slot holds now, read once for the looks below.
             let (held, held_key) = rest(1, || {
                 heap.handle(index).and_then(|handle| host.prepare_texture_slot(index, handle))
@@ -4578,6 +4605,41 @@ impl State {
                 let first = crate::resource::first_mip(desc);
                 let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
                 placed_len = len;
+                if !room {
+                    let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
+                    made_checked = Some(made);
+                    // A rewrite can leave the old view on screen until the
+                    // new one uploads. It must still reach the away check,
+                    // which lets its host copy go even on a full card.
+                    revisit_placed = made || rest(1, || host.made(index));
+                    if !made {
+                        let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
+                        let room_first = visible && rest(6, || crate::resource::room_for_first_upload(memory, len));
+                        let has_small_room = crate::resource::small_room(memory);
+                        let small_room = crate::resource::small_when_full() && has_small_room;
+                        let small_can_try = small_room && small_made < SMALL_PER_PASS;
+                        if !room_first && !revisit_placed && !small_can_try {
+                            let small_capped = small_room && small_made >= SMALL_PER_PASS;
+                            if small_made >= SMALL_PER_PASS {
+                                crate::resource::SMALL_WHY[7].fetch_add(1, Ordering::Relaxed);
+                            } else if !has_small_room {
+                                crate::resource::SMALL_WHY[8].fetch_add(1, Ordering::Relaxed);
+                            }
+                            refused += 1;
+                            outcome(slot_outcome::HELD);
+                            if full_card_pass() {
+                                tells.tell(index, write, full_card_hold(frame, most, visible || small_capped));
+                                if refused > 1024 {
+                                    break;
+                                }
+                            } else if refused > 256 {
+                                break;
+                            }
+                            continue;
+                        }
+                        room_first_checked = Some((visible, room_first));
+                    }
+                }
                 let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -4636,7 +4698,9 @@ impl State {
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             if !room && is_texture {
-                let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
+                let made = made_checked.unwrap_or_else(|| {
+                    rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)))
+                });
                 let has_its_texture = reupload_when_full() && made;
                 if !has_its_texture {
                     // A slot with no host texture at all is the black face:
@@ -4644,8 +4708,12 @@ impl State {
                     // number of first uploads just over the line, up to the
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
-                    let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                    if visible && rest(6, || crate::resource::room_for_first_upload(memory, reserve)) {
+                    let (visible, room_first) = room_first_checked.unwrap_or_else(|| {
+                        let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
+                        let ok = visible && rest(6, || crate::resource::room_for_first_upload(memory, reserve));
+                        (visible, ok)
+                    });
+                    if room_first {
                         let has_commit = rest(6, || crate::residency::admit_texture_pass(required));
                         match first_upload_reserve(reserve, memory, has_commit) {
                             WindowAdmission::Admitted => first_upload = true,
@@ -4661,6 +4729,10 @@ impl State {
                     // its slot shows it, blurred, not the neutral texture or
                     // the texture it showed before; it grows when there is
                     // room (`resource::grow_small`).
+                    let small_capped = !first_upload
+                        && crate::resource::small_when_full()
+                        && small_made >= SMALL_PER_PASS
+                        && crate::resource::small_room(memory);
                     let small = !first_upload
                         && if small_made >= SMALL_PER_PASS {
                             crate::resource::SMALL_WHY[7].fetch_add(1, Ordering::Relaxed);
@@ -4698,10 +4770,8 @@ impl State {
                         refused += 1;
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
-                            // Held back for the frames of about four seconds
-                            // (`most`), or until the card has room; the pass
-                            // goes on, within a count that bounds one pass.
-                            tells.tell(index, write, Told::Held(frame + most));
+                            let retry = visible || revisit_placed || small_capped;
+                            tells.tell(index, write, full_card_hold(frame, most, retry));
                             if refused > 1024 {
                                 break;
                             }
@@ -8299,6 +8369,76 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{SharedTables, staging_budget_per_frame};
+
+    #[test]
+    fn a_full_card_pass_releases_a_streamed_out_older_view() {
+        use crate::descriptor::{create_heap, create_placed_srv, heap};
+        use crate::object::{S_OK, This, slot};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        // Isolate the texture budget and the away timer from the other tests.
+        const CHILD: &str = "VICTORY_TEST_FULL_CARD_AWAY";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "draw::tests::a_full_card_pass_releases_a_streamed_out_older_view"])
+                .env(CHILD, "1")
+                .env("VICTORY_TEXTURE_BUDGET_MB", "0")
+                .env("VICTORY_TEXTURE_AWAY_MS", "0")
+                .env("VICTORY_KEEP_VIEWS", "1")
+                .env("VICTORY_GONE_NEUTRAL", "0")
+                .env("VICTORY_FULL_CARD_PASS", "1")
+                .env("VICTORY_SMALL_WHEN_FULL", "0")
+                .env("VICTORY_HEAP_TEXTURES", "1")
+                .env("VICTORY_TEXTURE_STAGE_MB", "64")
+                .output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        let Some(device) = crate::host::host() else { return };
+        let null: This = std::ptr::null();
+        let mut title = null;
+        // Four shader-visible view slots, with the optional placement zeroed.
+        let heap_desc = [0u32, 4, 1, 0, 0, 0, 0, 0];
+        assert_eq!(create_heap(null, heap_desc.as_ptr().cast(), &crate::resource::PAGEABLE_IIDS[0], &mut title), S_OK);
+        let title_heap = heap(title);
+        let host_heap = title_heap.host().unwrap();
+        let handle = title_heap.handle(0).unwrap();
+        let untouched = title_heap.handle(1).unwrap();
+        const BYTES: usize = 1 << 16;
+        // SAFETY: a private allocation for this test, kept reserved until the end.
+        let backing = unsafe { VirtualAlloc(std::ptr::null(), 2 * BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!backing.is_null());
+        let view_at = |address: u64, mip, levels| {
+            [28, 4, 0x1688, 0, mip, levels, 0, 0, 0, 0, address as u32, (address >> 32) as u32, 0, 0, 0, 0]
+        };
+        let shape = [3, 0, 0, 0, 64, 0, 64, 0x20001, 28, 1, 0, 1, 0, 0];
+        let address = backing as u64;
+        create_placed_srv(null, &shape, &view_at(address, 1, 1), handle);
+        assert!(host_heap.mirror(0, handle, true).is_some());
+        assert!(host_heap.texture_slot_made_from(0, handle));
+
+        // Keep the old mip view whilst its replacement waits for upload.
+        create_placed_srv(null, &shape, &view_at(address, 0, 2), handle);
+        create_placed_srv(null, &shape, &view_at(address + BYTES as u64, 0, 2), untouched);
+        assert!(host_heap.texture_slot_shows_other(0, handle));
+        assert!(!host_heap.texture_slot_made_from(0, handle));
+        assert!(!host_heap.made(1));
+        let memory = device.video_memory();
+        assert!(!crate::resource::room(memory));
+        assert!(!crate::resource::room_for_first_upload(memory, BYTES as u64));
+
+        // SAFETY: decommit the two textures in the test's own live reservation.
+        assert_ne!(unsafe { VirtualFree(backing, 2 * BYTES, MEM_DECOMMIT) }, 0);
+        let list = device.new_list().unwrap();
+        super::State::default().heap_textures(&list, title_heap, host_heap, None);
+        assert!(!host_heap.made(0), "the old descriptor still keeps a streamed-out texture");
+        assert_eq!(host_heap.texture_slots_room(crate::frame::current()), 1, "only the cold slot waits for card room");
+        slot::<extern "system" fn(This) -> u32>(title, 0x10)(title);
+        // SAFETY: free the entire reservation allocated by this test.
+        assert_ne!(unsafe { VirtualFree(backing, 0, MEM_RELEASE) }, 0);
+    }
 
     #[test]
     fn shared_tables_go_back_with_the_last_list() {

@@ -9,7 +9,7 @@ use super::{Cast, Module, Op, Tag, Term, V};
 use std::cell::RefCell;
 
 /// The kinds, in the order of [`Census::counts`].
-pub const KINDS: [&str; 26] = [
+pub const KINDS: [&str; 30] = [
     "total",
     "arith",
     "math_call",
@@ -36,6 +36,14 @@ pub const KINDS: [&str; 26] = [
     "clamp",
     "loop_counter",
     "blocks",
+    // Of the `handle`s, those made from the descriptor heap
+    // (`createHandleFromHeap`): with a uniform index or a `nonUniform` one;
+    // and by index value, the first handle of each (distinct slots) and the
+    // ones after it of the same value and heap (the same slot again).
+    "heap_uniform",
+    "heap_nonuniform",
+    "heap_slots",
+    "heap_same_slot",
 ];
 
 /// Instruction counts of one written module, by [`KINDS`].
@@ -194,6 +202,8 @@ impl Module {
             }
         }
         let mut c = Census::default();
+        let heap_call: Vec<bool> = self.funcs.iter().map(|f| f.name == "dx.op.createHandleFromHeap").collect();
+        let mut slots = std::collections::HashSet::new();
         for (b, blk) in self.blocks.iter().enumerate() {
             if !seen[b] {
                 continue;
@@ -221,6 +231,16 @@ impl Module {
                     Op::Call(f, _) => call_kind[*f as usize],
                 };
                 c.counts[at] += 1;
+                // (opcode, index, sampler heap, non-uniform)
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && heap_call[*f as usize]
+                    && let [_, index, sampler, non_uniform] = args[..]
+                {
+                    let nu = self.int_k(non_uniform).is_some_and(|(_, x)| x != 0);
+                    c.counts[k(if nu { "heap_nonuniform" } else { "heap_uniform" })] += 1;
+                    let first = slots.insert((index, sampler));
+                    c.counts[k(if first { "heap_slots" } else { "heap_same_slot" })] += 1;
+                }
                 match self.tags.get(&i) {
                     Some(Tag::Guard) => c.counts[k("guard_select")] += 1,
                     Some(Tag::Clamp) => c.counts[k("clamp")] += 1,
