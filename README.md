@@ -6,6 +6,32 @@ handful of fixes and settings on top, put together over a few days in late
 November 2026 and kept level with that project. No files of the title are part
 of it, and none are shared: you need your own dump of a copy you own.
 
+## Easiest way to play: Scorpion AIO Launcher
+
+**[Download Scorpion AIO Launcher Setup](https://github.com/Wallsy19/scorpion-emu/releases/latest)**
+(Windows 10/11, 64-bit). No PowerShell, no commands, no settings to look up:
+
+1. **Install it** where you like. The emulator is built in.
+2. **It finds your game** on your drives, even if the folder or exe was renamed.
+3. **Press PLAY.** It checks your PC (graphics card, video memory, CPU, RAM,
+   display), picks the best settings known for it, and downloads anything
+   missing first (Visual C++ runtime, Direct3D 12 on Windows 10, NVIDIA DLSS,
+   AMD FSR 3). New to this build? Press **Preload, then PLAY** once for smooth
+   play after.
+4. **Something wrong? One click.** If the game crashes, the report fills itself
+   out (your PC, settings and the error log, with your user and PC names taken
+   out): press Send and post it.
+
+Also: mod menu on or off (F4 in game), dark mode, uninstall from Windows
+Settings > Apps.
+
+It is a **work in progress**: the settings are a first guess from one PC, and
+every report makes them better. Windows SmartScreen or an antivirus may warn
+about it (new, not code-signed, and an emulator rewrites program memory): that
+is a false positive, and the release page gives the SHA-256 to check. If you are
+not sure, don't use it. The launcher is closed source; the emulator inside is
+this repository.
+
 ## Latest (2026-12-02)
 
 ### What is known
