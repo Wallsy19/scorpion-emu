@@ -52,17 +52,19 @@ upstream merge of 2026-12-01), FSR 3 frame generation on:
 
 - **White textures since the 2026-12-01 upstream merge**: roads and ground
   draw white, foliage has white bits, skin looks pale with a net pattern, the
-  bed indoors is speckled and rooms look washed out. They fill in slowly over
-  time but do not all clear. The build before that merge draws them right
-  (but its card time is ~25% higher). Ruled out so far: video memory and
-  texture room settings, the wide shader pass, write-guard runs, the exact
-  legacy multiply, upstream's two texture-queue commits, and the nine play
-  defaults the merge added. Next: upstream's later texture rework.
+  bed indoors is speckled and rooms look washed out. Some fill in after a
+  while, not all. The build before that merge draws them right, but its card
+  time is ~25% higher. A test merge of upstream's later texture rework fixes
+  them too, but the card then takes 140-195 ms a frame instead of ~84. A
+  bisect is narrowing down the change that broke them.
+- Some vehicles, boats and clothes can draw flat neon green: shaders write
+  per-object tints through views the emulator does not see declared, and
+  refreshes send older data over them. `VICTORY_SEND_CHANGED=1` or
+  `VICTORY_PORT_CONSTANTS=1` fix it at a large cost. Not re-checked since the
+  upstream merges.
+- Character arms can flicker black; a single house can draw black.
 - With `VICTORY_SHADER_OPT=447` (wide pass off) bodies flicker black and white.
 - Skip Cutscene in the Scorpion menu: fixed in code, not yet tried in game.
-- Some vehicles, boats and clothes draw flat neon green now and then (see
-  "What this fork changes"). Character arms can flicker black; a single
-  house can draw black.
 - "Device hung" (0x887A0006) a minute or so into the world: try
   `VICTORY_DYNAMIC_SLOTS=262144` and report (it gives the title its
   descriptor slots back, at the risk of dropped draws where a new area
@@ -70,45 +72,28 @@ upstream merge of 2026-12-01), FSR 3 frame generation on:
 - Ending the game from outside (Task Manager, a script that kills it) loses
   the pipelines it compiled that session: close it with the X or Alt+F4.
 
-### What is known
+### Where a frame goes
 
-- **The stalls (0.4-11 s) are gone.** They came from two ports taken in
-  2026-11-30: the weak-reference buffer sweep and the tier-by-tier buffer
-  lookup. Both are reverted.
-- **FSR 3 frame generation stays on.** It used to switch off whenever a frame
-  came late; now it allows two late frames first (`VICTORY_FG_PREPARE_GRACE`,
-  from the idea of upstream PR #3863).
-- **Where a frame goes** (~89 ms): about 52 ms copying title memory between
+- **~89 ms a frame at the spawn**: about 52 ms copying title memory between
   RAM and the card (4,500 copies a frame), about 41 ms waiting for results to
   come back, and the card itself 87-97 ms running the translated shaders. All
   12 CPU threads are close to busy.
-- **Video memory is over budget**: 5.6-5.85 GB in use against 5.14 GB. Roads
-  in the distance that load and then turn white are most likely this.
+- **Video memory is over budget**: 5.6-5.85 GB in use against 5.14 GB.
 - **Skipped draws**: about 780 ray-tracing passes a frame are left out on
   purpose (no structure builder yet). They cost no card time.
-- Kept as defaults in the launcher: `VICTORY_GUARD_HOT=50`,
-  `VICTORY_AHEAD_GAP_KB=65536`. Tried and dropped: `VICTORY_LIST_PRIORITY=-1`
-  (7.4), title memory in place (`VICTORY_INPLACE=3`, 8.1: the card could map
-  only 108 of 1,760 windows).
-- Also in this build: neighbouring write-guarded blocks are opened in one
-  call (`VICTORY_UNGUARD_RUNS`); cheaper forms of the console's legacy
-  multiply and four-dword loads in the translator (from VIctory-Turing, about
-  78 -> 71 ms of card time a frame there); the Skip Cutscene site in the
-  Scorpion menu fixed (not yet tried in game); shader unit tests pass 546 of
-  546 on the card with `VICTORY_TEST_AGILITY=1`.
 
 ### What we are working towards
 
-1. **Less video memory without a worse picture.** The memory report now splits
-   the card's memory by kind (texture blocks, title buffers, windows). Next run
-   reads it to see what is held and wasted.
-2. **Fewer buffers made and freed.** About 35 card buffers a second are
+1. **The white textures** (see Known bugs): find the change that broke them
+   and fix it without the texture rework's cost.
+2. **Less video memory without a worse picture.** The memory report splits
+   the card's memory by kind (texture blocks, title buffers, windows); next is
+   reading what is held and wasted.
+3. **Fewer buffers made and freed.** About 35 card buffers a second are
    created and dropped; NVIDIA's driver is slow at that (RPCS3 fixed the same
    problem by reusing them).
-3. **Less CPU work per frame**: fewer copies of title memory, and a probe of
+4. **Less CPU work per frame**: fewer copies of title memory, and a probe of
    whether the NVIDIA driver can map title memory onto the card without a copy.
-4. **The white textures** (see Known bugs): merging upstream's texture rework
-   (texture park, texture quality setting, shared targets off).
 
 ## Testers wanted
 
@@ -295,37 +280,36 @@ a recording.
 
 ## What this fork changes
 
-Each fix was measured on the PC below.
+On top of VIctory-NVIDIA (merged up to 2026-11-30), measured on the PC below.
 
-| Fix | What was wrong | What it does now |
-| --- | --- | --- |
-| **~25 ms a frame faster in busy views** | Title buffers under 1 MB were copied and compared on the CPU, about 25 MB a frame | `VICTORY_CARD_BUFFERS_MIN_KB=64`: compared on the card instead. 120 -> 95 ms a frame at the same draw count, 36 of 36 samples faster, the picture unchanged |
-| **Sound breaking up with frame generation on** | With frame generation on, the emulator's threads kept every processor busy and the audio decoder fell behind | The decoder runs in Windows' "Pro Audio" class at the highest priority (`VICTORY_AUDIO_PRIORITY=0` turns this off): clean sound at full frame rate |
-| **Sharper picture, no cost** | Output at 1920x1080, stretched to the display | Output at the display's size. The title renders 960x540 either way, so only DLSS and frame generation do more: no measurable cost |
+| Change | What it does |
+| --- | --- |
+| **No stalls** | Two ports from other forks (a weak-reference buffer sweep and a tier-by-tier buffer lookup) caused 0.4-11 s stalls. Both reverted: 7 stalls at the spawn -> 0 |
+| **Frame generation stays on** | FSR 3 frame generation used to switch off whenever a frame came late; it now allows two late frames first (`VICTORY_FG_PREPARE_GRACE`, from the idea of upstream PR #3863) |
+| **Faster at the spawn** | `VICTORY_GUARD_HOT=50` and `VICTORY_AHEAD_GAP_KB=65536`: 7.9 -> 8.6 real fps. The launcher sets them; `PLAY_SCORPION.cmd` does not yet |
+| **~25 ms a frame faster in busy views** | `VICTORY_CARD_BUFFERS_MIN_KB=64`: title buffers under 1 MB are compared on the card instead of copied and compared on the CPU (120 -> 95 ms a frame at the same draw count) |
+| **Fewer memory-protection calls** | Neighbouring write-guarded blocks of title memory are opened in one call (`VICTORY_UNGUARD_RUNS`, on unless `0`) |
+| **Cheaper translated shaders** | Cheaper forms of the console's legacy multiply and four-dword loads (from VIctory-Turing), and a wave64 ballot loop that now translates on 32-lane cards |
+| **Clean sound with frame generation** | The audio decoder runs in Windows' "Pro Audio" class at the highest priority (`VICTORY_AUDIO_PRIORITY=0` turns this off) |
+| **Sharper picture, no cost** | Output at the display's size instead of 1920x1080 stretched (the title renders 960x540 either way) |
+| **No shader preload after every rebuild** | The first-start preload is keyed by the translator's fingerprint, so a rebuild that leaves the translator alone starts in seconds. `VICTORY_PRELOAD_QUICK=1` warms only the pipelines earlier sessions used |
+| **Memory report by kind** | Every 5 s the log splits the card's memory into texture blocks, title buffers and windows |
+| **Scorpion menu (F4)** | The optional mod menu above, and the title's script calls behind it |
+| **Pad macros** | Button sequences on the stand-in pad from a `pad-macro.txt` in the home folder (`hold <buttons>` / `release` lines) |
 
-**Tried and left out** (measured here, no gain or a worse picture):
+**Tried and left out** (no gain, or a worse picture):
 
-- Leaving out the slowest compute shader: no gain (it runs beside other work).
-- `VICTORY_SYNC_FINE`, `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`
-  (A/B tested in one session): within noise.
-- `VICTORY_CARD_ALL`: no gain.
-- `VICTORY_INPLACE=1`: objects drew black.
-- `VICTORY_PORT_CONSTANTS=1`: also fixes the green vehicles, but 13.6 ms a
-  frame slower.
-- Settling instead of merging under shader writes (`VICTORY_EXACT_MERGE=pc`):
-  right colours, 53 ms a frame slower. Kept as a diagnostic switch.
-- `VICTORY_SEND_CHANGED=1`: **fixes the neon green vehicles** (only the words
-  the title changed go up, so what shaders wrote through views nobody declared
-  stays; the up-copy check showed 74% fewer older values sent up), but it
-  turned ~33,600 upload ranges a frame into ~255,000 and cost **~110 ms a
-  frame** (8 -> 4 fps). Not on by default; try it on a fast CPU.
-
-**The neon green vehicles, boats and clothes, explained**: some draw in one
-flat neon green (with red rims) or see-through green beside identical ones
-drawn right. Shaders write per-object tints into buffers through views the
-emulator does not see declared, and refreshes send the CPU's whole, older
-page up over them. `VICTORY_SEND_CHANGED=1` and `VICTORY_PORT_CONSTANTS=1`
-both fix it, each at a cost; a cheaper fix is still to be found.
+- `VICTORY_SEND_CHANGED=1`: fixes the neon green vehicles, but ~110 ms a
+  frame slower (8 -> 4 fps). `VICTORY_PORT_CONSTANTS=1`: also fixes them,
+  13.6 ms a frame slower.
+- Title memory in place: `VICTORY_INPLACE=1` drew objects black;
+  `VICTORY_INPLACE=3` gave 8.1 fps against 8.6 (the card could map only 108
+  of 1,760 windows).
+- `VICTORY_LIST_PRIORITY=-1`: 7.4 fps against 7.9.
+- `VICTORY_EXACT_MERGE=pc`: right colours, 53 ms a frame slower (kept as a
+  diagnostic switch).
+- `VICTORY_SYNC_FINE`, `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`,
+  `VICTORY_CARD_ALL`, and leaving out the slowest compute shader: within noise.
 
 ## The PC it is measured on
 
@@ -408,18 +392,17 @@ the code is theirs.
 ## Changes from VIctory-NVIDIA
 
 This is a modified version of VIctory-NVIDIA (GPL-3.0-or-later, section 5).
-Modified in November 2026:
+Modified in November and December 2026:
 
-| File | Change |
+| Where | Change |
 | --- | --- |
-| `crates/victory-hle/src/modules/audio.rs` | The XMA decoder thread in Windows' "Pro Audio" class at the highest priority (`VICTORY_AUDIO_PRIORITY`) |
-| `crates/victory-gpu/src/shadow.rs` | `VICTORY_EXACT_MERGE`, a diagnostic switch for merges under shader writes |
-| `crates/victory-gpu/src/host.rs` | Optional PIX frame capture (`VICTORY_PIX`, F11), named queues, a settle count in the frame-rate log |
-| `crates/victory-hle/src/modules/gameinput.rs` | Input handling: an extra stand-in pad and key (upstream's own takes over when it is on) |
-| `crates/victory-hle/src/modules/lifecycle.rs` | The title's window tracked and kept in front while it starts |
+| `crates/victory-gpu` | The two reverted buffer ports, FSR 3 frame-generation grace (`streamline/fsr.rs`), the memory report by kind, optional PIX capture (`VICTORY_PIX`, F11), `VICTORY_EXACT_MERGE` (`shadow.rs`), the menu plugin loader (`host/plugin.rs`) |
+| `crates/victory-shader` | Cheaper legacy multiply and four-dword loads, the wave64 ballot loop, one descriptor handle per index, the shader census and tests |
+| `crates/victory-hle` | The audio decoder's priority (`modules/audio.rs`), input (`modules/gameinput.rs`), the title's window kept in front (`modules/lifecycle.rs`), write-guard runs (`writewatch.rs`), script calls and natives (`scriptvm.rs`, `natives.rs`), the mod menu's actions ported from Z-ROX (`trainer.rs`) |
+| `crates/victory-loader` | Groundwork for the script calls |
+| `apps/victory` | Play defaults, the preload keyed by the translator, `VICTORY_PRELOAD_QUICK` |
+| `extras/scorpion-menu` | New: the F4 mod menu DLL |
 | `PLAY_SCORPION.cmd` | New: starts the title with this fork's settings |
-| `crates/victory-hle/src/trainer.rs` | New (December 2026): the mod menu's engine actions (cash, weapons, carry limits, proofs, vehicle, world), ported from Z-ROX |
-| `extras/scorpion-menu/src/menu.rs` | The menu rows that ask for those actions, and Density |
 | `README.md` | Rewritten for this fork |
 
 The settings this fork recommends (`VICTORY_CARD_BUFFERS_MIN_KB=64` and the
