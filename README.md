@@ -21,6 +21,29 @@ frame generation on, DLSS Performance at 1080p):
 | + `VICTORY_AHEAD_GAP_KB=65536` | 8.6 | 0 |
 | Same, today | **11.2** (~22 shown) | 0 |
 
+Best outdoors so far, on the build of 2026-11-30 (before the 522-commit
+upstream merge of 2026-12-01), FSR 3 frame generation on:
+
+| Where | Real fps | Shown fps |
+| --- | --- | --- |
+| Open country, looking at the sky or ground | up to ~15 | up to ~30 |
+| Driving through the wilderness | 12-14 | 23-28 |
+| Standing in a town, busy view | ~10 | 19-21 |
+| Driving in town traffic | 9-10 | 18-20 |
+
+### Known bugs
+
+- **White textures since the 2026-12-01 upstream merge**: roads and ground
+  draw white, foliage has white bits, skin looks pale with a net pattern, the
+  bed indoors is speckled and rooms look washed out. They fill in slowly over
+  time but do not all clear. The build before that merge draws them right
+  (but its card time is ~25% higher). Ruled out so far: video memory and
+  texture room settings, the wide shader pass, write-guard runs, the exact
+  legacy multiply, upstream's two texture-queue commits, and the nine play
+  defaults the merge added. Next: upstream's later texture rework.
+- With `VICTORY_SHADER_OPT=447` (wide pass off) bodies flicker black and white.
+- Skip Cutscene in the Scorpion menu: fixed in code, not yet tried in game.
+
 - **The stalls (0.4-11 s) are gone.** They came from two ports taken in
   2026-11-30: the weak-reference buffer sweep and the tier-by-tier buffer
   lookup. Both are reverted.
@@ -56,7 +79,8 @@ frame generation on, DLSS Performance at 1080p):
    problem by reusing them).
 3. **Less CPU work per frame**: fewer copies of title memory, and a probe of
    whether the NVIDIA driver can map title memory onto the card without a copy.
-4. Whether the white roads come from memory pressure or the translator.
+4. **The white textures** (see Known bugs): merging upstream's texture rework
+   (texture park, texture quality setting, shared targets off).
 
 ## 2026-12-01
 
