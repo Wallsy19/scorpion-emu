@@ -19,15 +19,11 @@ frame generation on, DLSS Performance at 1080p):
 | This build | 7.9 (7.5 with frame generation) | 0 |
 | + `VICTORY_GUARD_HOT=50` | 8.4 | 0 |
 | + `VICTORY_AHEAD_GAP_KB=65536` | 8.6 | 0 |
-| Same, with the RAM moved to **dual channel** | **11.2** (~22 shown) | 0 |
+| Same, today | **11.2** (~22 shown) | 0 |
 
 - **The stalls (0.4-11 s) are gone.** They came from two ports taken in
   2026-11-30: the weak-reference buffer sweep and the tier-by-tier buffer
   lookup. Both are reverted.
-- **RAM in dual channel gave +30%.** Both sticks were in one channel. If your
-  board has four slots, put two sticks in A2 and B2 (the second and fourth slot
-  from the CPU). The emulator spends much of each frame copying title memory,
-  so memory bandwidth counts.
 - **FSR 3 frame generation stays on.** It used to switch off whenever a frame
   came late; now it allows two late frames first (`VICTORY_FG_PREPARE_GRACE`,
   from the idea of upstream PR #3863).
@@ -462,7 +458,7 @@ both fix it, each at a cost; a cheaper fix is still to be found.
 | --- | --- |
 | CPU | AMD Ryzen 5 5600X (6 cores, 12 threads), Windows power plan High performance |
 | GPU | NVIDIA GeForce RTX 2060, 6 GB; repasted, overclocked +100 core, +215 memory |
-| RAM | 32 GB DDR4-2666, dual channel (2x16 GB) |
+| RAM | 32 GB DDR4-2666 (2x16 GB) |
 | OS | Windows 10 (19045), D3D12 Agility SDK 1.614.1 |
 | Display | 2560x1440 |
 
