@@ -144,6 +144,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // Scorpion EMU (2026-11-29): slot eviction off on 6 GB cards: with it textures went
     // white (grass, bushes) and the merged build was slower.
     ("VICTORY_SLOT_EVICT", "0"),
+    // Scorpion EMU (2026-12-02): no 512 MB of the card's budget kept free of
+    // texture copies (upstream 3fed39f8, an 8 GB card's fix). On a 6 GB card
+    // the other card bytes already fill the budget less that reserve, so every
+    // new texture was refused: white ground and foliage, pale skin in daylight.
+    ("VICTORY_TEXTURE_KEEP_FREE_MB", "0"),
     ("VICTORY_SAMPLED_MARKS", "1"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),

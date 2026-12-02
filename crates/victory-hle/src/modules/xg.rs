@@ -623,11 +623,22 @@ extern "system" fn element_offset(
     }
 }
 
+/// Whether `GetTexelCoordinate` answers bytes in the standard (non-tail) mips
+/// of XOR layouts (`VICTORY_XG_XOR_COORDINATES=1`, off by default). Upstream
+/// PR #2468 began answering them: from that commit on, skin went pale and
+/// patchy and foliage white on an RTX 2060 (bisected 2026-12-02), so
+/// they are refused with E_INVALIDARG, as before it.
+fn xor_coordinates() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XG_XOR_COORDINATES").is_some_and(|v| v == "1"))
+}
+
 /// `GetTexelCoordinate(offset, plane, mip, x, y, z or slice, sample)`, each
 /// out parameter optional: the element whose bytes hold `offset` (from the
 /// texture's start), the inverse of [`element_offset`]. E_INVALIDARG
-/// outside the texture or in padding, E_NOTIMPL in a layout that is not
-/// addressed here (XOR modes, MSAA), as the copies answer.
+/// outside the texture, in padding, or in a standard mip of an XOR layout
+/// (see [`xor_coordinates`]); E_NOTIMPL in a layout that is not addressed
+/// here (MSAA), as the copies answer.
 #[allow(clippy::too_many_arguments)]
 extern "system" fn texel_coordinate(
     this: This,
@@ -653,6 +664,9 @@ extern "system" fn texel_coordinate(
     let Some((m, ex, ey, ez)) = p.layout.coordinate(offset - p.offset) else {
         return E_INVALIDARG;
     };
+    if p.layout.desc.swizzle.xor() && m < p.layout.first_tail_mip && !xor_coordinates() {
+        return E_INVALIDARG;
+    }
     // SAFETY: each is the title's out parameter or null.
     unsafe {
         for (out, value) in [(plane, index as u32), (mip, m), (y, ey), (z, ez), (sample, 0)] {

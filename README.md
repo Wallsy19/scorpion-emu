@@ -50,13 +50,13 @@ upstream merge of 2026-12-01), FSR 3 frame generation on:
 
 ### Known bugs
 
-- **White textures since the 2026-12-01 upstream merge**: roads and ground
-  draw white, foliage has white bits, skin looks pale with a net pattern, the
-  bed indoors is speckled and rooms look washed out. Some fill in after a
-  while, not all. The build before that merge draws them right, but its card
-  time is ~25% higher. A test merge of upstream's later texture rework fixes
-  them too, but the card then takes 140-195 ms a frame instead of ~84. A
-  bisect is narrowing down the change that broke them.
+- **More skipped draws outdoors**: up to ~2,000 a frame outdoors against
+  ~300 before the 2026-12-01 upstream merge (indoors still ~300). Being
+  looked into.
+- The bed indoors is speckled and shiny in daylight (older than the merge;
+  it shows once its full textures load).
+- A patch of the neck or face can flash white for a moment, and a few small
+  objects (the terrarium glass) can show white squares.
 - Some vehicles, boats and clothes can draw flat neon green: shaders write
   per-object tints through views the emulator does not see declared, and
   refreshes send older data over them. `VICTORY_SEND_CHANGED=1` or
@@ -84,8 +84,8 @@ upstream merge of 2026-12-01), FSR 3 frame generation on:
 
 ### What we are working towards
 
-1. **The white textures** (see Known bugs): find the change that broke them
-   and fix it without the texture rework's cost.
+1. **The skipped draws outdoors** (see Known bugs): find what the merge
+   started leaving out.
 2. **Less video memory without a worse picture.** The memory report splits
    the card's memory by kind (texture blocks, title buffers, windows); next is
    reading what is held and wasted.
@@ -284,6 +284,8 @@ On top of VIctory-NVIDIA (merged up to 2026-11-30), measured on the PC below.
 
 | Change | What it does |
 | --- | --- |
+| **No white textures on 6 GB cards** | Upstream keeps 512 MB of the card's budget free of texture copies (`VICTORY_TEXTURE_KEEP_FREE_MB`). On a 6 GB card the rest of the card's memory already fills the budget less that reserve, so every new texture was refused: ground, foliage and skin drew white. This fork sets it to 0 |
+| **Texel lookups as before** | The title's texel lookup (XG `GetTexelCoordinate`) is refused again for XOR-swizzled textures, as before upstream PR #2468, from which skin turned patchy in a bisect (`VICTORY_XG_XOR_COORDINATES=1` answers them) |
 | **No stalls** | Two ports from other forks (a weak-reference buffer sweep and a tier-by-tier buffer lookup) caused 0.4-11 s stalls. Both reverted: 7 stalls at the spawn -> 0 |
 | **Frame generation stays on** | FSR 3 frame generation used to switch off whenever a frame came late; it now allows two late frames first (`VICTORY_FG_PREPARE_GRACE`, from the idea of upstream PR #3863) |
 | **Faster at the spawn** | `VICTORY_GUARD_HOT=50` and `VICTORY_AHEAD_GAP_KB=65536`: 7.9 -> 8.6 real fps. The launcher sets them; `PLAY_SCORPION.cmd` does not yet |
@@ -398,9 +400,9 @@ Modified in November and December 2026:
 | --- | --- |
 | `crates/victory-gpu` | The two reverted buffer ports, FSR 3 frame-generation grace (`streamline/fsr.rs`), the memory report by kind, optional PIX capture (`VICTORY_PIX`, F11), `VICTORY_EXACT_MERGE` (`shadow.rs`), the menu plugin loader (`host/plugin.rs`) |
 | `crates/victory-shader` | Cheaper legacy multiply and four-dword loads, the wave64 ballot loop, one descriptor handle per index, the shader census and tests |
-| `crates/victory-hle` | The audio decoder's priority (`modules/audio.rs`), input (`modules/gameinput.rs`), the title's window kept in front (`modules/lifecycle.rs`), write-guard runs (`writewatch.rs`), script calls and natives (`scriptvm.rs`, `natives.rs`), the mod menu's actions ported from Z-ROX (`trainer.rs`) |
+| `crates/victory-hle` | The audio decoder's priority (`modules/audio.rs`), input (`modules/gameinput.rs`), the title's window kept in front (`modules/lifecycle.rs`), write-guard runs (`writewatch.rs`), script calls and natives (`scriptvm.rs`, `natives.rs`), the mod menu's actions ported from Z-ROX (`trainer.rs`), texel lookups of XOR textures refused (`modules/xg.rs`) |
 | `crates/victory-loader` | Groundwork for the script calls |
-| `apps/victory` | Play defaults, the preload keyed by the translator, `VICTORY_PRELOAD_QUICK` |
+| `apps/victory` | Play defaults (among them no texture keep-free reserve), the preload keyed by the translator, `VICTORY_PRELOAD_QUICK` |
 | `extras/scorpion-menu` | New: the F4 mod menu DLL |
 | `PLAY_SCORPION.cmd` | New: starts the title with this fork's settings |
 | `README.md` | Rewritten for this fork |
