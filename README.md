@@ -22,6 +22,10 @@ of it, and none are shared: you need your own dump of a copy you own.
    out (your PC, settings and the error log, with your user and PC names taken
    out): press Send and post it.
 
+5. **Updates itself.** At each start it checks for a newer release; one click
+   downloads it, checks its SHA-256 and installs it over the old one.
+   (0.1.0 has no updater: install 0.1.1 by hand once.)
+
 Also: mod menu on or off (F4 in game), dark mode, uninstall from Windows
 Settings > Apps.
 
@@ -55,13 +59,10 @@ upstream merge of 2026-12-01), FSR 3 frame generation on:
   looked into.
 - The bed indoors is speckled and shiny in daylight (older than the merge;
   it shows once its full textures load).
-- A patch of the neck or face can flash white for a moment, and a few small
-  objects (the terrarium glass) can show white squares.
-- Some vehicles, boats and clothes can draw flat neon green: shaders write
-  per-object tints through views the emulator does not see declared, and
-  refreshes send older data over them. `VICTORY_SEND_CHANGED=1` or
-  `VICTORY_PORT_CONSTANTS=1` fix it at a large cost. Not re-checked since the
-  upstream merges.
+- Body parts (legs, chest, arms, head, each on its own) can flash white for a
+  moment now and then, and a few small objects (the terrarium glass) can show
+  white squares. The card is over its video memory budget (about 6.0 GB in
+  use against 4.9 GB) while this happens.
 - Character arms can flicker black; a single house can draw black.
 - With `VICTORY_SHADER_OPT=447` (wide pass off) bodies flicker black and white.
 - Skip Cutscene in the Scorpion menu: fixed in code, not yet tried in game.
@@ -301,9 +302,9 @@ On top of VIctory-NVIDIA (merged up to 2026-11-30), measured on the PC below.
 
 **Tried and left out** (no gain, or a worse picture):
 
-- `VICTORY_SEND_CHANGED=1`: fixes the neon green vehicles, but ~110 ms a
-  frame slower (8 -> 4 fps). `VICTORY_PORT_CONSTANTS=1`: also fixes them,
-  13.6 ms a frame slower.
+- `VICTORY_SEND_CHANGED=1` (~110 ms a frame slower, 8 -> 4 fps) and
+  `VICTORY_PORT_CONSTANTS=1` (13.6 ms slower): both stopped the neon green
+  vehicles of older builds, which no longer show in play on the current build.
 - Title memory in place: `VICTORY_INPLACE=1` drew objects black;
   `VICTORY_INPLACE=3` gave 8.1 fps against 8.6 (the card could map only 108
   of 1,760 windows).
@@ -339,7 +340,7 @@ Over a few days, by measuring rather than guessing:
 4. **Tracked down the green vehicles** with the emulator's up-copy check: it
    showed older values going up over what shaders had written through
    undeclared views. `VICTORY_SEND_CHANGED` prevents it, but costs too much on
-   this PC, so the cause is known and a cheaper fix is still open.
+   this PC; on the current build the green no longer shows in play.
 
 ## Credits
 
