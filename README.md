@@ -54,9 +54,6 @@ upstream merge of 2026-12-01), FSR 3 frame generation on:
 
 ### Known bugs
 
-- **More skipped draws outdoors**: up to ~2,000 a frame outdoors against
-  ~300 before the 2026-12-01 upstream merge (indoors still ~300). Being
-  looked into.
 - The bed indoors is speckled and shiny in daylight (older than the merge;
   it shows once its full textures load).
 - Body parts (legs, chest, arms, head, each on its own) can flash white for a
@@ -75,26 +72,26 @@ upstream merge of 2026-12-01), FSR 3 frame generation on:
 
 ### Where a frame goes
 
-- **~89 ms a frame at the spawn**: about 52 ms copying title memory between
-  RAM and the card (4,500 copies a frame), about 41 ms waiting for results to
-  come back, and the card itself 87-97 ms running the translated shaders. All
-  12 CPU threads are close to busy.
-- **Video memory is over budget**: 5.6-5.85 GB in use against 5.14 GB.
-- **Skipped draws**: about 780 ray-tracing passes a frame are left out on
-  purpose (no structure builder yet). They cost no card time.
+- **~95 ms a frame driving outdoors** (10-11 real fps): about 55 ms preparing
+  each frame, most of it copying ~80 MB of title memory to the card (30-40 ms),
+  and 15-20 ms copying results back. All 12 CPU threads are close to busy.
+- **Video memory is over budget**: about 6.0 GB in use against 4.9 GB.
+- **Skipped draws**: ray tracing is left out on purpose (no structure builder
+  yet). Outdoors that is up to ~3,400 structure-builder stages and ~1,200
+  ray-tracing passes a frame, fewer indoors; they draw nothing on screen and
+  cost no card time. Everything else skipped is ~5 a frame (the water's tiled
+  light, and what `VICTORY_LEAVE_OUT` names).
 
 ### What we are working towards
 
-1. **The skipped draws outdoors** (see Known bugs): find what the merge
-   started leaving out.
-2. **Less video memory without a worse picture.** The memory report splits
-   the card's memory by kind (texture blocks, title buffers, windows); next is
-   reading what is held and wasted.
-3. **Fewer buffers made and freed.** About 35 card buffers a second are
+1. **Video memory under budget without a worse picture**, as Xenia and yuzu
+   do: textures unused for a while let go first, render targets kept.
+2. **Fewer buffers made and freed.** About 35 card buffers a second are
    created and dropped; NVIDIA's driver is slow at that (RPCS3 fixed the same
    problem by reusing them).
-4. **Less CPU work per frame**: fewer copies of title memory, and a probe of
-   whether the NVIDIA driver can map title memory onto the card without a copy.
+3. **Less CPU work per frame**: fewer, merged copies of title memory (as
+   Xenia and shadPS4 do), and a probe of whether the NVIDIA driver can map
+   title memory onto the card without a copy.
 
 ## Testers wanted
 
