@@ -461,7 +461,7 @@ both fix it, each at a cost; a cheaper fix is still to be found.
 | Part | What |
 | --- | --- |
 | CPU | AMD Ryzen 5 5600X (6 cores, 12 threads), Windows power plan High performance |
-| GPU | NVIDIA GeForce RTX 2060, 6 GB; undervolted to 1800 MHz at 900 mV, memory +496 MHz |
+| GPU | NVIDIA GeForce RTX 2060, 6 GB; repasted, overclocked +100 core, +215 memory |
 | RAM | 32 GB DDR4-2666, dual channel (2x16 GB) |
 | OS | Windows 10 (19045), D3D12 Agility SDK 1.614.1 |
 | Display | 2560x1440 |
