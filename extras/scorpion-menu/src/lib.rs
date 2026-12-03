@@ -137,7 +137,7 @@ fn draw_ui(ui: &imgui::Ui, fonts: [FontId; 3], m: &menu::Menu, splash: Option<f3
     let bar = 34.0 * s;
     let _f = ui.push_font(fonts[0]);
     dl.add_rect([x, y], [x + width, y + bar], col(0, 0, 0, 0.92)).filled(true).build();
-    let title = if matches!(m.page, menu::Page::Vehicles | menu::Page::VehicleClass(_)) && !m.search.is_empty() { format!("VEHICLES  [{}]", m.search.to_uppercase()) } else { m.page.title().to_owned() };
+    let title = if matches!(m.page, menu::Page::Vehicles | menu::Page::VehicleClass(_)) && !m.search.is_empty() { format!("{}  [{}]", m.title(), m.search.to_uppercase()) } else { m.title() };
     dl.add_text([x + 12.0 * s, y + (bar - ui.text_line_height()) / 2.0], col(110, 170, 255, 1.0), &title);
     let count = format!("{} / {}", (m.at + 1).min(rows.len()), rows.len());
     let cw = ui.calc_text_size(&count)[0];
@@ -158,7 +158,7 @@ fn draw_ui(ui: &imgui::Ui, fonts: [FontId; 3], m: &menu::Menu, splash: Option<f3
         let right = match r.does {
             menu::Does::Open(_) => ">>",
             menu::Does::Soon => "SOON",
-            menu::Does::Size => "< >",
+            menu::Does::Size | menu::Does::Hour | menu::Does::Wanted | menu::Does::Density => "< >",
             menu::Does::NativeToggle(rva, ..) => {
                 if m.repeating.contains(&rva) {
                     "ON"

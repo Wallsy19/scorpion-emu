@@ -17,6 +17,8 @@ pub enum Page {
     Settings,
     /// Natives being tried out, to see which does what.
     Lab,
+    /// Weather types the game's scripts use whose names aren't known.
+    MoreWeather,
     /// One vehicle class's list, by index into the class list.
     VehicleClass(usize),
 }
@@ -33,6 +35,7 @@ impl Page {
             Page::Teleport => "TELEPORT",
             Page::Settings => "SETTINGS",
             Page::Lab => "NATIVES (TEST)",
+            Page::MoreWeather => "MORE WEATHER",
             Page::VehicleClass(_) => "VEHICLES",
         }
     }
@@ -54,6 +57,14 @@ pub enum Does {
     NativeToggle(u64, Vec<u64>, Option<Vec<u64>>),
     /// Calls once on activation and once on deactivation.
     NativeSwitch(u64, Vec<u64>, Vec<u64>),
+    /// Several natives, each called once with the player and its slots, in order.
+    Natives(Vec<(u64, Vec<u64>)>),
+    /// Noon, sunny, clock paused: steady light for picture tests.
+    Daylight,
+    /// The clock's hour: Left/Right move it and set the clock, Enter sets it again.
+    Hour,
+    /// Raises the wanted level to the stars chosen with Left/Right.
+    Wanted,
     /// Police ignore + no stars (several natives at once).
     NeverWanted,
     /// No reloading and the reserve never drops.
@@ -91,6 +102,32 @@ const CLEAR_WEATHER_TYPE_PERSIST: u64 = 0x3e83470 | NO_PLAYER; // CLEAR_WEATHER_
 const SET_ENTITY_HEALTH: u64 = 0x3c13be0; // SET_ENTITY_HEALTH(entity, health, killer, flags)
 const SET_PED_CONFIG_FLAG: u64 = 0x4bd8670; // SET_PED_CONFIG_FLAG(ped, flag, on); flag 540: stamina never drains (Z-ROX)
 const SET_PED_CAN_RAGDOLL: u64 = 0x4bd7ef0; // SET_PED_CAN_RAGDOLL(ped, can)
+const SET_ENTITY_VISIBLE: u64 = 0x3c14f80; // SET_ENTITY_VISIBLE(entity, on); NativeDB: read back in game
+const SET_EVERYONE_IGNORE_PLAYER: u64 = 0x3e90490; // SET_EVERYONE_IGNORE_PLAYER(ped, on)
+const CLEAR_PED_BLOOD_DAMAGE: u64 = 0x4bc7ca0; // CLEAR_PED_BLOOD_DAMAGE(ped)
+const CLEAR_PED_WETNESS: u64 = 0x4bc8650; // CLEAR_PED_WETNESS(ped)
+/// SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE(ped, state): 1 never, 0 the game's default (as in the
+/// earlier game; not checked on this one).
+const KNOCK_OFF_VEHICLE: u64 = 0x4bf8da0;
+/// Weather type hashes the game's scripts pass (5 of the 14 named).
+const SUNNY: u64 = 0x614a1f91;
+/// The other 9, unnamed, with how many script call sites pass each (NativeDB trainer data).
+const UNNAMED_WEATHER: [(u64, u32); 9] = [
+    (0xcf3a0f21, 15),
+    (0x57f53c65, 8),
+    (0x6563ba05, 4),
+    (0xf1444588, 4),
+    (0x9033ff87, 3),
+    (0xa0730cc0, 2),
+    (0xe606165b, 2),
+    (0x03653f47, 1),
+    (0x5ebc0df0, 1),
+];
+const SET_WIND_SPEED: u64 = 0x3e921a0 | NO_PLAYER; // SET_WIND_SPEED(float)
+/// SET_WEATHER_TYPE's slots after the hash (flags a best guess; the rows work in game).
+fn weather(hash: u64) -> Vec<u64> {
+    vec![hash, 1, 0, 1, u64::from(2.0f32.to_bits()), 0, 0]
+}
 /// Bit 62: one of victory's trainer actions (`crates/victory-hle/src/trainer.rs`, ported from
 /// Z-ROX), which call the game's engine functions; the slots are the action's own.
 const ENGINE: u64 = 1 << 62;
@@ -134,6 +171,7 @@ fn density_asks(percent: u32) -> Ask {
             .collect(),
     )
 }
+const DAYLIGHT_NOTE: &str = "Noon, sunny, the clock stopped: steady light for picture tests. Freeze Time (World) starts the clock again.";
 const ADD_CASH_NOTE: &str = "Adds it to your wallet the way picking up cash does; the HUD shows it a moment later.";
 
 fn row(label: &str, note: &str, does: Does) -> Row {
@@ -175,6 +213,10 @@ pub struct Menu {
     pub size: u32,
     /// People and traffic density, percent: one of [`DENSITIES`] (100 is the game's own).
     pub density: u32,
+    /// The hour the Hour row sets.
+    pub hour: u32,
+    /// The stars the Wanted Level row raises to, 1 to 5.
+    pub wanted: u32,
     pub toast: Option<(String, std::time::Instant)>,
     vehicles: Vec<Row>,
     /// Class names in menu order, and per vehicle row its class index.
@@ -194,29 +236,85 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// A class's name in the menu, from the game's enum name (VC_SPORT_CLASSIC -> Sports Classics).
-fn class_name(vc: &str) -> String {
-    let n = vc.trim_start_matches("VC_").replace('_', " ").to_lowercase();
-    match n.as_str() {
-        "sport" => "Sports".into(),
-        "sport classic" => "Sports Classics".into(),
-        "suv" => "SUVs".into(),
-        "off road" => "Off-Road".into(),
-        "utility" => "Utility and Trailers".into(),
-        "motorcycle" => "Motorcycles".into(),
-        "cycle" => "Bicycles".into(),
-        "boat" => "Boats".into(),
-        "plane" => "Planes".into(),
-        "helicopter" => "Helicopters".into(),
-        "rail" => "Trains".into(),
-        _ => {
-            let mut c = n.chars();
-            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_else(|| "Other".into())
+/// The vehicle classes in menu order: (the game's enum name without `VC_`, lowercase with
+/// spaces; the name in the menu).
+const CLASSES: [(&str, &str); 26] = [
+    ("super", "Super"),
+    ("sport", "Sports"),
+    ("sport classic", "Sports Classics"),
+    ("muscle", "Muscle"),
+    ("coupe", "Coupes"),
+    ("sedan", "Sedans"),
+    ("compact", "Compacts"),
+    ("suv", "SUVs"),
+    ("off road", "Off-Road"),
+    ("pickup", "Pickups"),
+    ("van", "Vans"),
+    ("motorcycle", "Motorcycles"),
+    ("cycle", "Bicycles"),
+    ("emergency", "Emergency"),
+    ("service", "Service"),
+    ("military", "Military"),
+    ("commercial", "Commercial"),
+    ("industrial", "Industrial"),
+    ("industrial vehicle", "Industrial"),
+    ("utility", "Utility and Trailers"),
+    ("boat", "Boats"),
+    ("plane", "Planes"),
+    ("helicopter", "Helicopters"),
+    ("rail", "Trains"),
+    ("other", "Other"),
+    // Rows of the list that are not vehicles at all.
+    ("none", "Not Vehicles"),
+];
+
+/// A class's name in the menu and its place, from the game's enum name (VC_SPORT_CLASSIC ->
+/// Sports Classics) or the menu's own name (Sports Classics); an unknown one keeps its name and
+/// goes after the known ones, before Other.
+fn class_name(vc: &str) -> (usize, String) {
+    let n = vc.trim().to_lowercase().replace(['_', '-'], " ");
+    let n = n.strip_prefix("vc ").unwrap_or(&n).trim();
+    let other = CLASSES.len() - 2;
+    if n.is_empty() {
+        return (other * 2, CLASSES[other].1.into());
+    }
+    for (key, name) in CLASSES {
+        if n == key || n.strip_suffix('s') == Some(key) || n == name.to_lowercase().replace('-', " ") {
+            // Two enum names for one menu name share the first one's place.
+            let first = CLASSES.iter().position(|c| c.1 == name).unwrap_or(other);
+            return (first * 2, name.into());
         }
     }
+    let mut c = n.chars();
+    (other * 2 - 1, c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default())
+}
+
+/// Classes from `vehicles.json` (or `SCORPION_VEHICLES`), by lowercase model name and by 32-bit
+/// model hash: only for rows of `vehicles.tsv` with no class column or an empty one.
+fn json_classes(home: &std::path::Path) -> (std::collections::HashMap<String, String>, std::collections::HashMap<u32, String>) {
+    let json_path = std::env::var_os("SCORPION_VEHICLES").map(PathBuf::from).unwrap_or_else(|| home.join("vehicles.json"));
+    let list: Vec<Vehicle> = std::fs::read_to_string(json_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default();
+    let (mut by_model, mut by_hash) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+    for v in list {
+        let Some(class) = v.class else { continue };
+        if let Some(model) = v.model {
+            by_model.insert(model.to_ascii_lowercase(), class.clone());
+        }
+        if let Some(hash) = v.model_hash.as_deref().and_then(parse_hex) {
+            by_hash.insert(hash as u32, class);
+        }
+    }
+    (by_model, by_hash)
 }
 
 /// The vehicles as rows, their classes in menu order, and each row's class index.
+///
+/// `vehicles.tsv`: a header, then `model`, `mm3_lo64` (the spawner's key), `label`, `display`,
+/// tab-separated; an optional column headed `class` gives the vehicle's class (VC_SUPER,
+/// Sports, ...). A file without it still loads: its classes come from `vehicles.json`, or Other.
 fn load_vehicles() -> (Vec<Row>, Vec<String>, Vec<usize>) {
     let Some(home) = home() else {
         return (vec![row("No vehicles.tsv", "Set VICTORY_HOME to the folder containing vehicles.tsv.", Does::Heading)], Vec::new(), vec![0]);
@@ -224,39 +322,38 @@ fn load_vehicles() -> (Vec<Row>, Vec<String>, Vec<usize>) {
     let Ok(contents) = std::fs::read_to_string(home.join("vehicles.tsv")) else {
         return (vec![row("No vehicles.tsv", "Put vehicles.tsv in the victory home folder.", Does::Heading)], Vec::new(), vec![0]);
     };
-    let json_path = std::env::var_os("SCORPION_VEHICLES").map(PathBuf::from).unwrap_or_else(|| home.join("vehicles.json"));
-    let classes: Vec<Vehicle> = std::fs::read_to_string(json_path)
-        .ok()
-        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default();
-    let mut by_model = std::collections::HashMap::new();
-    let mut by_hash = std::collections::HashMap::new();
-    for v in classes {
-        let class = v.class.map(|c| class_name(&c));
-        if let (Some(model), Some(class)) = (v.model, class.clone()) { by_model.insert(model.to_ascii_lowercase(), class); }
-        if let (Some(hash), Some(class)) = (v.model_hash, class) {
-            if let Some(hash) = parse_hex(&hash) { by_hash.insert(hash as u32, class); }
-        }
-    }
     let mut lines = contents.lines();
-    let _header = lines.next();
-    let mut items: Vec<(Row, String)> = lines.filter_map(|line| {
-        let mut fields = line.split('\t');
-        let model = fields.next()?.trim();
-        let key = parse_hex(fields.next()?.trim())?;
-        let _label = fields.next()?;
-        let display = fields.next().unwrap_or("").trim();
-        if model.is_empty() { return None; }
-        let name = if display.is_empty() { model } else { display };
-        let class = by_model.get(&model.to_ascii_lowercase()).cloned()
-            .or_else(|| by_hash.get(&(key as u32)).cloned()).unwrap_or_else(|| "Misc".into());
-        let note = format!("Select to ask for {name}.");
-        Some((Row { label: name.to_owned(), note, does: Does::Vehicle(format!("{key:016X}")) }, class))
-    }).collect();
-    if items.is_empty() {
+    let class_col = lines.next().and_then(|h| h.split('\t').position(|c| c.trim().eq_ignore_ascii_case("class")));
+    let mut parsed: Vec<(Row, String, u64, Option<String>)> = lines
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let model = fields.first()?.trim();
+            let key = parse_hex(fields.get(1)?.trim())?;
+            fields.get(2)?;
+            let display = fields.get(3).map_or("", |d| d.trim());
+            if model.is_empty() {
+                return None;
+            }
+            let class = class_col.and_then(|c| fields.get(c)).map(|c| c.trim()).filter(|c| !c.is_empty()).map(str::to_owned);
+            let name = if display.is_empty() { model } else { display };
+            let note = format!("Select to ask for {name}.");
+            Some((Row { label: name.to_owned(), note, does: Does::Vehicle(format!("{key:016X}")) }, model.to_ascii_lowercase(), key, class))
+        })
+        .collect();
+    if parsed.is_empty() {
         return (vec![row("No vehicles", "vehicles.tsv has no usable vehicle rows.", Does::Heading)], Vec::new(), vec![0]);
     }
+    if parsed.iter().any(|p| p.3.is_none()) {
+        let (by_model, by_hash) = json_classes(&home);
+        for (_, model, key, class) in &mut parsed {
+            if class.is_none() {
+                *class = by_model.get(model).or_else(|| by_hash.get(&(*key as u32))).cloned();
+            }
+        }
+    }
+    let mut items: Vec<(Row, (usize, String))> = parsed.into_iter().map(|(r, _, _, c)| (r, class_name(c.as_deref().unwrap_or("")))).collect();
     items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.label.to_lowercase().cmp(&b.0.label.to_lowercase())));
+    let items: Vec<(Row, String)> = items.into_iter().map(|(r, (_, c))| (r, c)).collect();
     let (mut classes, mut of, mut rows) = (Vec::<String>::new(), Vec::new(), Vec::new());
     for (r, c) in items {
         let i = match classes.iter().position(|x| *x == c) {
@@ -303,6 +400,8 @@ impl Menu {
             right_side: false,
             size: 100,
             density: 100,
+            hour: 12,
+            wanted: 5,
             toast: None,
             vehicles: Vec::new(),
             classes: Vec::new(),
@@ -323,11 +422,13 @@ impl Menu {
         );
         match self.page {
             Page::Main => vec![
+                row("Daylight for Tests", DAYLIGHT_NOTE, Does::Daylight),
+                row("Teleport to Waypoint", "Moves you to the active waypoint.", Does::TeleportWaypoint),
                 row("Player", "God mode, wanted level, money.", Does::Open(Page::Player)),
-                row("Vehicles", "Every vehicle by make and name. Type letters to search.", Does::Open(Page::Vehicles)),
+                row("Vehicles", "Every vehicle, by class. Type letters to search them all.", Does::Open(Page::Vehicles)),
                 row("Current Vehicle", "Repair, flip, boost and protect the vehicle you're in.", Does::Open(Page::CurrentVehicle)),
                 row("Weapons", "Weapons and ammo.", Does::Open(Page::Weapons)),
-                row("World", "Time of day and weather.", Does::Open(Page::World)),
+                row("World", "Time of day, weather, traffic.", Does::Open(Page::World)),
                 row("Teleport", "Go to the waypoint or a place.", Does::Open(Page::Teleport)),
                 row("Natives (test)", "Natives being tried out: watch what each does and report it.", Does::Open(Page::Lab)),
                 row("Settings", "Menu side and size.", Does::Open(Page::Settings)),
@@ -338,7 +439,11 @@ impl Menu {
                 row("Heal", "Restores health to 200.", Does::Native(SET_ENTITY_HEALTH, vec![200, 0, 0, 0, 0])),
                 row("Never Wanted", "Police ignore you and no stars, while on.", Does::NeverWanted),
                 row("Clear Wanted Level", "Clears it once.", Does::Native(CLEAR_WANTED, vec![])),
-                row("Wanted Level: 5 Stars", "Sets 5 stars (a test that natives work).", Does::Native(SET_WANTED, vec![5])),
+                row(
+                    &format!("Wanted Level: {} Star{}", self.wanted, if self.wanted == 1 { "" } else { "s" }),
+                    "Left/Right pick 1 to 5 stars, Enter raises your wanted level to it. It never lowers it: Clear Wanted Level does.",
+                    Does::Wanted,
+                ),
                 row("Add $10,000", ADD_CASH_NOTE, Does::Native(GIVE_CASH, vec![10_000])),
                 row("Add $100,000", ADD_CASH_NOTE, Does::Native(GIVE_CASH, vec![100_000])),
                 row("Add $1,000,000", ADD_CASH_NOTE, Does::Native(GIVE_CASH, vec![1_000_000])),
@@ -350,6 +455,13 @@ impl Menu {
                 row("Fireproof", "Fire doesn't hurt you, while on.", Does::NativeToggle(PROOF | 8, vec![1], Some(vec![0]))),
                 row("Explosion-proof", "Explosions don't hurt you, while on.", Does::NativeToggle(PROOF | 7, vec![1], Some(vec![0]))),
                 row("No Fall Damage", "Falls don't hurt you, while on.", Does::NativeToggle(PROOF | 10, vec![1], Some(vec![0]))),
+                row("Clean Up", "Washes off blood and dries you. New, not yet tried in game.", Does::Natives(vec![(CLEAR_PED_BLOOD_DAMAGE, vec![]), (CLEAR_PED_WETNESS, vec![])])),
+                row("Invisible", "Hides your character, while on.", Does::NativeToggle(SET_ENTITY_VISIBLE, vec![0], Some(vec![1]))),
+                row(
+                    "Everyone Ignores You",
+                    "People and police take no notice of you, while on. New, not yet tried in game.",
+                    Does::NativeToggle(SET_EVERYONE_IGNORE_PLAYER, vec![1], Some(vec![0])),
+                ),
             ],
             Page::Weapons => vec![
                 row("Infinite Ammo", "No reloading, and your ammo never runs out, while on.", Does::InfiniteAmmo),
@@ -362,17 +474,25 @@ impl Menu {
                 row("Explosive Ammo", SOON, Does::Soon),
             ],
             Page::World => vec![
+                row("Daylight for Tests", DAYLIGHT_NOTE, Does::Daylight),
+                row(&format!("Hour: {:02}:00", self.hour), "Left/Right move the clock an hour and set it; Enter sets it again.", Does::Hour),
                 row("Time: Morning (08:00)", "Sets the clock to 08:00.", Does::Native(SET_CLOCK_TIME, vec![8, 0, 0, 0])),
                 row("Time: Noon (12:00)", "Sets the clock to 12:00.", Does::Native(SET_CLOCK_TIME, vec![12, 0, 0, 0])),
                 row("Time: Evening (19:00)", "Sets the clock to 19:00.", Does::Native(SET_CLOCK_TIME, vec![19, 0, 0, 0])),
                 row("Time: Night (00:00)", "Sets the clock to 00:00.", Does::Native(SET_CLOCK_TIME, vec![0, 0, 0, 0])),
                 row("Freeze Time", "Pauses or resumes the clock.", Does::NativeSwitch(PAUSE_CLOCK, vec![1, 0], vec![0, 0])),
-                row("Weather: Sunny", "Sets sunny weather.", Does::Native(SET_WEATHER_TYPE, vec![0x614a1f91, 1, 0, 1, 2.0f32.to_bits() as u64, 0, 0])),
-                row("Weather: Fog", "Sets foggy weather.", Does::Native(SET_WEATHER_TYPE, vec![0xd61bde01, 1, 0, 1, 2.0f32.to_bits() as u64, 0, 0])),
-                row("Weather: Overcast", "Sets overcast weather.", Does::Native(SET_WEATHER_TYPE, vec![0xbb898d2d, 1, 0, 1, 2.0f32.to_bits() as u64, 0, 0])),
-                row("Weather: Thunderstorm", "Sets thunderstorm weather.", Does::Native(SET_WEATHER_TYPE, vec![0x7c1c4a13, 1, 0, 1, 2.0f32.to_bits() as u64, 0, 0])),
-                row("Weather: Hurricane", "Sets hurricane weather.", Does::Native(SET_WEATHER_TYPE, vec![0x320d0951, 1, 0, 1, 2.0f32.to_bits() as u64, 0, 0])),
+                row("Weather: Sunny", "Sets sunny weather.", Does::Native(SET_WEATHER_TYPE, weather(SUNNY))),
+                row("Weather: Fog", "Sets foggy weather.", Does::Native(SET_WEATHER_TYPE, weather(0xd61bde01))),
+                row("Weather: Overcast", "Sets overcast weather.", Does::Native(SET_WEATHER_TYPE, weather(0xbb898d2d))),
+                row("Weather: Thunderstorm", "Sets thunderstorm weather.", Does::Native(SET_WEATHER_TYPE, weather(0x7c1c4a13))),
+                row("Weather: Hurricane", "Sets hurricane weather.", Does::Native(SET_WEATHER_TYPE, weather(0x320d0951))),
                 row("Weather: Clear Override", "Clears the persistent weather override.", Does::Native(CLEAR_WEATHER_TYPE_PERSIST, vec![])),
+                row("More Weather (unnamed)", "Nine more weather types the game's scripts use, names unknown: try them and tell what each looks like.", Does::Open(Page::MoreWeather)),
+                row(
+                    "Wind: Calm",
+                    "No wind, so trees and grass hold still for picture comparisons, while on; off lets the weather bring wind back. New, not yet tried in game.",
+                    Does::NativeToggle(SET_WIND_SPEED, vec![u64::from(0.0f32.to_bits())], None),
+                ),
                 row("No Traffic", "No new traffic or parked cars, while on; cars already out drive on.", Does::NativeToggle(NO_TRAFFIC, vec![1], Some(vec![0]))),
                 row("Slow Motion", "The game runs at 0.3 speed, while on (not while the game itself is slowing time).", Does::NativeToggle(SLOW_MOTION, vec![1], Some(vec![0]))),
                 row("Clear Area", "Removes the traffic and people within 60 m, a few people at a time: repeat in a crowd.", Does::Native(CLEAR_AREA, vec![60])),
@@ -393,8 +513,25 @@ impl Menu {
                     Does::NativeToggle(VEHICLE_INVINCIBLE, vec![1], Some(vec![0])),
                 ),
                 row("More Power", "Half again the top speed and pull of the vehicle you're in, while on.", Does::NativeToggle(VEHICLE_POWER, vec![1], Some(vec![0]))),
+                row(
+                    "Stay On Bike",
+                    "Crashes don't throw you off a bike or out of a vehicle, while on. New, not yet tried in game.",
+                    Does::NativeToggle(KNOCK_OFF_VEHICLE, vec![1], Some(vec![0])),
+                ),
             ],
             Page::Teleport => vec![row("To Waypoint", "Moves you to the active waypoint.", Does::TeleportWaypoint), row("To Safehouse", SOON, Does::Soon)],
+            Page::MoreWeather => UNNAMED_WEATHER
+                .iter()
+                .enumerate()
+                .map(|(i, &(hash, uses))| Row {
+                    label: format!("Weather {}: {hash:08X}", i + 1),
+                    note: format!(
+                        "The game's scripts set this weather in {uses} place{}; its name isn't known. Sunny or Clear Override (World) bring the usual weather back.",
+                        if uses == 1 { "" } else { "s" }
+                    ),
+                    does: Does::Native(SET_WEATHER_TYPE, weather(hash)),
+                })
+                .collect(),
             Page::Lab => vec![row(
                 "Live tests",
                 "Natives are tried from native-ask.txt in the victory home folder now; nothing to pick here.",
@@ -462,6 +599,24 @@ impl Menu {
         Some(density_asks(self.density))
     }
 
+    /// Sets the clock to [`Self::hour`] o'clock.
+    fn set_hour(&mut self) -> Option<Ask> {
+        if !self.natives {
+            self.say("Needs a newer victory.exe");
+            return None;
+        }
+        self.say(format!("Clock set to {:02}:00", self.hour));
+        Some(Ask::Native(SET_CLOCK_TIME, vec![u64::from(self.hour), 0, 0, 0], 0))
+    }
+
+    /// The page's title; a vehicle class's page has the class's name.
+    pub fn title(&self) -> String {
+        match self.page {
+            Page::VehicleClass(i) => self.classes.get(i).map_or("VEHICLES".into(), |c| c.to_uppercase()),
+            p => p.title().into(),
+        }
+    }
+
     /// One key; what to ask victory for, if anything.
     pub fn key(&mut self, key: Key) -> Option<Ask> {
         if key == Key::Toggle {
@@ -491,6 +646,11 @@ impl Menu {
                     self.size = (self.size as isize + dir * 10).clamp(70, 160) as u32;
                 } else if matches!(rows.get(self.at).map(|r| &r.does), Some(Does::Density)) {
                     return self.step_density(dir);
+                } else if matches!(rows.get(self.at).map(|r| &r.does), Some(Does::Hour)) {
+                    self.hour = (self.hour as isize + dir).rem_euclid(24) as u32;
+                    return self.set_hour();
+                } else if matches!(rows.get(self.at).map(|r| &r.does), Some(Does::Wanted)) {
+                    self.wanted = (self.wanted as isize + dir).clamp(1, 5) as u32;
                 } else if !rows.is_empty() {
                     // A page of ten at a time in long lists.
                     self.at = (self.at as isize + dir * 10).clamp(0, rows.len() as isize - 1) as usize;
@@ -557,6 +717,40 @@ impl Menu {
                             self.repeating.push(rva);
                             self.say(format!("{}: on", r.label));
                             return Some(Ask::Native(rva, on, 0));
+                        }
+                    }
+                    Does::Natives(calls) => {
+                        if !self.natives {
+                            self.say("Needs a newer victory.exe");
+                        } else {
+                            self.say(format!("Called: {}", r.label));
+                            return Some(Ask::Many(calls.into_iter().map(|(rva, extra)| Ask::Native(rva, extra, 0)).collect()));
+                        }
+                    }
+                    Does::Daylight => {
+                        if !self.natives {
+                            self.say("Needs a newer victory.exe");
+                        } else {
+                            // Freeze Time's row shows the clock as stopped, and turns it back on.
+                            if !self.repeating.contains(&PAUSE_CLOCK) {
+                                self.repeating.push(PAUSE_CLOCK);
+                            }
+                            self.hour = 12;
+                            self.say("Daylight: noon, sunny, clock stopped");
+                            return Some(Ask::Many(vec![
+                                Ask::Native(SET_CLOCK_TIME, vec![12, 0, 0, 0], 0),
+                                Ask::Native(PAUSE_CLOCK, vec![1, 0], 0),
+                                Ask::Native(SET_WEATHER_TYPE, weather(SUNNY), 0),
+                            ]));
+                        }
+                    }
+                    Does::Hour => return self.set_hour(),
+                    Does::Wanted => {
+                        if !self.natives {
+                            self.say("Needs a newer victory.exe");
+                        } else {
+                            self.say(format!("Wanted level raised to {}", self.wanted));
+                            return Some(Ask::Native(SET_WANTED, vec![u64::from(self.wanted)], 0));
                         }
                     }
                     Does::InfiniteAmmo => {
@@ -631,5 +825,43 @@ impl Menu {
             Key::Toggle => {}
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn class_names_and_order() {
+        assert_eq!(class_name("VC_SPORT_CLASSIC").1, "Sports Classics");
+        assert_eq!(class_name("Sports Classics"), class_name("VC_SPORT_CLASSIC"));
+        assert_eq!(class_name("SUVs"), class_name("VC_SUV"));
+        assert_eq!(class_name("off-road").1, "Off-Road");
+        assert_eq!(class_name("VC_INDUSTRIAL_VEHICLE"), class_name("VC_INDUSTRIAL"));
+        assert_eq!(class_name("").1, "Other");
+        assert!(class_name("VC_SUPER") < class_name("VC_BOAT"));
+        let blimp = class_name("VC_BLIMP");
+        assert_eq!(blimp.1, "Blimp");
+        assert!(class_name("VC_RAIL") < blimp && blimp < class_name("") && class_name("") < class_name("none"));
+    }
+
+    #[test]
+    fn tsv_with_and_without_a_class_column() {
+        let dir = std::env::temp_dir().join(format!("scorpion-menu-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("VICTORY_HOME", &dir);
+        std::env::set_var("SCORPION_VEHICLES", dir.join("none.json"));
+        let tsv = dir.join("vehicles.tsv");
+        std::fs::write(&tsv, "model\tmm3_lo64\tlabel\tdisplay\tclass\nb\t0x2\tL\tBoat B\tVC_BOAT\na\t0x1\tL\tCar A\tSuper\nc\t0x3\tL\t\t\n").unwrap();
+        let (rows, classes, of) = load_vehicles();
+        assert_eq!(classes, ["Super", "Boats", "Other"]);
+        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["Car A", "Boat B", "c"]);
+        assert_eq!(of, [0, 1, 2]);
+        std::fs::write(&tsv, "model\tmm3_lo64\tlabel\tdisplay\nb\t0x2\tL\tBoat B\na\t0x1\tL\tCar A\n").unwrap();
+        let (rows, classes, _) = load_vehicles();
+        assert_eq!(classes, ["Other"]);
+        assert_eq!(rows.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

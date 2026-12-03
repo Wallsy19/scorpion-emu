@@ -124,13 +124,14 @@ only). State of each row:
 |---|---|
 | Player: God Mode | working in game |
 | Player: Never Wanted | working in game (police ignore you, no stars) |
-| Player: Wanted Level 5 stars | working in game |
+| Player: Wanted Level (Left/Right pick 1 to 5 stars) | 5 stars working in game; fewer not yet tried |
 | Weapons: Infinite Ammo | working in game (no reload, ammo never runs out) |
 | Time of day | working in game |
 | Freeze time | working in game |
 | Weather | working in game |
 | Heal | working in game |
 | Vehicle spawn | experimental: set `VICTORY_SCRIPT_VEHICLE=1`; supply `vehicles.tsv`; the vehicle stays inert until touched |
+| Vehicles page by class (Super, Sports, Muscle, SUVs, Boats ...) | new: from an optional `class` column in `vehicles.tsv` (VC_SUPER, Sports ...); a file without it lists every vehicle under Other |
 | Player: Add $10,000 to $10,000,000 | working in game, up to $20,000 in the wallet (the game refuses more) |
 | Player: Bulletproof, Fireproof, Explosion-proof, No Fall Damage | working in game |
 | Player: Infinite Stamina, No Ragdoll | working in game |
@@ -140,9 +141,12 @@ only). State of each row:
 | World: Density 100/50/25/0 % | new, not yet tried in game |
 | Player: Fast Run; World: Slow Motion, Clear Area, Skip Cutscene | new, not yet tried in game |
 | Current Vehicle: Repair & Clean, Flip Upright, Boost, Invincible, More Power | new, not yet tried in game |
+| Daylight for Tests (first row of the main page and of World: noon, sunny, clock stopped); World: Hour stepper | new, from the clock and weather natives above |
+| Player: Clean Up, Invisible, Everyone Ignores You; Current Vehicle: Stay On Bike; World: Wind: Calm, More Weather (9 weather types the scripts use, names unknown) | new, not yet tried in game |
+| Teleport to Waypoint (Teleport page, and now the main page) | not yet confirmed in game |
 | Weapons: Weapon Spawner, Explosive Ammo; Noclip | coming |
 
-The menu reads `vehicles.json` and `cheat-unlocks.txt` from
+The menu reads `vehicles.tsv`, `vehicles.json` and `cheat-unlocks.txt` from
 the home folder if they are there. None of them is shipped: bring your own.
 For how the script calls work and their current limits, see
 [docs/script-calls.md](docs/script-calls.md). The experimental vehicle route
@@ -228,25 +232,26 @@ settings:
 
 **5. Build the shaders ahead of time (recommended)**
 
-F1, PRELOAD SHADERS, or with the title closed:
+In the launcher, press **Preload, then PLAY** once for each new build.
+Without the launcher: F1, PRELOAD SHADERS (it restarts the game), or with
+the title closed:
 
 ```
 PLAY_SCORPION.cmd preload
 ```
 
-It translates every shader and builds every known pipeline (about 90,000):
-a few hours on this PC, then starts the title. It can be stopped at any time
-and goes on where it was. A new build or a new NVIDIA driver starts it over.
+It translates every shader in the title's folder (about 25,800, about
+30 minutes on an RTX 2060), makes the pipelines earlier runs used (every
+known pipeline on the first run), then starts the title. It is needed again
+only when the shader translator changes: a build that leaves the translator
+alone (fixes to input, audio or the menus) starts straight away.
 
-Run it this way, not as a bare `victory.exe preload`: the shader cache is
-keyed by the settings a start uses, and a bare preload builds a cache the
-title, started with this fork's settings, does not read. It then translates
-everything again while you move around.
+Use the launcher or `PLAY_SCORPION.cmd`, not a bare `victory.exe preload`:
+the shader cache is keyed by the settings a start uses, so a bare preload
+builds a cache the title, started with this fork's settings, does not read.
 
-`VICTORY_PRELOAD_QUICK=1` warms only the pipelines earlier sessions used.
-The pipeline library (`cache\pipelines\adapters\<your card>\host-pipelines.bin`)
-keeps every translator version's pipelines and only grows: deleting it and
-running one full preload shrinks it.
+`VICTORY_PRELOAD_QUICK=1` skips the full translation and makes only the
+shaders of the pipelines earlier runs used.
 
 ## On a faster PC: what to try, and how to report
 
