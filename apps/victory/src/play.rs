@@ -112,7 +112,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // about 10 fps to 13, about 800 MB less on the card (2026-11-28).
     // The device losses that kept this off are where the switch is read.
     // Off again (2026-11-28): with it on, trees flashed in and out in play.
-    ("VICTORY_POOL_SMALL", "0"),
+    // On again (2026-12-03, run 39): the card 4.98 GB of a 5.03 GB budget instead of ~5.9, no flashing seen.
+    ("VICTORY_POOL_SMALL", "1"),
+    // The 5 s address-space walk (0.4-1 s each, the process lock held) off: run 45, 23 min driving, no stall
+    // over 1 s and 11.9 fps against run 43 with it: stalls of 1-3.4 s and 9.8 fps (2026-12-03).
+    ("VICTORY_PROCESS_MEMORY", "0"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records
