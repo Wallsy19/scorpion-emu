@@ -117,6 +117,15 @@ const SETTINGS: &[(&str, &str)] = &[
     // The 5 s address-space walk (0.4-1 s each, the process lock held) off: run 45, 23 min driving, no stall
     // over 1 s and 11.9 fps against run 43 with it: stalls of 1-3.4 s and 9.8 fps (2026-12-03).
     ("VICTORY_PROCESS_MEMORY", "0"),
+    // No new texture staging buffer while under 1.5 GB of RAM is free (run 46: under 800 MB free 3 % of
+    // seconds against 16 % in run 45, one stall over 1 s before the city; 2026-12-03).
+    ("VICTORY_STAGING_RAM_RESERVE_MB", "1536"),
+    // Windows the card refuses for its budget go into its texture blocks' free ranges (run 47, city drive:
+    // 726 windows there, the card 60-100 ms a frame against 269 ms near the city in run 46; 2026-12-03).
+    ("VICTORY_HOLE_BUFFERS", "1"),
+    // Barriers narrowed to the resource and subresource they guard (run 54, city drive: 10.7 fps against 8.4,
+    // 17.4 against 23.5 us a draw, the card ~7 ms a frame, no flicker seen; 2026-12-03).
+    ("VICTORY_NARROW_BARRIERS", "1"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records

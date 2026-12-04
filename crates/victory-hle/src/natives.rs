@@ -44,7 +44,7 @@ const LOGGED: usize = 20;
 const IS_WAYPOINT_ACTIVE: usize = 0x44c0de0;
 const GET_WAYPOINT_COORDS: usize = 0x44be440;
 const GET_GROUND_Z: usize = 0x3e85910;
-const SET_ENTITY_COORDS: usize = 0x3c13760;
+pub(crate) const SET_ENTITY_COORDS: usize = 0x3c13760;
 const GROUND_RETRIES: u8 = 30;
 const GET_PED_NEARBY_PEDS: usize = 0x04BC_B640;
 const SET_PED_MONEY: usize = 0x04BD_A140;
@@ -220,11 +220,11 @@ fn ped_cash(base: usize, player: [u64; 2]) {
 struct Waypoint { cells: [u64; 2], retries: u8 }
 static WAYPOINT: std::sync::Mutex<Option<Waypoint>> = std::sync::Mutex::new(None);
 
-fn vector_cells(x: f32, y: f32, z: f32) -> [u64; 2] {
+pub(crate) fn vector_cells(x: f32, y: f32, z: f32) -> [u64; 2] {
     [u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32), u64::from(z.to_bits())]
 }
 
-fn vector_from_cells(cells: [u64; 2]) -> [f32; 3] {
+pub(crate) fn vector_from_cells(cells: [u64; 2]) -> [f32; 3] {
     [f32::from_bits(cells[0] as u32), f32::from_bits((cells[0] >> 32) as u32), f32::from_bits(cells[1] as u32)]
 }
 
@@ -294,6 +294,11 @@ thread_local! {
 
 /// Bit 63 of an asked RVA: the native takes no player.
 const NO_PLAYER: usize = 1 << 63;
+/// Bit 61 of an asked RVA: the native takes the vehicle the player is using in the player's
+/// place (its two-slot handle from `GET_VEHICLE_PED_IS_USING`); not called on foot.
+const VEHICLE: usize = 1 << 61;
+/// `GET_VEHICLE_PED_IS_USING(ped, b1)`, two result slots (NativeDB for this build: corroborated).
+pub(crate) const GET_VEHICLE_PED_IS_USING: usize = 0x4bf_5050;
 
 /// The asks of a `native-ask.txt` line: (rva, slots, every ms) or a stop.
 fn parse_line(line: &str) -> Option<(usize, Vec<u64>, Option<u32>)> {
@@ -398,12 +403,22 @@ unsafe extern "C" fn returned(_rax: u64, slot: *mut u64) {
             unsafe { crate::trainer::run(base, size, player, asked & !(crate::trainer::ENGINE | NO_PLAYER), &extra) };
             continue;
         }
-        let (rva, with_player) = (asked & !NO_PLAYER, asked & NO_PLAYER == 0);
+        let (rva, with_player) = (asked & !(NO_PLAYER | VEHICLE), asked & NO_PLAYER == 0);
         if rva >= size || extra.len() > 14 {
             tracing::warn!(rva = format_args!("{rva:#x}"), "native call refused: outside the image or too many slots");
             continue;
         }
-        let mut args = if with_player { vec![player[0], player[1]] } else { Vec::new() };
+        let target = if asked & VEHICLE != 0 {
+            // SAFETY: a native of the image taking the player's ped, on the script thread.
+            let r = unsafe { call(base, GET_VEHICLE_PED_IS_USING, &[player[0], player[1], 0]) };
+            if r[0] == 0 && r[1] == 0 {
+                continue;
+            }
+            [r[0], r[1]]
+        } else {
+            player
+        };
+        let mut args = if with_player { vec![target[0], target[1]] } else { Vec::new() };
         args.extend(&extra);
         // SAFETY: an address in the image the menu names as a native, on the
         // script thread between two natives. shortcut: the menu is trusted to

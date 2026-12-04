@@ -144,14 +144,21 @@ only). State of each row:
 | Daylight for Tests (first row of the main page and of World: noon, sunny, clock stopped); World: Hour stepper | new, from the clock and weather natives above |
 | Player: Clean Up, Invisible, Everyone Ignores You; Current Vehicle: Stay On Bike; World: Wind: Calm, More Weather (9 weather types the scripts use, names unknown) | new, not yet tried in game |
 | Teleport to Waypoint (Teleport page, and now the main page) | not yet confirmed in game |
+| World: People, Scenario People, Traffic, Random Cars, Parked Cars (each its own slider; Density still sets all five); Clock +15 Minutes / +1 Hour; Wind: Strong; No Random Cops, No Trains, No Boats | new, not yet tried in game |
+| Player: Cannot Be Damaged, All Damage Proofs, Only You Can Hurt You, Freeze Position, No Gravity, No Collision, Unlimited Breath and Swim Time, Put Out Fire, No Sweat, Perfect Accuracy, Jump, Suicide; Full Heal, Keep Health Full, Launch Upwards | new, not yet tried in game |
+| Current Vehicle: Wash, Put Out Fire, Stop Dead, Engine On/Off, Lights, Full Beam, Interior Light, Hazards, Lock/Unlock and Open/Close/Break Off Doors, Fix Tyres, Handbrake, Burnout, Alarm, Invisible, Mark as Owned, Next Radio Station, Explode, Launch Upwards | new, not yet tried in game |
+| World: Weather Random / Clear All, Heavy Rain, Everyone Flees, Game Speed 25/50/75 %/Normal, Stop Camera Shake, Clear Screen Effects, Colour Filter, Put Out Fires Nearby, Explosion Ahead | new, not yet tried in game |
+| Teleport: Step Forward/Up/Down (5 m), Save Position 1-3 / Go To Position 1-3 (for the session), Remove Waypoint | new, not yet tried in game |
 | Weapons: Weapon Spawner, Explosive Ammo; Noclip | coming |
 
 The menu reads `vehicles.tsv`, `vehicles.json` and `cheat-unlocks.txt` from
 the home folder if they are there. None of them is shipped: bring your own.
 For how the script calls work and their current limits, see
 [docs/script-calls.md](docs/script-calls.md). The experimental vehicle route
-follows the description in the [scripthook-vi project](https://github.com/modpapi/scripthook-vi);
-none of its code is used. Native facts use its NativeDB data, licensed
+follows the description in the [scripthook-vi project](https://github.com/modpapi/scripthook-vi).
+The new Player, Current Vehicle, World and Teleport rows above are ported
+from its trainer by modpapi (GPL-3.0), with the arguments the trainer
+passes. Native facts use its NativeDB data, licensed
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The cash, weapon,
 vehicle and world rows (`crates/victory-hle/src/trainer.rs`) are ported from
 [Z-ROX](https://git.gtahub.st/recklessfish/Z-ROX--mod-menu) by Zettrox

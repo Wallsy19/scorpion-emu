@@ -1718,15 +1718,29 @@ static INSIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 
 /// What the frame is at, for the sampling profiler (`VICTORY_PROFILE`): 3
 /// in a submission, else 0 after a present until the first list call, 1 until
-/// the first submission, 2 behind it.
+/// the first submission, 2 behind it; 4 more while the frame is late
+/// ([`late_us`]), so the stacks of the dips can be told from the others.
 pub(crate) fn phase() -> u32 {
-    if INSIDE.load(Relaxed) > 0 {
+    let at = if INSIDE.load(Relaxed) > 0 {
         3
     } else if SUBMITTED_SINCE.load(Relaxed) {
         2
     } else {
         u32::from(RECORDED_SINCE.load(Relaxed))
-    }
+    };
+    let late = late_us();
+    if late != 0 && now_us().saturating_sub(PRESENTED_AT.load(Relaxed)) > late { at + 4 } else { at }
+}
+
+/// When a frame counts as late for the profiler's phase
+/// (`VICTORY_PROFILE_LATE_MS=<n>`: 150 unless set; 0: never): that long
+/// since the last present. City frames take ~100 ms; the dips' 250-400.
+fn late_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        let ms = std::env::var("VICTORY_PROFILE_LATE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(150);
+        ms * 1000
+    })
 }
 
 /// The title calls its present (before our own copy to the window runs).

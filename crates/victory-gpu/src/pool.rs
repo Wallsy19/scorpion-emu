@@ -1279,7 +1279,7 @@ pub(crate) unsafe fn texture(
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
+            Flags: texture_block_flags() | crate::host::fresh(1),
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
@@ -2325,6 +2325,74 @@ mod tests {
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+    }
+}
+
+/// Whether the card's own buffers for windows of title memory may be cut from
+/// the free ranges of texture blocks (`VICTORY_HOLE_BUFFERS=1`; off by
+/// default). Texture blocks are then made for buffers and textures alike
+/// (resource heap tier 2, as every card this runs on).
+///
+/// Why: driving into the city (run 46, 2026-12-03) the card had 5,827 MB in use
+/// of a budget of 5,177 and its texture blocks held 527 MB they did not use,
+/// while 2,531 windows (15.7 GB made) were refused the card for the budget and
+/// read over the bus: 269 ms of the card a frame for 5,700 draws. A window put in
+/// such a range takes no new memory of the card.
+pub(crate) fn hole_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_HOLE_BUFFERS").is_some_and(|v| v == "1"))
+}
+
+/// The heap flags of a texture block ([`hole_buffers`]).
+fn texture_block_flags() -> D3D12_HEAP_FLAGS {
+    if hole_buffers() { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES }
+}
+
+/// Since the start: buffers cut from texture blocks' free ranges and their bytes.
+pub(crate) static HOLE_BUFFERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A buffer of the card's own memory of `size` bytes (unordered access, in the
+/// common state, as [`crate::host::Host::uav_buffer`]) cut from a free range of a
+/// texture block that exists already: no block is made for it. `None`: switched
+/// off ([`hole_buffers`]) or no range wide enough. The range goes back to the
+/// block when the last reference to the buffer goes.
+///
+/// Its bytes are what the range held before, not zeros: only for windows, whose
+/// pages go up whole when first taken.
+pub(crate) fn buffer_in_holes(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
+    if !hole_buffers() {
+        return None;
+    }
+    const ALIGN: u64 = 0x1_0000;
+    let len = size.max(1).next_multiple_of(ALIGN);
+    let (piece, heap, _) = take_from_with_growth(&TEXTURES, len, ALIGN, Ripe::now, || BlockGrowth::Deferred)?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: len,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: the piece is no one else's; the heap lives while a piece of it is taken.
+    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) };
+    match (result, made) {
+        (Ok(()), Some(made)) => {
+            HELD.fetch_add(piece.len, Ordering::Relaxed);
+            counted(piece, 0, true);
+            give_back_to(&made, piece, 0, &TEXTURES);
+            HOLE_BUFFERS[0].fetch_add(1, Ordering::Relaxed);
+            HOLE_BUFFERS[1].fetch_add(len, Ordering::Relaxed);
+            Some(made)
+        }
+        _ => {
+            lock(&TEXTURES).give(piece, now());
+            None
         }
     }
 }

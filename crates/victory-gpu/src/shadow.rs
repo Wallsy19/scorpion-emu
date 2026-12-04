@@ -1037,6 +1037,16 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
             )
             || !crate::resource::card_copy_fits(budget, used, size))
     {
+        // Over the line, a free range of a texture block takes no new memory of the card
+        // (`crate::pool::hole_buffers`), still under the windows' most.
+        if crate::pool::hole_buffers() && WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size <= most {
+            if let Some(buffer) = crate::pool::buffer_in_holes(&host.device, size) {
+                return Some(buffer);
+            }
+            WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        } else if crate::pool::hole_buffers() {
+            WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        }
         WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
         WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
         return None;
@@ -5649,7 +5659,9 @@ pub(crate) fn let_go_idle(video: Option<[u64; 4]>) {
     const IDLE_FRAMES: u64 = 4;
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
-    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let normal_idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let trim_early = ram_trim_shadows() && crate::residency::pressured();
+    let idle_ms = if trim_early { (normal_idle_ms / 4).max(2_000) } else { normal_idle_ms };
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -5688,6 +5700,12 @@ pub(crate) fn let_go_idle(video: Option<[u64; 4]>) {
         crate::host::retire(shadow);
     }
     let_go_shown(video, idle_ms, IDLE_FRAMES);
+}
+
+/// Optional shorter idle window for unreferenced shadows during host RAM pressure.
+fn ram_trim_shadows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAM_TRIM_SHADOWS").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_L0_SLOT_EVICT`: under pressure on the PC's memory shared with the
@@ -9851,13 +9869,15 @@ pub(crate) fn windows_made_line() {
     tracing::info!(
         "windows made since the start: in place {} ({} MB), mapped on the card {} ({} MB), refused the card and in place {} ({} MB), \
          on the card {} ({} MB), in the PC's memory {} ({} MB); the card's admission refused: switch off {} ({} MB), budget {} ({} MB), \
-         cap {} ({} MB), other {} ({} MB); on the card now {} MB of {} MB, refused at making {} ({} MB)",
+         cap {} ({} MB), other {} ({} MB); on the card now {} MB of {} MB, refused at making {} ({} MB); in texture blocks' free ranges (VICTORY_HOLE_BUFFERS) {} ({} MB)",
         w(0), mb(1), w(2), mb(3), w(4), mb(5), w(6), mb(7), w(8), mb(9),
         w(10), mb(11), w(12), mb(13), w(14), mb(15), w(16), mb(17),
         WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
         window_card_most() >> 20,
         WINDOW_ROOM_REFUSED[0].load(Ordering::Relaxed),
         WINDOW_ROOM_REFUSED[1].load(Ordering::Relaxed) >> 20,
+        crate::pool::HOLE_BUFFERS[0].load(Ordering::Relaxed),
+        crate::pool::HOLE_BUFFERS[1].load(Ordering::Relaxed) >> 20,
     );
 }
 

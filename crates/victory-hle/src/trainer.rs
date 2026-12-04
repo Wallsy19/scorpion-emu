@@ -4,7 +4,9 @@
 //! more power), fast run, slow motion, clearing the area and skipping a
 //! cutscene. They run on the title's script thread from the natives hook
 //! (`natives.rs`), asked by the menu with an RVA tagged [`ENGINE`]; the rest
-//! of the RVA is the action ([`GIVE_CASH`] ...).
+//! of the RVA is the action ([`GIVE_CASH`] ...). A second group, [`STEP_FORWARD`] to
+//! [`LAUNCH_PLAYER`], is natives only, chained here because each needs another's result
+//! (coordinates, maximum health): see [`run_native_action`].
 //!
 //! Ported from Z-ROX (Zettrox; GPL-3.0-or-later, the licence of this
 //! repository too): the inventory calls of `crates/zrox-rt/src/engine.rs`
@@ -86,6 +88,30 @@ pub const SLOW: usize = 11;
 pub const CLEAR_AREA: usize = 12;
 /// `[]`: skips the cutscene playing, if the game lets the player skip it now.
 pub const SKIP_CUTSCENE: usize = 13;
+// Actions made of natives that need another native's result (see [`run_native_action`]); the
+// vehicle the player is using is moved in the player's place.
+/// `[metres]`: moves the player (or vehicle) forward along its forward vector (up to [`MAX_STEP`]).
+pub const STEP_FORWARD: usize = 14;
+/// `[metres]`: moves the player (or vehicle) straight up.
+pub const STEP_UP: usize = 15;
+/// `[metres]`: moves the player (or vehicle) straight down.
+pub const STEP_DOWN: usize = 16;
+/// `[slot]`: remembers the position and heading of the player (or vehicle) in slot 1 to [`SLOTS`].
+pub const SAVE_POSITION: usize = 17;
+/// `[slot]`: moves the player (or vehicle) to a saved slot and turns it to the saved heading.
+pub const GO_TO_POSITION: usize = 18;
+/// `[]`: sets the player's health to its maximum.
+pub const HEAL: usize = 19;
+/// `[on]`: as [`HEAL`], only while the player is alive and below the maximum (the menu repeats it).
+pub const KEEP_HEALTH_FULL: usize = 20;
+/// `[radius]`: puts out the fires within `radius` m of the player (up to [`MAX_FIRE_RADIUS`]).
+pub const STOP_FIRES: usize = 21;
+/// `[type]`: an explosion of the game's type `type` [`EXPLOSION_AHEAD_M`] in front of the player.
+pub const EXPLOSION_AHEAD: usize = 22;
+/// `[]`: throws the vehicle the player is using upwards at [`LAUNCH_VEHICLE_MS`].
+pub const LAUNCH_VEHICLE: usize = 23;
+/// `[]`: throws the player upwards at [`LAUNCH_PLAYER_MS`].
+pub const LAUNCH_PLAYER: usize = 24;
 /// `PROOF + kind`, `[on]`: the player takes none (1) or normal (0) damage
 /// of one kind ([`BULLET`] ...).
 pub const PROOF: usize = 0x100;
@@ -916,6 +942,252 @@ unsafe fn skip_cutscenes(base: usize) -> (usize, usize) {
     }
 }
 
+// Native actions that feed one native's result to the next: teleport steps and saved positions,
+// heal to the maximum, fires, an explosion ahead, launches. The features and the values they use
+// (a 5 m step, the heal and keep-health-full logic, 18 and 25 m/s launches, the explosion's
+// damage 1.0, audible, visible, camera shake 1.0) follow the scripthook-vi trainer by modpapi
+// (`trainer.hpp`: `tp.forward`, `tp.up`, `tp.down`, `tp.save`, `tp.load`, `player.heal`,
+// `player.autoheal`, `world.stopfires`, `world.explosion`, `player.launch`, `veh.launch`;
+// GPL-3.0, the licence of this repository too); the RVAs, argument cells and result cells come
+// from its NativeDB for this build (CC BY 4.0), each at least corroborated there. Our own code.
+//
+// A Vector3 is two cells both ways, `x | y << 32` then `z` (`natives::vector_cells`): as
+// SET_ENTITY_COORDS takes it (verified-medium, cells [2, 2, ...]: a 16-byte vector) and as
+// GET_ENTITY_COORDS returns it (verified-medium, retc 2), the layout the waypoint teleport uses.
+// So SET_ENTITY_VELOCITY's cells [2, 2] are the entity and the vector, not an oddity.
+// Headings are passed back as read (radians in this game, the trainer notes).
+
+/// GET_ENTITY_COORDS(entity, alive) -> Vector3 (verified-medium).
+const GET_ENTITY_COORDS: usize = 0x03C0_9D00;
+/// GET_ENTITY_FORWARD_VECTOR(entity) -> Vector3 (corroborated).
+const GET_ENTITY_FORWARD_VECTOR: usize = 0x03C0_9E60;
+/// GET_ENTITY_HEADING(entity) -> float (corroborated).
+const GET_ENTITY_HEADING: usize = 0x03C0_9ED0;
+/// SET_ENTITY_HEADING(entity, float) (corroborated).
+const SET_ENTITY_HEADING: usize = 0x03C1_3B80;
+/// GET_ENTITY_HEALTH(entity) -> int (verified-high).
+const GET_ENTITY_HEALTH: usize = 0x03C0_9F50;
+/// GET_ENTITY_MAX_HEALTH(entity, BOOL unused) -> int (verified-high).
+const GET_ENTITY_MAX_HEALTH: usize = 0x03C0_A3E0;
+/// SET_ENTITY_HEALTH(entity, int, killer entity, BOOL, BOOL) (verified-medium).
+const SET_ENTITY_HEALTH: usize = 0x03C1_3BE0;
+/// STOP_FIRE_IN_RANGE(Vector3, float radius) (corroborated).
+const STOP_FIRE_IN_RANGE: usize = 0x03C1_74E0;
+/// ADD_EXPLOSION(Vector3, int type, float damage, BOOL audible, BOOL invisible, float shake) (corroborated).
+const ADD_EXPLOSION: usize = 0x03C0_4930;
+/// SET_ENTITY_VELOCITY(entity, Vector3) (corroborated).
+const SET_ENTITY_VELOCITY: usize = 0x03C1_4F10;
+/// Bounds and fixed values of these actions.
+const MAX_STEP: u64 = 500;
+const SLOTS: usize = 3;
+const MAX_FIRE_RADIUS: u64 = 500;
+const MAX_EXPLOSION_TYPE: u64 = 80;
+const EXPLOSION_AHEAD_M: f32 = 10.0;
+const LAUNCH_VEHICLE_MS: f32 = 25.0;
+const LAUNCH_PLAYER_MS: f32 = 18.0;
+
+/// Saved positions (two Vector3 cells, heading bits), for this run only.
+static SAVED: std::sync::Mutex<[Option<([u64; 2], u32)>; SLOTS]> = std::sync::Mutex::new([None; SLOTS]);
+
+/// A vector a native returned in its first two result slots; None when it is not a place
+/// (not finite, or all zero: what a handle that did not resolve gives).
+fn vector_result(r: &[u64; 8]) -> Option<[f32; 3]> {
+    let v = crate::natives::vector_from_cells([r[0], r[1]]);
+    (v.iter().all(|c| c.is_finite()) && v != [0.0; 3]).then_some(v)
+}
+
+/// The vehicle the player is using (two slots), or None on foot.
+///
+/// # Safety
+/// `base` is the mapped image; the script thread.
+unsafe fn using_vehicle(base: usize, player: [u64; 2]) -> Option<[u64; 2]> {
+    // SAFETY: (ped, BOOL) -> two-slot handle, as `natives.rs` calls it.
+    let r = unsafe { crate::natives::call(base, crate::natives::GET_VEHICLE_PED_IS_USING, &[player[0], player[1], 0]) };
+    (r[0] != 0 || r[1] != 0).then_some([r[0], r[1]])
+}
+
+/// # Safety
+/// `base` is the mapped image, `h` a live handle; the script thread.
+unsafe fn coords(base: usize, h: [u64; 2]) -> Option<[f32; 3]> {
+    // SAFETY: (entity, BOOL alive) -> Vector3.
+    vector_result(&unsafe { crate::natives::call(base, GET_ENTITY_COORDS, &[h[0], h[1], 1]) })
+}
+
+/// SET_ENTITY_COORDS with the four flags off and -1.0, as the scripts (and `natives.rs`) call it.
+///
+/// # Safety
+/// `base` is the mapped image, `h` a live handle; the script thread.
+unsafe fn move_to(base: usize, h: [u64; 2], p: [f32; 3]) {
+    let v = crate::natives::vector_cells(p[0], p[1], p[2]);
+    let args = [h[0], h[1], v[0], v[1], 0, 0, 0, 0, u64::from((-1.0f32).to_bits())];
+    // SAFETY: (entity, Vector3, 4 BOOLs, float), verified-medium.
+    unsafe { crate::natives::call(base, crate::natives::SET_ENTITY_COORDS, &args) };
+}
+
+/// # Safety
+/// `base` is the mapped image, `h` a live handle; the script thread.
+unsafe fn set_velocity(base: usize, h: [u64; 2], v: [f32; 3]) {
+    let c = crate::natives::vector_cells(v[0], v[1], v[2]);
+    // SAFETY: (entity, Vector3).
+    unsafe { crate::natives::call(base, SET_ENTITY_VELOCITY, &[h[0], h[1], c[0], c[1]]) };
+}
+
+/// Sets the player's health to the maximum: when `only_alive_and_low`, only while alive and below it.
+/// (health, max) read, or None when the maximum reads zero or less.
+///
+/// # Safety
+/// `base` is the mapped image; the script thread.
+unsafe fn heal(base: usize, player: [u64; 2], only_alive_and_low: bool) -> Option<(i32, i32)> {
+    // SAFETY: (entity[, BOOL]) -> int, then (entity, int, killer entity 0, BOOL, BOOL).
+    unsafe {
+        let max = crate::natives::call(base, GET_ENTITY_MAX_HEALTH, &[player[0], player[1], 0])[0] as i32;
+        let health = crate::natives::call(base, GET_ENTITY_HEALTH, &[player[0], player[1]])[0] as i32;
+        if max <= 0 {
+            return None;
+        }
+        if !only_alive_and_low || (1..max).contains(&health) {
+            crate::natives::call(base, SET_ENTITY_HEALTH, &[player[0], player[1], max as u64, 0, 0, 0, 0]);
+        }
+        Some((health, max))
+    }
+}
+
+/// Runs one of the native actions ([`STEP_FORWARD`] to [`LAUNCH_PLAYER`]); each does nothing,
+/// with a log line (a few only, as the menu repeats toggles), when a handle or result is zero.
+///
+/// # Safety
+/// On the title's script thread between two natives; `base` the mapped image.
+unsafe fn run_native_action(base: usize, player: [u64; 2], id: usize, arg: u64) {
+    static NOTED: AtomicUsize = AtomicUsize::new(0);
+    let note = || NOTED.fetch_add(1, Ordering::Relaxed) < 60;
+    if player == [0, 0] {
+        if note() {
+            tracing::warn!(id, "trainer: no player handle");
+        }
+        return;
+    }
+    // SAFETY: the caller's promise; every handle below is the player's or one a native returned
+    // non-zero, and every native is given the cells its NativeDB entry names.
+    unsafe {
+        // What a teleport moves: the vehicle the player is using, else the player.
+        let target = || using_vehicle(base, player).unwrap_or(player);
+        match id {
+            STEP_FORWARD | STEP_UP | STEP_DOWN => {
+                if arg == 0 || arg > MAX_STEP {
+                    tracing::warn!(id, arg, "trainer: a step of 1 to 500 m");
+                    return;
+                }
+                let (t, d) = (target(), arg as f32);
+                let Some(p) = coords(base, t) else {
+                    if note() {
+                        tracing::warn!(id, "trainer: no position to step from");
+                    }
+                    return;
+                };
+                let offset = match id {
+                    STEP_UP => [0.0, 0.0, d],
+                    STEP_DOWN => [0.0, 0.0, -d],
+                    _ => match vector_result(&crate::natives::call(base, GET_ENTITY_FORWARD_VECTOR, &[t[0], t[1]])) {
+                        Some(f) => [f[0] * d, f[1] * d, f[2] * d],
+                        None => {
+                            if note() {
+                                tracing::warn!("trainer: no forward vector");
+                            }
+                            return;
+                        }
+                    },
+                };
+                let to = [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+                move_to(base, t, to);
+                if note() {
+                    tracing::info!(id, from = ?p, to = ?to, "trainer: teleport step");
+                }
+            }
+            SAVE_POSITION | GO_TO_POSITION => {
+                let Some(slot) = (arg as usize).checked_sub(1).filter(|&s| s < SLOTS) else {
+                    tracing::warn!(arg, "trainer: a position slot of 1 to 3");
+                    return;
+                };
+                let t = target();
+                let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+                if id == SAVE_POSITION {
+                    let Some(p) = coords(base, t) else {
+                        tracing::warn!(slot = arg, "trainer: no position to save");
+                        return;
+                    };
+                    let heading = crate::natives::call(base, GET_ENTITY_HEADING, &[t[0], t[1]])[0] as u32;
+                    let heading = if f32::from_bits(heading).is_finite() { heading } else { 0 };
+                    saved[slot] = Some((crate::natives::vector_cells(p[0], p[1], p[2]), heading));
+                    tracing::info!(slot = arg, at = ?p, heading = f32::from_bits(heading), "trainer: position saved");
+                } else if let Some((cells, heading)) = saved[slot] {
+                    drop(saved);
+                    move_to(base, t, crate::natives::vector_from_cells(cells));
+                    crate::natives::call(base, SET_ENTITY_HEADING, &[t[0], t[1], u64::from(heading)]);
+                    tracing::info!(slot = arg, at = ?crate::natives::vector_from_cells(cells), "trainer: went to a saved position");
+                } else {
+                    tracing::warn!(slot = arg, "trainer: that position slot is empty");
+                }
+            }
+            HEAL | KEEP_HEALTH_FULL => {
+                if id == KEEP_HEALTH_FULL && arg == 0 {
+                    return;
+                }
+                match heal(base, player, id == KEEP_HEALTH_FULL) {
+                    Some((health, max)) if id == HEAL || (note() && health < max) => {
+                        tracing::info!(id, health, max, "trainer: heal");
+                    }
+                    Some(_) => {}
+                    None if note() => tracing::warn!(id, "trainer: no maximum health to heal to"),
+                    None => {}
+                }
+            }
+            STOP_FIRES | EXPLOSION_AHEAD => {
+                let Some(p) = coords(base, player) else {
+                    if note() {
+                        tracing::warn!(id, "trainer: no player position");
+                    }
+                    return;
+                };
+                if id == STOP_FIRES {
+                    if arg == 0 || arg > MAX_FIRE_RADIUS {
+                        tracing::warn!(arg, "trainer: a fire radius of 1 to 500 m");
+                        return;
+                    }
+                    let v = crate::natives::vector_cells(p[0], p[1], p[2]);
+                    crate::natives::call(base, STOP_FIRE_IN_RANGE, &[v[0], v[1], u64::from((arg as f32).to_bits())]);
+                    tracing::info!(radius = arg, at = ?p, "trainer: fires put out");
+                } else {
+                    if arg > MAX_EXPLOSION_TYPE {
+                        tracing::warn!(arg, "trainer: an explosion type of 0 to 80");
+                        return;
+                    }
+                    let Some(f) = vector_result(&crate::natives::call(base, GET_ENTITY_FORWARD_VECTOR, &[player[0], player[1]])) else {
+                        tracing::warn!("trainer: no forward vector for the explosion");
+                        return;
+                    };
+                    let d = EXPLOSION_AHEAD_M;
+                    let at = [p[0] + f[0] * d, p[1] + f[1] * d, p[2] + f[2] * d];
+                    let v = crate::natives::vector_cells(at[0], at[1], at[2]);
+                    let one = u64::from(1.0f32.to_bits());
+                    crate::natives::call(base, ADD_EXPLOSION, &[v[0], v[1], arg, one, 1, 0, one]);
+                    tracing::info!(kind = arg, at = ?at, "trainer: explosion ahead");
+                }
+            }
+            LAUNCH_VEHICLE => match using_vehicle(base, player) {
+                Some(v) => {
+                    set_velocity(base, v, [0.0, 0.0, LAUNCH_VEHICLE_MS]);
+                    tracing::info!("trainer: vehicle launched");
+                }
+                None => tracing::warn!("trainer: not in a vehicle to launch"),
+            },
+            _ => {
+                set_velocity(base, player, [0.0, 0.0, LAUNCH_PLAYER_MS]);
+                tracing::info!("trainer: player launched");
+            }
+        }
+    }
+}
+
 /// Runs action `id` (the asked RVA without [`ENGINE`]) with the player's handle.
 ///
 /// # Safety
@@ -923,6 +1195,12 @@ unsafe fn skip_cutscenes(base: usize) -> (usize, usize) {
 pub unsafe fn run(base: usize, size: usize, player: [u64; 2], id: usize, extra: &[u64]) {
     static LOGGED: AtomicUsize = AtomicUsize::new(0);
     let first = |n: usize| LOGGED.fetch_add(1, Ordering::Relaxed) < n;
+    if (STEP_FORWARD..=LAUNCH_PLAYER).contains(&id) {
+        // Natives only, no Z-ROX site: the natives hook already refuses another build.
+        // SAFETY: the caller's promise (the script thread, the mapped image).
+        unsafe { run_native_action(base, player, id, extra.first().copied().unwrap_or(0)) };
+        return;
+    }
     let ok = verified(base, size);
     if !ok.core {
         return;
@@ -1082,13 +1360,24 @@ mod tests {
             SLOW,
             CLEAR_AREA,
             SKIP_CUTSCENE,
+            STEP_FORWARD,
+            STEP_UP,
+            STEP_DOWN,
+            SAVE_POSITION,
+            GO_TO_POSITION,
+            HEAL,
+            KEEP_HEALTH_FULL,
+            STOP_FIRES,
+            EXPLOSION_AHEAD,
+            LAUNCH_VEHICLE,
+            LAUNCH_PLAYER,
             PROOF + FALL,
         ];
         for (i, id) in ids.iter().enumerate() {
             assert_eq!(id & (ENGINE | (1 << 63)), 0);
             assert!(!ids[..i].contains(id), "action {id} named twice");
         }
-        const { assert!(SKIP_CUTSCENE < PROOF) };
+        const { assert!(LAUNCH_PLAYER < PROOF) };
     }
 
     #[test]

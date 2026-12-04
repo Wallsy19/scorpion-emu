@@ -1,14 +1,16 @@
 //! Where the process's time goes: `VICTORY_PROFILE=<from>,<to>,<ms>,<file>`
 //! samples the stacks of the busiest threads every `<ms>` milliseconds
 //! between two times (seconds, as `VICTORY_STACKS`), and writes them counted
-//! to `<file>` at the end (several of them, one after another, with `;`
+//! to `<file>` at the end (several of them, one after another, with `;` or `|`
 //! between). A thread that waits is sampled like one that
 //! runs: its top frame says which (`ntdll`'s system calls).
 //!
 //! The file: `thread <id> <start> <cpu ms> <samples> <name>`, then
 //! `stack <thread> <phase> <count> <frame>;<frame>;...` (innermost first, as
 //! `module+rva`), where the phase is what the caller's function says of the
-//! frame at that moment.
+//! frame at that moment, and `cpu <thread> <phase> <megacycles>`: what the
+//! thread ran between two rounds, put to the phase of the second (a thread
+//! seen in its own code that ran nothing was ready but not on a processor).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -18,6 +20,11 @@ use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows_sys::Win32::System::Threading::{
     GetThreadTimes, OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+}
 
 use crate::crash::locate;
 use crate::stacks::{frames_of, name_of, other_threads, start_of};
@@ -46,6 +53,8 @@ struct Thread {
     last: u64,
     now: u64,
     samples: u64,
+    /// Its cycles at the last round, 0 if it was not sampled then.
+    cycles: u64,
 }
 
 fn cpu(thread: HANDLE) -> u64 {
@@ -58,6 +67,13 @@ fn cpu(thread: HANDLE) -> u64 {
     of(&t[2]) + of(&t[3])
 }
 
+fn cycles(thread: HANDLE) -> u64 {
+    let mut n = 0u64;
+    // SAFETY: an open thread and a place for the count.
+    unsafe { QueryThreadCycleTime(thread, &mut n) };
+    n
+}
+
 /// Reads `VICTORY_PROFILE` and, if set, starts the thread that samples.
 /// `phase` is asked at each round.
 pub fn profile_on_schedule(phase: fn() -> u32) {
@@ -65,7 +81,8 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
         return;
     };
     let start = Instant::now();
-    let all: Vec<_> = list.split(';').filter_map(asked).collect();
+    // `|` as well: a run script's own list of variables is split at `;`.
+    let all: Vec<_> = list.split([';', '|']).filter_map(asked).collect();
     std::thread::spawn(move || {
         for one in all {
             profile(one, start, phase);
@@ -80,6 +97,7 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
     let mut chosen: Vec<u32> = Vec::new();
     let mut counts: HashMap<(u32, u32, Vec<u64>), u64> = HashMap::new();
     let mut phases: HashMap<u32, u64> = HashMap::new();
+    let mut spent: HashMap<(u32, u32), u64> = HashMap::new();
     let mut choose_at = Instant::now();
     let mut rounds = 0u64;
     while start.elapsed() < to {
@@ -92,6 +110,11 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         *phases.entry(phase).or_default() += 1;
         for id in &chosen {
             if let Some(t) = threads.get_mut(id) {
+                let ran = cycles(t.handle);
+                if t.cycles != 0 {
+                    *spent.entry((*id, phase)).or_default() += ran.saturating_sub(t.cycles);
+                }
+                t.cycles = ran;
                 let (frames, _) = frames_of(t.handle);
                 t.samples += 1;
                 if !frames.is_empty() {
@@ -103,7 +126,7 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         std::thread::sleep(every.saturating_sub(round.elapsed()));
     }
     choose(&mut threads, &mut chosen);
-    if let Err(e) = write(&file, &threads, &counts, &phases, rounds) {
+    if let Err(e) = write(&file, &threads, &counts, &phases, &spent, rounds) {
         eprintln!("VIctory: the profile was not written: {e}");
     } else {
         eprintln!("VIctory: the profile is in {file}");
@@ -127,6 +150,7 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
                 last: first,
                 now: first,
                 samples: 0,
+                cycles: 0,
             }
         });
     }
@@ -137,7 +161,14 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
         t.last = t.now;
     }
     ran.sort_unstable_by(|a, b| b.cmp(a));
-    *chosen = ran.into_iter().take(BUSIEST).map(|(_, id)| id).collect();
+    let now: Vec<u32> = ran.into_iter().take(BUSIEST).map(|(_, id)| id).collect();
+    // One chosen anew counts its cycles from its first round, not from when it was last sampled.
+    for id in now.iter().filter(|id| !chosen.contains(id)) {
+        if let Some(t) = threads.get_mut(id) {
+            t.cycles = 0;
+        }
+    }
+    *chosen = now;
 }
 
 fn write(
@@ -145,12 +176,16 @@ fn write(
     threads: &HashMap<u32, Thread>,
     counts: &HashMap<(u32, u32, Vec<u64>), u64>,
     phases: &HashMap<u32, u64>,
+    spent: &HashMap<(u32, u32), u64>,
     rounds: u64,
 ) -> std::io::Result<()> {
     let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
     writeln!(out, "rounds {rounds}")?;
     for (phase, n) in phases {
         writeln!(out, "phase {phase} {n}")?;
+    }
+    for ((id, phase), n) in spent {
+        writeln!(out, "cpu {id} {phase} {}", n / 1_000_000)?;
     }
     let mut names: HashMap<u64, String> = HashMap::new();
     for (id, t) in threads {

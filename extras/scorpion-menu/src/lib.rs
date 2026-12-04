@@ -158,7 +158,7 @@ fn draw_ui(ui: &imgui::Ui, fonts: [FontId; 3], m: &menu::Menu, splash: Option<f3
         let right = match r.does {
             menu::Does::Open(_) => ">>",
             menu::Does::Soon => "SOON",
-            menu::Does::Size | menu::Does::Hour | menu::Does::Wanted | menu::Does::Density => "< >",
+            menu::Does::Size | menu::Does::Hour | menu::Does::Wanted | menu::Does::Density | menu::Does::Population(_) => "< >",
             menu::Does::NativeToggle(rva, ..) => {
                 if m.repeating.contains(&rva) {
                     "ON"
@@ -167,6 +167,13 @@ fn draw_ui(ui: &imgui::Ui, fonts: [FontId; 3], m: &menu::Menu, splash: Option<f3
                 }
             }
             menu::Does::NativeSwitch(rva, ..) => {
+                if m.repeating.contains(&rva) {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            }
+            menu::Does::NativeEachFrame(rva, _) => {
                 if m.repeating.contains(&rva) {
                     "ON"
                 } else {

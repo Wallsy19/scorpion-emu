@@ -59,6 +59,8 @@ pub enum Does {
     NativeSwitch(u64, Vec<u64>, Vec<u64>),
     /// Several natives, each called once with the player and its slots, in order.
     Natives(Vec<(u64, Vec<u64>)>),
+    /// A `..._THIS_FRAME` native repeated every frame while on; stopped when turned off.
+    NativeEachFrame(u64, Vec<u64>),
     /// Noon, sunny, clock paused: steady light for picture tests.
     Daylight,
     /// The clock's hour: Left/Right move it and set the clock, Enter sets it again.
@@ -73,6 +75,8 @@ pub enum Does {
     Size,
     /// Fewer people and cars: the next of [`DENSITIES`].
     Density,
+    /// One of the [`DENSITY_NATIVES`] alone (its index): the next of [`DENSITIES`].
+    Population(usize),
     /// A heading: not selectable.
     Heading,
 }
@@ -92,6 +96,8 @@ const INVINCIBLE: u64 = 0x3c14370; // SET_ENTITY_INVINCIBLE(entity, on)
 const POLICE_IGNORE: u64 = 0x3e90ff0; // SET_POLICE_IGNORE_PLAYER(player, on)
 /// Bit 63: a native that takes no player.
 const NO_PLAYER: u64 = 1 << 63;
+/// Bit 61: the native takes the vehicle the player is using in the player's place; not called on foot.
+const VEHICLE: u64 = 1 << 61;
 const MAX_WANTED: u64 = 0x3e90b70 | NO_PLAYER; // SET_MAX_WANTED_LEVEL(n)
 const INFINITE_CLIP: u64 = 0x4a90c30; // SET_PED_INFINITE_AMMO_CLIP(ped, on)
 const INFINITE_AMMO: u64 = 0x4a90bd0; // (unnamed) what the game's own Infinite Ammo cheat calls with (ped, on)
@@ -124,6 +130,57 @@ const UNNAMED_WEATHER: [(u64, u32); 9] = [
     (0x5ebc0df0, 1),
 ];
 const SET_WIND_SPEED: u64 = 0x3e921a0 | NO_PLAYER; // SET_WIND_SPEED(float)
+const ADD_TO_CLOCK_TIME: u64 = 0x3ccd6d0 | NO_PLAYER; // ADD_TO_CLOCK_TIME(hours, minutes, seconds), corroborated
+const RANDOM_COPS: u64 = 0x4bd5f60 | NO_PLAYER; // SET_CREATE_RANDOM_COPS(on), corroborated
+const RANDOM_TRAINS: u64 = 0x4a90f80 | NO_PLAYER; // SET_RANDOM_TRAINS(on), corroborated
+const RANDOM_BOATS: u64 = 0x4a90f30 | NO_PLAYER; // SET_RANDOM_BOATS(on), corroborated
+// Rows ported from the scripthook-vi trainer by modpapi (GPL-3.0); natives and RVAs from its
+// NativeDB for this build (CC BY 4.0). Corroborated unless marked; the arguments are the trainer's.
+const SET_ENTITY_CAN_BE_DAMAGED: u64 = 0x3c13310; // (entity, on)
+const SET_ENTITY_PROOFS: u64 = 0x3c14ac0; // (entity, bits, special); which bit is which is not known
+const FREEZE_ENTITY_POSITION: u64 = 0x3c08a00; // (entity, on)
+const SET_PED_GRAVITY: u64 = 0x4bd8f40; // (ped, on)
+const SET_ENTITY_COLLISION: u64 = 0x3c134d0; // (entity, on, b, keep physics); the trainer read it back in game
+const SET_ENTITY_HAS_GRAVITY: u64 = 0x3c13b20; // (entity, on)
+const STOP_ENTITY_FIRE: u64 = 0x3c17470; // (entity, b, b)
+const SET_PED_MAX_TIME_UNDERWATER: u64 = 0x4bd9a50; // (ped, f32 seconds)
+const SET_PED_MAX_TIME_IN_WATER: u64 = 0x4bd99c0; // (ped, f32 seconds)
+const TASK_JUMP: u64 = 0x44c6ef0; // (ped, unused)
+const SET_PED_ACCURACY: u64 = 0x4bd78e0; // (ped, 0 to 100)
+const SET_ENTITY_ONLY_DAMAGED_BY_PLAYER: u64 = 0x3c14980; // (entity, on)
+const SET_PED_SWEAT: u64 = 0x4bda790; // (ped, f32 0 to 100)
+const SET_VEHICLE_DIRT_LEVEL: u64 = 0x4a92aa0 | VEHICLE; // (vehicle, f32)
+const SET_VEHICLE_ENGINE_ON: u64 = 0x4a93160 | VEHICLE; // (vehicle, on, instantly, no auto start)
+const SET_VEHICLE_FORWARD_SPEED: u64 = 0x4a933c0 | VEHICLE; // (vehicle, f32 m/s, b)
+const SET_VEHICLE_LIGHTS: u64 = 0x4a93c10 | VEHICLE; // (vehicle, 0 normal, 1 off, 2 on)
+const SET_VEHICLE_DOORS_LOCKED: u64 = 0x4a92fe0 | VEHICLE; // (vehicle, 1 unlocked, 2 locked)
+const SET_VEHICLE_DOOR_OPEN: u64 = 0x4a92e20 | VEHICLE; // (vehicle, door 0 to 5, loose, instantly)
+const SET_VEHICLE_DOORS_SHUT: u64 = 0x4a93040 | VEHICLE; // (vehicle, instantly)
+const SET_VEHICLE_DOOR_BROKEN: u64 = 0x4a92bc0 | VEHICLE; // (vehicle, door 0 to 5, delete)
+const SET_VEHICLE_HANDBRAKE: u64 = 0x4a93540 | VEHICLE; // (vehicle, on)
+const SET_VEHICLE_INTERIORLIGHT: u64 = 0x4a939d0 | VEHICLE; // (vehicle, on), inferred-high
+const SET_VEHICLE_FULLBEAM: u64 = 0x4a93480 | VEHICLE; // (vehicle, on), inferred-medium
+const SET_VEHICLE_INDICATOR_LIGHTS: u64 = 0x4a938a0 | VEHICLE; // (vehicle, which, on), inferred-medium
+const SET_VEHICLE_ALARM: u64 = 0x4a91ba0 | VEHICLE; // (vehicle, on), inferred-medium
+const SET_VEHICLE_BURNOUT: u64 = 0x4a92150 | VEHICLE; // (vehicle, on), inferred-medium
+const SET_VEHICLE_TYRE_FIXED: u64 = 0x4a94ce0 | VEHICLE; // (vehicle, tyre 0 to 7), inferred-medium
+const EXPLODE_VEHICLE: u64 = 0x4a81600 | VEHICLE; // (vehicle, audible, invisible, culprit 2 cells)
+const SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER: u64 = 0x4a935a0 | VEHICLE; // (vehicle, on)
+const SET_VEHICLE_IS_STOLEN: u64 = 0x4a93af0 | VEHICLE; // (vehicle, on)
+const SKIP_RADIO_FORWARD: u64 = 0x4bf9810 | NO_PLAYER; // ()
+const SET_RANDOM_WEATHER_TYPE: u64 = 0x3e91440 | NO_PLAYER; // (b, b)
+const CLEAR_OVERRIDE_WEATHER: u64 = 0x3e830b0 | NO_PLAYER; // ()
+const SET_RAIN: u64 = 0x3e913f0 | NO_PLAYER; // (f32 0 to 1); the trainer saw no read-back change
+const SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME: u64 = 0x3e90040; // (player)
+const SET_TIME_SCALE: u64 = 0x3e91720 | NO_PLAYER; // (f32)
+const STOP_GAMEPLAY_CAM_SHAKING: u64 = 0x3cd9380 | NO_PLAYER; // (b)
+const ANIMPOSTFX_STOP_ALL: u64 = 0x3c17330 | NO_PLAYER; // ()
+const CLEAR_TIMECYCLE_MODIFIER: u64 = 0x3c066f0 | NO_PLAYER; // ()
+const SET_TIMECYCLE_MODIFIER_STRENGTH: u64 = 0x3c16580 | NO_PLAYER; // (f32)
+const SET_WAYPOINT_OFF: u64 = 0x44c4050 | NO_PLAYER; // ()
+fn f32_slot(x: f32) -> u64 {
+    u64::from(x.to_bits())
+}
 /// SET_WEATHER_TYPE's slots after the hash (flags a best guess; the rows work in game).
 fn weather(hash: u64) -> Vec<u64> {
     vec![hash, 1, 0, 1, u64::from(2.0f32.to_bits()), 0, 0]
@@ -145,6 +202,22 @@ const FAST_RUN: u64 = ENGINE | 10; // [on]
 const SLOW_MOTION: u64 = ENGINE | 11; // [on]
 const CLEAR_AREA: u64 = ENGINE | 12; // [radius m], up to 500
 const SKIP_CUTSCENE: u64 = ENGINE | 13; // []
+// Trainer actions made of natives that need another native's result (coordinates, maximum
+// health); features from the scripthook-vi trainer by modpapi (GPL-3.0), natives from its
+// NativeDB (CC BY 4.0). They move the vehicle you're using in your place where it says so.
+const STEP_FORWARD: u64 = ENGINE | 14; // [metres], up to 500
+const STEP_UP: u64 = ENGINE | 15; // [metres]
+const STEP_DOWN: u64 = ENGINE | 16; // [metres]
+const SAVE_POSITION: u64 = ENGINE | 17; // [slot 1 to 3]
+const GO_TO_POSITION: u64 = ENGINE | 18; // [slot 1 to 3]
+const HEAL_FULL: u64 = ENGINE | 19; // []
+const KEEP_HEALTH_FULL: u64 = ENGINE | 20; // [on]
+const STOP_FIRES: u64 = ENGINE | 21; // [radius m], up to 500
+const EXPLOSION_AHEAD: u64 = ENGINE | 22; // [explosion type], 0 to 80
+const LAUNCH_VEHICLE: u64 = ENGINE | 23; // []
+const LAUNCH_PLAYER: u64 = ENGINE | 24; // []
+/// The step of the teleport steps (metres).
+const STEP_M: u64 = 5;
 /// The density choices, percent, in the order Enter steps through them.
 const DENSITIES: [u32; 4] = [100, 50, 25, 0];
 /// `..._THIS_FRAME(f32 multiplier)` natives: each holds for one frame only, so a density below
@@ -159,6 +232,18 @@ const DENSITY_NATIVES: [u64; 5] = [
     0x4a908c0 | NO_PLAYER, // SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME
 ];
 const EVERY_FRAME_MS: u32 = 1;
+/// The [`DENSITY_NATIVES`]' rows, in their order.
+const POPULATION: [&str; 5] = ["People", "Scenario People", "Traffic", "Random Cars", "Parked Cars"];
+
+/// What one of the [`DENSITY_NATIVES`] at `percent` asks for, as [`density_asks`] does for all.
+fn population_ask(i: usize, percent: u32) -> Ask {
+    let rva = DENSITY_NATIVES[i];
+    if percent >= 100 {
+        Ask::NativeStop(rva)
+    } else {
+        Ask::Native(rva, vec![u64::from((percent as f32 / 100.0).to_bits())], EVERY_FRAME_MS)
+    }
+}
 
 /// What a density of `percent` asks for: the natives repeating with that multiplier (each repeat
 /// replaces the one before for the same native), or at 100% their repeats stopped.
@@ -213,6 +298,8 @@ pub struct Menu {
     pub size: u32,
     /// People and traffic density, percent: one of [`DENSITIES`] (100 is the game's own).
     pub density: u32,
+    /// Each of the [`DENSITY_NATIVES`] alone, percent (Density sets all five).
+    pub population: [u32; 5],
     /// The hour the Hour row sets.
     pub hour: u32,
     /// The stars the Wanted Level row raises to, 1 to 5.
@@ -400,6 +487,7 @@ impl Menu {
             right_side: false,
             size: 100,
             density: 100,
+            population: [100; 5],
             hour: 12,
             wanted: 5,
             toast: None,
@@ -462,6 +550,39 @@ impl Menu {
                     "People and police take no notice of you, while on. New, not yet tried in game.",
                     Does::NativeToggle(SET_EVERYONE_IGNORE_PLAYER, vec![1], Some(vec![0])),
                 ),
+                row("Cannot Be Damaged", "Nothing can damage you, while on. New, not yet tried in game.", Does::NativeToggle(SET_ENTITY_CAN_BE_DAMAGED, vec![0], Some(vec![1]))),
+                row(
+                    "All Damage Proofs",
+                    "Every damage proof at once, while on; off clears them all. New, not yet tried in game.",
+                    Does::NativeToggle(SET_ENTITY_PROOFS, vec![0x7fff_ffff, 1], Some(vec![0, 0])),
+                ),
+                row(
+                    "Only You Can Hurt You",
+                    "Only the player's own actions damage you, while on. New, not yet tried in game.",
+                    Does::NativeToggle(SET_ENTITY_ONLY_DAMAGED_BY_PLAYER, vec![1], Some(vec![0])),
+                ),
+                row("Freeze Position", "Holds you where you stand, while on. New, not yet tried in game.", Does::NativeSwitch(FREEZE_ENTITY_POSITION, vec![1], vec![0])),
+                row("No Gravity", "You float instead of falling, while on. New, not yet tried in game.", Does::NativeToggle(SET_PED_GRAVITY, vec![0], Some(vec![1]))),
+                row("No Gravity (Body)", "Gravity off for your body as an entity, while on. New, not yet tried in game.", Does::NativeToggle(SET_ENTITY_HAS_GRAVITY, vec![0], Some(vec![1]))),
+                row("No Collision", "You pass through walls and objects, while on: you may fall through the ground.", Does::NativeToggle(SET_ENTITY_COLLISION, vec![0, 0, 0], Some(vec![1, 0, 0]))),
+                row(
+                    "Unlimited Breath",
+                    "Stay under water as long as you like, while on; off sets 30 s. New, not yet tried in game.",
+                    Does::NativeToggle(SET_PED_MAX_TIME_UNDERWATER, vec![f32_slot(100_000.0)], Some(vec![f32_slot(30.0)])),
+                ),
+                row(
+                    "Unlimited Swim Time",
+                    "Stay in the water as long as you like, while on; off sets 30 s. New, not yet tried in game.",
+                    Does::NativeToggle(SET_PED_MAX_TIME_IN_WATER, vec![f32_slot(100_000.0)], Some(vec![f32_slot(30.0)])),
+                ),
+                row("Put Out Fire", "Puts out fire on you. New, not yet tried in game.", Does::Native(STOP_ENTITY_FIRE, vec![0, 1])),
+                row("No Sweat", "Dries the sweat off you. New, not yet tried in game.", Does::Native(SET_PED_SWEAT, vec![f32_slot(0.0)])),
+                row("Perfect Accuracy", "Sets your accuracy to 100. New, not yet tried in game.", Does::Native(SET_PED_ACCURACY, vec![100])),
+                row("Jump", "Makes you jump. New, not yet tried in game.", Does::Native(TASK_JUMP, vec![1])),
+                row("Suicide", "Sets your health to 0.", Does::Native(SET_ENTITY_HEALTH, vec![0, 0, 0, 0, 0])),
+                row("Full Heal", "Restores health to your maximum, whatever it is now. New, not yet tried in game.", Does::Native(HEAL_FULL, vec![])),
+                row("Keep Health Full", "Tops your health up to the maximum every second, while on. New, not yet tried in game.", Does::NativeToggle(KEEP_HEALTH_FULL, vec![1], None)),
+                row("Launch Upwards", "Throws you up into the air. New, not yet tried in game.", Does::Native(LAUNCH_PLAYER, vec![])),
             ],
             Page::Weapons => vec![
                 row("Infinite Ammo", "No reloading, and your ammo never runs out, while on.", Does::InfiniteAmmo),
@@ -480,6 +601,8 @@ impl Menu {
                 row("Time: Noon (12:00)", "Sets the clock to 12:00.", Does::Native(SET_CLOCK_TIME, vec![12, 0, 0, 0])),
                 row("Time: Evening (19:00)", "Sets the clock to 19:00.", Does::Native(SET_CLOCK_TIME, vec![19, 0, 0, 0])),
                 row("Time: Night (00:00)", "Sets the clock to 00:00.", Does::Native(SET_CLOCK_TIME, vec![0, 0, 0, 0])),
+                row("Clock +15 Minutes", "Moves the clock on a quarter of an hour.", Does::Native(ADD_TO_CLOCK_TIME, vec![0, 15, 0])),
+                row("Clock +1 Hour", "Moves the clock on an hour.", Does::Native(ADD_TO_CLOCK_TIME, vec![1, 0, 0])),
                 row("Freeze Time", "Pauses or resumes the clock.", Does::NativeSwitch(PAUSE_CLOCK, vec![1, 0], vec![0, 0])),
                 row("Weather: Sunny", "Sets sunny weather.", Does::Native(SET_WEATHER_TYPE, weather(SUNNY))),
                 row("Weather: Fog", "Sets foggy weather.", Does::Native(SET_WEATHER_TYPE, weather(0xd61bde01))),
@@ -487,22 +610,65 @@ impl Menu {
                 row("Weather: Thunderstorm", "Sets thunderstorm weather.", Does::Native(SET_WEATHER_TYPE, weather(0x7c1c4a13))),
                 row("Weather: Hurricane", "Sets hurricane weather.", Does::Native(SET_WEATHER_TYPE, weather(0x320d0951))),
                 row("Weather: Clear Override", "Clears the persistent weather override.", Does::Native(CLEAR_WEATHER_TYPE_PERSIST, vec![])),
+                row("Weather: Random", "Lets the game pick a random weather. New, not yet tried in game.", Does::Native(SET_RANDOM_WEATHER_TYPE, vec![0, 0])),
+                row(
+                    "Weather: Clear All",
+                    "Clears every weather override, so the game's own weather comes back. New, not yet tried in game.",
+                    Does::Natives(vec![(CLEAR_OVERRIDE_WEATHER, vec![]), (CLEAR_WEATHER_TYPE_PERSIST, vec![])]),
+                ),
+                row(
+                    "Heavy Rain",
+                    "Full rain, while on; off lets the weather set it again. New, not yet tried in game.",
+                    Does::NativeToggle(SET_RAIN, vec![f32_slot(1.0)], None),
+                ),
                 row("More Weather (unnamed)", "Nine more weather types the game's scripts use, names unknown: try them and tell what each looks like.", Does::Open(Page::MoreWeather)),
                 row(
                     "Wind: Calm",
                     "No wind, so trees and grass hold still for picture comparisons, while on; off lets the weather bring wind back. New, not yet tried in game.",
                     Does::NativeToggle(SET_WIND_SPEED, vec![u64::from(0.0f32.to_bits())], None),
                 ),
+                row(
+                    "Wind: Strong",
+                    "Strong wind, while on; off lets the weather set it again. New, not yet tried in game.",
+                    Does::NativeToggle(SET_WIND_SPEED, vec![u64::from(12.0f32.to_bits())], None),
+                ),
+                row("No Random Cops", "No police patrols made at random, while on (wanted-level police still come).", Does::NativeToggle(RANDOM_COPS, vec![0], Some(vec![1]))),
+                row("No Trains", "No trains made at random, while on.", Does::NativeToggle(RANDOM_TRAINS, vec![0], Some(vec![1]))),
+                row("No Boats", "No boats made at random, while on.", Does::NativeToggle(RANDOM_BOATS, vec![0], Some(vec![1]))),
                 row("No Traffic", "No new traffic or parked cars, while on; cars already out drive on.", Does::NativeToggle(NO_TRAFFIC, vec![1], Some(vec![0]))),
                 row("Slow Motion", "The game runs at 0.3 speed, while on (not while the game itself is slowing time).", Does::NativeToggle(SLOW_MOTION, vec![1], Some(vec![0]))),
                 row("Clear Area", "Removes the traffic and people within 60 m, a few people at a time: repeat in a crowd.", Does::Native(CLEAR_AREA, vec![60])),
                 row("Skip Cutscene", "Skips the cutscene playing, as holding the skip button does, once the game allows it.", Does::Native(SKIP_CUTSCENE, vec![])),
+                row("Everyone Flees", "People run from you, while on. New, not yet tried in game.", Does::NativeEachFrame(SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME, vec![])),
+                row("Game Speed: 25%", "Sets the game's speed once; the game may set its own again. New, not yet tried in game.", Does::Native(SET_TIME_SCALE, vec![f32_slot(0.25)])),
+                row("Game Speed: 50%", "Sets the game's speed once; the game may set its own again. New, not yet tried in game.", Does::Native(SET_TIME_SCALE, vec![f32_slot(0.5)])),
+                row("Game Speed: 75%", "Sets the game's speed once; the game may set its own again. New, not yet tried in game.", Does::Native(SET_TIME_SCALE, vec![f32_slot(0.75)])),
+                row("Game Speed: Normal", "Back to full speed. New, not yet tried in game.", Does::Native(SET_TIME_SCALE, vec![f32_slot(1.0)])),
+                row("Stop Camera Shake", "Stops the camera shaking. New, not yet tried in game.", Does::Native(STOP_GAMEPLAY_CAM_SHAKING, vec![1])),
+                row(
+                    "Clear Screen Effects",
+                    "Ends screen effects and the colour filter. New, not yet tried in game.",
+                    Does::Natives(vec![(ANIMPOSTFX_STOP_ALL, vec![]), (CLEAR_TIMECYCLE_MODIFIER, vec![])]),
+                ),
+                row("Colour Filter: Off", "The current colour filter at strength 0. New, not yet tried in game.", Does::Native(SET_TIMECYCLE_MODIFIER_STRENGTH, vec![f32_slot(0.0)])),
+                row("Colour Filter: Full", "The current colour filter at strength 1. New, not yet tried in game.", Does::Native(SET_TIMECYCLE_MODIFIER_STRENGTH, vec![f32_slot(1.0)])),
+                row("Put Out Fires Nearby", "Puts out every fire within 50 m of you. New, not yet tried in game.", Does::Native(STOP_FIRES, vec![50])),
+                row("Explosion Ahead", "Sets off an explosion 10 m in front of you. New, not yet tried in game.", Does::Native(EXPLOSION_AHEAD, vec![0])),
                 row(
                     &format!("Density: {}%", self.density),
                     "Fewer people and cars, for speed. Enter or Left/Right: 100% (the game's own), 50%, 25% or none.",
                     Does::Density,
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(POPULATION.iter().enumerate().map(|(i, name)| {
+                row(
+                    &format!("{name}: {}%", self.population[i]),
+                    "This one alone; Density sets all five. Enter or Left/Right: 100%, 50%, 25% or none.",
+                    Does::Population(i),
+                )
+            }))
+            .collect(),
             Page::CurrentVehicle => vec![
                 row("Repair & Clean", "Fixes and cleans the vehicle you're in; it shows on the next frame.", Does::Native(VEHICLE_REPAIR, vec![])),
                 row("Flip Upright", "Puts the vehicle you're in back on its wheels.", Does::Native(VEHICLE_FLIP, vec![])),
@@ -518,8 +684,71 @@ impl Menu {
                     "Crashes don't throw you off a bike or out of a vehicle, while on. New, not yet tried in game.",
                     Does::NativeToggle(KNOCK_OFF_VEHICLE, vec![1], Some(vec![0])),
                 ),
+                row("Wash", "Cleans the dirt off the vehicle you're in. New, not yet tried in game.", Does::Native(SET_VEHICLE_DIRT_LEVEL, vec![f32_slot(0.0)])),
+                row("Put Out Fire", "Puts out fire on the vehicle you're in. New, not yet tried in game.", Does::Native(STOP_ENTITY_FIRE | VEHICLE, vec![0, 1])),
+                row("Stop Dead", "Stops the vehicle you're in at once. New, not yet tried in game.", Does::Native(SET_VEHICLE_FORWARD_SPEED, vec![f32_slot(0.0), 0])),
+                row("Engine: On", "Starts the engine at once. New, not yet tried in game.", Does::Native(SET_VEHICLE_ENGINE_ON, vec![1, 1, 0])),
+                row("Engine: Off", "Stops the engine at once. New, not yet tried in game.", Does::Native(SET_VEHICLE_ENGINE_ON, vec![0, 1, 0])),
+                row("Lights: Normal", "The game switches the lights. New, not yet tried in game.", Does::Native(SET_VEHICLE_LIGHTS, vec![0])),
+                row("Lights: Off", "Lights stay off. New, not yet tried in game.", Does::Native(SET_VEHICLE_LIGHTS, vec![1])),
+                row("Lights: On", "Lights stay on. New, not yet tried in game.", Does::Native(SET_VEHICLE_LIGHTS, vec![2])),
+                row("Full Beam", "High beams on, while on. New, not yet tried in game.", Does::NativeSwitch(SET_VEHICLE_FULLBEAM, vec![1], vec![0])),
+                row("Interior Light", "The light inside on, while on. New, not yet tried in game.", Does::NativeSwitch(SET_VEHICLE_INTERIORLIGHT, vec![1], vec![0])),
+                row(
+                    "Hazards: On",
+                    "Both turn signals on. New, not yet tried in game.",
+                    Does::Natives(vec![(SET_VEHICLE_INDICATOR_LIGHTS, vec![0, 1]), (SET_VEHICLE_INDICATOR_LIGHTS, vec![1, 1])]),
+                ),
+                row(
+                    "Hazards: Off",
+                    "Both turn signals off. New, not yet tried in game.",
+                    Does::Natives(vec![(SET_VEHICLE_INDICATOR_LIGHTS, vec![0, 0]), (SET_VEHICLE_INDICATOR_LIGHTS, vec![1, 0])]),
+                ),
+                row("Lock Doors", "Locks the vehicle you're in. New, not yet tried in game.", Does::Native(SET_VEHICLE_DOORS_LOCKED, vec![2])),
+                row("Unlock Doors", "Unlocks the vehicle you're in. New, not yet tried in game.", Does::Native(SET_VEHICLE_DOORS_LOCKED, vec![1])),
+                row(
+                    "Open All Doors",
+                    "Opens every door, the bonnet and the boot. New, not yet tried in game.",
+                    Does::Natives((0..6).map(|d| (SET_VEHICLE_DOOR_OPEN, vec![d, 0, 1])).collect()),
+                ),
+                row("Close All Doors", "Shuts every door at once. New, not yet tried in game.", Does::Native(SET_VEHICLE_DOORS_SHUT, vec![1])),
+                row(
+                    "Break Off Doors",
+                    "Knocks off every door, the bonnet and the boot. New, not yet tried in game.",
+                    Does::Natives((0..6).map(|d| (SET_VEHICLE_DOOR_BROKEN, vec![d, 0])).collect()),
+                ),
+                row("Fix Tyres", "Mends every tyre. New, not yet tried in game.", Does::Natives((0..8).map(|t| (SET_VEHICLE_TYRE_FIXED, vec![t])).collect())),
+                row("Handbrake", "Holds the handbrake on, while on. New, not yet tried in game.", Does::NativeToggle(SET_VEHICLE_HANDBRAKE, vec![1], Some(vec![0]))),
+                row("Burnout", "Spins the rear wheels in place, while on. New, not yet tried in game.", Does::NativeToggle(SET_VEHICLE_BURNOUT, vec![1], Some(vec![0]))),
+                row("Alarm", "Sets the alarm going, while on. New, not yet tried in game.", Does::NativeSwitch(SET_VEHICLE_ALARM, vec![1], vec![0])),
+                row(
+                    "Invisible Vehicle",
+                    "Hides the vehicle you're in, while on; turn it off before getting out. New, not yet tried in game.",
+                    Does::NativeToggle(SET_ENTITY_VISIBLE | VEHICLE, vec![0], Some(vec![1])),
+                ),
+                row(
+                    "Mark as Owned",
+                    "The vehicle you're in counts as yours, not stolen. New, not yet tried in game.",
+                    Does::Natives(vec![(SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER, vec![1]), (SET_VEHICLE_IS_STOLEN, vec![0])]),
+                ),
+                row("Next Radio Station", "Skips to the next station. New, not yet tried in game.", Does::Native(SKIP_RADIO_FORWARD, vec![])),
+                row("Explode", "Blows up the vehicle you're in, you with it. New, not yet tried in game.", Does::Native(EXPLODE_VEHICLE, vec![1, 0, 0, 0])),
+                row("Launch Upwards", "Throws the vehicle you're in up into the air. New, not yet tried in game.", Does::Native(LAUNCH_VEHICLE, vec![])),
             ],
-            Page::Teleport => vec![row("To Waypoint", "Moves you to the active waypoint.", Does::TeleportWaypoint), row("To Safehouse", SOON, Does::Soon)],
+            Page::Teleport => vec![row("To Waypoint", "Moves you to the active waypoint.", Does::TeleportWaypoint), row("To Safehouse", SOON, Does::Soon), row("Remove Waypoint", "Takes the waypoint off the map. New, not yet tried in game.", Does::Native(SET_WAYPOINT_OFF, vec![]))]
+                .into_iter()
+                .chain([
+                    row("Step Forward", "Moves you 5 m the way you face, with the vehicle you're in. New, not yet tried in game.", Does::Native(STEP_FORWARD, vec![STEP_M])),
+                    row("Step Up", "Moves you 5 m up, with the vehicle you're in. New, not yet tried in game.", Does::Native(STEP_UP, vec![STEP_M])),
+                    row("Step Down", "Moves you 5 m down, with the vehicle you're in. New, not yet tried in game.", Does::Native(STEP_DOWN, vec![STEP_M])),
+                ])
+                .chain((1..=3).map(|n| {
+                    row(&format!("Save Position {n}"), "Remembers where you are and which way you face, until the game closes. New, not yet tried in game.", Does::Native(SAVE_POSITION, vec![n]))
+                }))
+                .chain((1..=3).map(|n| {
+                    row(&format!("Go To Position {n}"), "Takes you, and the vehicle you're in, back to the saved position. New, not yet tried in game.", Does::Native(GO_TO_POSITION, vec![n]))
+                }))
+                .collect(),
             Page::MoreWeather => UNNAMED_WEATHER
                 .iter()
                 .enumerate()
@@ -595,8 +824,21 @@ impl Menu {
         }
         let at = DENSITIES.iter().position(|&d| d == self.density).unwrap_or(0) as isize;
         self.density = DENSITIES[(at + dir).rem_euclid(DENSITIES.len() as isize) as usize];
+        self.population = [self.density; 5];
         self.say(format!("Density: {}%", self.density));
         Some(density_asks(self.density))
+    }
+
+    /// Moves one of the [`DENSITY_NATIVES`] `dir` choices along (wrapping) and asks for it.
+    fn step_population(&mut self, i: usize, dir: isize) -> Option<Ask> {
+        if !self.natives {
+            self.say("Needs a newer victory.exe");
+            return None;
+        }
+        let at = DENSITIES.iter().position(|&d| d == self.population[i]).unwrap_or(0) as isize;
+        self.population[i] = DENSITIES[(at + dir).rem_euclid(DENSITIES.len() as isize) as usize];
+        self.say(format!("{}: {}%", POPULATION[i], self.population[i]));
+        Some(population_ask(i, self.population[i]))
     }
 
     /// Sets the clock to [`Self::hour`] o'clock.
@@ -646,6 +888,8 @@ impl Menu {
                     self.size = (self.size as isize + dir * 10).clamp(70, 160) as u32;
                 } else if matches!(rows.get(self.at).map(|r| &r.does), Some(Does::Density)) {
                     return self.step_density(dir);
+                } else if let Some(Does::Population(i)) = rows.get(self.at).map(|r| &r.does) {
+                    return self.step_population(*i, dir);
                 } else if matches!(rows.get(self.at).map(|r| &r.does), Some(Does::Hour)) {
                     self.hour = (self.hour as isize + dir).rem_euclid(24) as u32;
                     return self.set_hour();
@@ -727,6 +971,19 @@ impl Menu {
                             return Some(Ask::Many(calls.into_iter().map(|(rva, extra)| Ask::Native(rva, extra, 0)).collect()));
                         }
                     }
+                    Does::NativeEachFrame(rva, on) => {
+                        if !self.natives {
+                            self.say("Needs a newer victory.exe");
+                        } else if let Some(i) = self.repeating.iter().position(|&x| x == rva) {
+                            self.repeating.remove(i);
+                            self.say(format!("{}: off", r.label));
+                            return Some(Ask::NativeStop(rva));
+                        } else {
+                            self.repeating.push(rva);
+                            self.say(format!("{}: on", r.label));
+                            return Some(Ask::Native(rva, on, EVERY_FRAME_MS));
+                        }
+                    }
                     Does::Daylight => {
                         if !self.natives {
                             self.say("Needs a newer victory.exe");
@@ -797,6 +1054,7 @@ impl Menu {
                     },
                     Does::RightSide => self.right_side = !self.right_side,
                     Does::Density => return self.step_density(1),
+                    Does::Population(i) => return self.step_population(i, 1),
                     Does::Size | Does::Heading => {}
                 }
             }

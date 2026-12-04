@@ -948,7 +948,7 @@ pub(crate) fn before_present(
         frame_generation_callback: Some(generate),
         frame_generation_callback_user: (&raw mut **context).cast(),
         frame_generation_enabled: on,
-        allow_async_workloads: false,
+        allow_async_workloads: async_workloads(),
         hudless_color: match (&hudless, on) {
             (Some((texture, state)), true) => Resource::texture(texture, *state),
             _ => Resource::NONE,
@@ -1106,6 +1106,19 @@ fn prepare_grace() -> u32 {
         let grace = std::env::var("VICTORY_FG_PREPARE_GRACE").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(2).min(2);
         tracing::info!(grace, "FSR 3 frame generation: prepare grace (VICTORY_FG_PREPARE_GRACE)");
         grace
+    })
+}
+
+/// `VICTORY_FSR_ASYNC=1`: FidelityFX may run the generated frame's work on
+/// its own compute queue beside the title's next frame instead of in line on
+/// the presenting queue (AMD's allowAsyncWorkloads). Off: on an RTX 2060 the game
+/// closed without a word the moment generation turned on at load-in (run 60, 2026-12-03).
+fn async_workloads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FSR_ASYNC").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "FSR 3 frame generation: work on its own compute queue (VICTORY_FSR_ASYNC)");
+        on
     })
 }
 
