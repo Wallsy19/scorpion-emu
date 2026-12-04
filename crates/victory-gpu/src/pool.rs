@@ -525,6 +525,8 @@ impl<B: Clone> Pool<B> {
         let mut c = Census::default();
         for block in self.blocks.iter().flatten() {
             c.blocks += 1;
+            c.bytes += block.size;
+            c.held += block.held;
             c.empty += u64::from(block.free.whole(block.size));
             let mut free = 0;
             for &len in block.free.0.values() {
@@ -567,13 +569,16 @@ fn fullest_first() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_none_or(|v| v != "0"))
 }
 
-/// A pool's blocks at one moment: how many there are and how many of them
-/// are empty; the bytes free in them now, in how many ranges, the largest of
+/// A pool's blocks at one moment: how many there are, their bytes, the
+/// bytes their pieces hold (resting ones count) and how many of them are
+/// empty; the bytes free in them now, in how many ranges, the largest of
 /// those, and the bytes in ranges of 1 MiB and more; the bytes of pieces
 /// given back that rest; and the blocks by how full they are, in quarters.
 #[derive(Default)]
 struct Census {
     blocks: u64,
+    bytes: u64,
+    held: u64,
     empty: u64,
     free: u64,
     ranges: u64,
@@ -855,6 +860,35 @@ fn stats() {
         smaller[0],
         mb(smaller[2]),
         mb(smaller[1]),
+    );
+}
+
+/// The texture blocks now, both pools, for the texture sweep's line every
+/// 10 s (`crate::resource` `sweep_lines`): blocks and their bytes, the bytes
+/// textures hold in them (pieces that rest count), what is not held, free now
+/// in how many ranges and the largest, and the empty blocks against the most
+/// kept now ([`room`] lets the others go once a second). Many bytes not held
+/// and no empty block is free room split among blocks still in use.
+pub(crate) fn census_line() {
+    let [big, small] = [&TEXTURES, &SMALL].map(|pool| lock(pool).census());
+    let mb = |bytes: u64| bytes >> 20;
+    let bytes = big.bytes + small.bytes;
+    let held = big.held + small.held;
+    tracing::info!(
+        "texture blocks now: {} of them ({} MB; {} of small textures, {} MB), {} MB held, {} MB not held ({} MB free now in {} \
+         ranges, the largest {} KB; {} MB resting), {} empty (at most {} kept now)",
+        big.blocks + small.blocks,
+        mb(bytes),
+        small.blocks,
+        mb(small.bytes),
+        mb(held),
+        mb(bytes.saturating_sub(held)),
+        mb(big.free + small.free),
+        big.ranges + small.ranges,
+        big.largest.max(small.largest) >> 10,
+        mb(big.resting + small.resting),
+        big.empty + small.empty,
+        spares_now(),
     );
 }
 

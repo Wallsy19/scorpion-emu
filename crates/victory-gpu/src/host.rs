@@ -947,6 +947,8 @@ fn sweep() {
     crate::residency::note_shared(video);
     crate::pool::room(video);
     memory_now(video);
+    // Every 10 s: host textures by kind, against the card's rest.
+    crate::resource::rendered_line(video);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle(video);
     crate::texture::let_go_idle();

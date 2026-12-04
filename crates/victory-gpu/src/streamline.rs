@@ -1573,6 +1573,7 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
         let Some(copy) = crate::resource::host_copy(resource) else {
             return Err("a texture of the upscaling has no host copy (a buffer?)");
         };
+        crate::resource::note_upscaling(&copy);
         let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
         if crate::host::legal_state(&copy.texture, wanted) != wanted {
             return Err(if i == OUTPUT {

@@ -17,6 +17,12 @@ use crate::object::{
     guid,
 };
 
+/// The census of host textures by kind, for the memory lines.
+#[cfg(windows)]
+mod rendered;
+#[cfg(windows)]
+pub(crate) use rendered::{note_upscaling, rendered_line};
+
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
     guid(
@@ -640,14 +646,18 @@ fn twin_texture(
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
-            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS))
+            let plane = HostTexture::new(texture, UNORDERED_ACCESS);
+            rendered::set_kind(&plane, rendered::TWIN);
+            std::sync::Arc::new(plane)
         })
     } else {
         None
     };
+    let colour = HostTexture::new(texture, UNORDERED_ACCESS);
+    rendered::set_kind(&colour, rendered::TWIN);
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
+        colour: std::sync::Arc::new(colour),
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
         plane,
@@ -1457,6 +1467,8 @@ pub(crate) struct HostTexture {
     /// Overflow tiles leased from `alias_rt`'s pool; dropped after `texture` so
     /// the tiles are returned only once the reserved resource is released.
     _overflow_tiles: Option<crate::alias_rt::OverflowLease>,
+    /// What it is, for the census of host textures by kind (`rendered`).
+    census: std::sync::atomic::AtomicU8,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2377,6 +2389,7 @@ fn hosted_with(
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
         host.filled = fills(&r.desc);
+        rendered::set_kind(&host, rendered::kind_of(&r.desc, &host));
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
@@ -2387,6 +2400,10 @@ fn hosted_with(
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), None));
+        // Into the sweep's walk, under the `made` lock ([`COPIES`]).
+        if sweep_copies() && fills(&r.desc) {
+            copies().insert(this as usize);
+        }
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -3467,6 +3484,8 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    // For the line every 10 s ([`sweep_lines`]).
+    let mut look = Look::default();
     let all = textures();
     // First, whatever the card's use: copies of placed textures the title
     // streamed out (their first page unmapped) that nothing holds and nothing
@@ -3518,6 +3537,7 @@ pub(crate) fn let_go_idle() {
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 STREAMED_OUT[0].fetch_add(1, Relaxed);
                 STREAMED_OUT[1].fetch_add(host.bytes, Relaxed);
+                look.went(used, host.bytes, true);
                 went += 1;
                 bytes += host.bytes;
                 if first.is_none() {
@@ -3532,10 +3552,18 @@ pub(crate) fn let_go_idle() {
     const PART: usize = 8192;
     const MAX_SWEEP_US: u128 = 4_000;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static COPIES_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let full_scan = flush != 0 || whole;
-    let from = if full_scan { 0 } else { FROM.load(Relaxed) };
+    // `VICTORY_SWEEP_COPIES=1`: the copies are walked, not the table (a
+    // flush and `whole` walk the table as before), and the card's rule takes
+    // none idle less than [`copies_idle_ms`]. The holders asked are the same.
+    let walking = sweep_copies() && !full_scan;
+    let idle_ms = if walking && !unmapped_only { idle_ms.max(copies_idle_ms()) } else { idle_ms };
+    let cursor = if walking { &COPIES_FROM } else { &FROM };
+    let from = if full_scan { 0 } else { cursor.load(Relaxed) };
+    let walk = walking.then(|| copies_part(from, PART));
     // With a limit, the longest idle first (bounded by `PART` unless forced/whole).
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
@@ -3550,17 +3578,27 @@ pub(crate) fn let_go_idle() {
             }
         } else {
             let (mut scanned, mut last_at) = (0usize, 0usize);
-            for &at in all.range(from..).take(PART) {
+            for at in walk_from(&all, &walk, from).take(PART) {
                 scanned += 1;
                 last_at = at;
+                look.walked += 1;
                 // SAFETY: as below.
                 let r = unsafe { &*(at as *const Resource) };
                 let used = r.host.used.load(Relaxed);
-                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                    by_age.push((used & 0xffff_ffff, at));
+                if used == 0 || !fills(&r.desc) {
+                    if walking {
+                        look.kept(forget_copy(at, r), 0);
+                    }
+                    continue;
                 }
+                look.stamped += 1;
+                if !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                    look.kept(Kept::NotIdle, 0);
+                    continue;
+                }
+                by_age.push((used & 0xffff_ffff, at));
             }
-            FROM.store(if scanned == PART { last_at + 1 } else { 0 }, Relaxed);
+            cursor.store(if scanned == PART { last_at + 1 } else { 0 }, Relaxed);
         }
         by_age.sort_unstable();
     }
@@ -3572,19 +3610,25 @@ pub(crate) fn let_go_idle() {
     } else {
         PART
     };
+    // What a look cut short leaves unreached is counted of these (with a
+    // limit the sorted ones; without, the copies walked).
+    let reachable = if most != u64::MAX { by_age.len() } else { walk.as_ref().map_or(0, Vec::len) };
     let mut looked = 0usize;
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+    let fresh = walk_from(&all, &walk, from).take(part).map(|at| (at, true));
+    for (at, fresh) in fresh.chain(by_age.iter().map(|&(_, at)| (at, false))) {
         if bytes >= most {
+            look.kept[Kept::Bytes as usize][0] += reachable.saturating_sub(looked) as u64;
             break;
         }
         looked += 1;
         if !full_scan && most == u64::MAX {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+            cursor.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
         }
         if !full_scan && (looked & 255) == 0 && began.elapsed().as_micros() >= MAX_SWEEP_US {
             if most == u64::MAX {
-                FROM.store(at + 1, Relaxed);
+                cursor.store(at + 1, Relaxed);
             }
+            look.kept[Kept::Time as usize][0] += reachable.saturating_sub(looked - 1) as u64;
             break;
         }
         // SAFETY: a texture leaves the table before it is freed, under the
@@ -3592,7 +3636,25 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        // (A sorted one was counted as it was found.)
+        if fresh {
+            look.walked += 1;
+        }
+        if used == 0 || !fills(&r.desc) {
+            if walking && fresh {
+                look.kept(forget_copy(at, r), 0);
+            }
+            continue;
+        }
+        if fresh {
+            look.stamped += 1;
+        }
+        if !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            look.kept(Kept::NotIdle, 0);
+            continue;
+        }
+        if crate::texture::host_wrote(at) {
+            look.kept(Kept::HostWrote, 0);
             continue;
         }
         if unmapped_only {
@@ -3607,35 +3669,66 @@ pub(crate) fn let_go_idle() {
                 });
             if !unmapped {
                 // Mapped, hot: the card's rule still decides when it may go.
+                look.kept(Kept::Mapped, 0);
                 continue;
             }
         }
         let gone = {
             let mut made = if unmapped_only {
-                let Ok(made) = r.host.made.try_lock() else { continue };
+                let Ok(made) = r.host.made.try_lock() else {
+                    look.kept(Kept::Other, 0);
+                    continue;
+                };
                 made
             } else {
                 r.host.made.lock().unwrap_or_else(|e| e.into_inner())
             };
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
+            // The same holders as ever, asked in this order (`Kept`).
+            let held = match made.as_ref() {
+                None => Some((Kept::NoCopy, 0)),
+                Some(_) if !crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES) => Some((Kept::NotIdle, 0)),
+                Some((host, _)) if std::sync::Arc::strong_count(host) != 1 => Some((Kept::List, host.bytes)),
+                Some((host, _)) if crate::host::references(&host.texture) != 1 => Some((Kept::Slot, host.bytes)),
+                Some(_) => None,
+            };
+            match held {
+                Some((Kept::NoCopy, _)) if walking => {
+                    // Out of the walk, under the lock it went in under.
+                    copies().remove(&at);
+                }
+                Some((Kept::Slot, slot_bytes)) if crate::host::long_ago(used, 30_000, 0) => {
+                    look.slot_old[0] += 1;
+                    look.slot_old[1] += slot_bytes;
+                }
+                _ => {}
+            }
+            if let Some((why, held_bytes)) = held {
+                look.kept(why, held_bytes);
+            }
+            let idle = held.is_none();
             if idle {
                 let pressure_gone = if unmapped_only {
-                    let Backing::Address(address) = r.backing else { continue };
+                    let Backing::Address(address) = r.backing else {
+                        look.kept(Kept::Other, 0);
+                        continue;
+                    };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+                        look.kept(Kept::HostWrote, 0);
                         continue;
                     }
                     let Some(size) = texture_layout(&r.desc)
                         .and_then(|layout| layout_footprint(&r.desc, &layout))
                         .and_then(|footprint| usize::try_from(footprint.size).ok())
                     else {
+                        look.kept(Kept::Other, 0);
                         continue;
                     };
-                    let Some(reading) = crate::watch::title_memory_reading_now() else { continue };
+                    let Some(reading) = crate::watch::title_memory_reading_now() else {
+                        look.kept(Kept::Other, 0);
+                        continue;
+                    };
                     if !crate::texture::wholly_unmapped(address as usize, size, &reading) {
+                        look.kept(Kept::Mapped, 0);
                         continue;
                     }
                     // Detach before the remap guard goes away. The guard is
@@ -3654,7 +3747,12 @@ pub(crate) fn let_go_idle() {
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
-                pressure_gone.or_else(|| made.take())
+                let copy = pressure_gone.or_else(|| made.take());
+                if walking {
+                    // Out of the walk until a use makes its copy again.
+                    copies().remove(&at);
+                }
+                copy
             } else {
                 None
             }
@@ -3663,6 +3761,7 @@ pub(crate) fn let_go_idle() {
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
+            look.went(used, host.bytes, false);
             went += 1;
             bytes += host.bytes;
             if first.is_none() {
@@ -3675,6 +3774,8 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    // What the line says a look walks of.
+    let table = if walking { copies().len() } else { all.len() };
     // The table of textures is let go first: `reclaim_dead_render_targets`
     // takes `TARGETS_AT` before `textures()` and queries descriptor heaps
     // outside `textures()`, and `slot_evict` takes `textures()` itself (a lock
@@ -3690,6 +3791,8 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    look.add();
+    sweep_lines(table, idle_ms, most, unmapped_only);
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
     let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { card_rule.0 };
@@ -3746,6 +3849,294 @@ fn idle_sweep_policy(host_idle: Option<u64>, card_rule: (u64, u64)) -> (u64, u64
     } else {
         (card_idle, card_most, false)
     }
+}
+
+/// `VICTORY_SWEEP_COPIES=1` (off by default): [`let_go_idle`] walks the
+/// title textures that have a host copy ([`COPIES`]) instead of the table of
+/// every title texture. The table keeps every texture the title placed for
+/// the run (`PLACED_TEXTURES`), so it only grows, and a look walks 8,192 of
+/// it: run 62 had some 295,000 textures in it after 67 minutes for 27,000
+/// copies, a look found 850 copies old enough in its part where it had found
+/// 4,400 in the first minutes, and a copy that fell idle waited some 36
+/// looks (half a minute and more, longer as the run went on) to be looked at
+/// again, held by nothing all that while. The copies alone are walked in a
+/// few looks. A stamp without a copy (a copy replaced by one with more
+/// levels and not made again) is cleared where it is found, as one let go
+/// is (issue #12), and leaves the walk. What is let go goes as before: the
+/// same holders are asked, and the copy is retired.
+#[cfg(windows)]
+fn sweep_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_COPIES").is_some_and(|v| v == "1"))
+}
+
+/// With [`sweep_copies`], how long a copy must have been idle at least before
+/// the card's rule may take it (`VICTORY_SWEEP_COPIES_IDLE_S`, 10; 2 to 600).
+/// The slow walk left copies used every few seconds alone by chance; walked
+/// every few seconds, the card's rule's 1.5 s would take them too, and a copy
+/// let go and asked for again shows the neutral texture until it is made and
+/// uploaded again (the soft budget's 5 s turned the player's face grey on
+/// this 6 GB card, cc5e71bfa). A flush (F7, F8) takes what it says.
+#[cfg(windows)]
+fn copies_idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_COPIES_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(10)
+            .clamp(2, 600)
+            * 1000
+    })
+}
+
+/// The title textures the title fills that have a host copy, by address, for
+/// [`let_go_idle`]'s walk with [`sweep_copies`] (empty without it). One goes
+/// in when its copy is made, under its `made` lock (`hosted_with`); out when
+/// the sweep lets its copy go or finds it without one (let go by another
+/// pass, or replaced), under the same lock, and with the table when the title
+/// releases it, under the table's lock (`Drop for Resource`).
+/// So while the table's lock is held every address in here is a texture of
+/// the table, not yet freed. Its lock is the innermost one: nothing else is
+/// taken while it is held.
+#[cfg(windows)]
+static COPIES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(windows)]
+fn copies() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+    COPIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Up to `most` of [`COPIES`] from `from` on, for a look of [`let_go_idle`]
+/// (taken with the table's lock held).
+#[cfg(windows)]
+fn copies_part(from: usize, most: usize) -> Vec<usize> {
+    table_part(&copies(), from, most).0
+}
+
+/// What a look of [`let_go_idle`] walks from `from`: the table `all`, or the
+/// copies taken out of [`COPIES`] for it (`walk`). (Those are in the table
+/// already, see [`COPIES`]; one that is not is passed by all the same.)
+#[cfg(windows)]
+fn walk_from<'a>(
+    all: &'a std::collections::BTreeSet<usize>,
+    walk: &'a Option<Vec<usize>>,
+    from: usize,
+) -> Box<dyn Iterator<Item = usize> + 'a> {
+    match walk {
+        Some(walk) => Box::new(walk.iter().copied().filter(|at| all.contains(at))),
+        None => Box::new(all.range(from..).copied()),
+    }
+}
+
+/// With [`sweep_copies`], a texture of [`COPIES`] the sweep found without a
+/// stamp (`used == 0`) or without a copy: out of the walk if it has no copy,
+/// under its `made` lock as it went in ([`Kept::NoCopy`]); else kept
+/// ([`Kept::Other`]).
+#[cfg(windows)]
+fn forget_copy(at: usize, r: &Resource) -> Kept {
+    let Ok(made) = r.host.made.try_lock() else { return Kept::Other };
+    if made.is_some() {
+        return Kept::Other;
+    }
+    copies().remove(&at);
+    Kept::NoCopy
+}
+
+/// Why [`let_go_idle`] kept a copy it looked at, for its line
+/// ([`sweep_lines`]), in the order it asks.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum Kept {
+    /// Asked for within the idle time.
+    NotIdle,
+    /// The host copied into it: its contents are the host's alone.
+    HostWrote,
+    /// Its title memory mapped, while the card's rule takes only copies of
+    /// memory that is not.
+    Mapped,
+    /// A stamp without a copy: replaced by one with more levels and not made
+    /// again (or let go by another pass meanwhile).
+    NoCopy,
+    /// Another holder of the copy: a list not reset yet
+    /// (`HostList::transition`), an upload or a read back of it.
+    List,
+    /// Another reference to the host texture: a title slot that views it
+    /// (`HostHeap::kept`), or a list's table slot until the list is reset.
+    Slot,
+    /// Left as the look had let go what the card's rule asked for: the idle
+    /// ones it had sorted and not reached.
+    Bytes,
+    /// Left as the look ran out of its time: the idle ones sorted, or the
+    /// copies walked, it had not reached (none counted walking the table).
+    Time,
+    /// Its lock busy, or its memory not to be asked about.
+    Other,
+}
+
+/// What [`let_go_idle`] did since its last line ([`sweep_lines`]): looks;
+/// textures walked (of the table, or copies with [`sweep_copies`]); copies of
+/// textures the title fills with a stamp among them; copies let go and their
+/// bytes; of those, let go first as streamed out, and their bytes; let go
+/// after an idle time under 5 s, of 5 to 30 s, of 30 s and more; and the
+/// copies kept for a slot or another reference that had been idle 30 s and
+/// more, and their bytes.
+#[cfg(windows)]
+static SWEEP_SAW: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+
+/// The same: the copies kept, by [`Kept`], and the bytes of those that had a
+/// copy to weigh.
+#[cfg(windows)]
+static SWEEP_KEPT: [[std::sync::atomic::AtomicU64; 2]; 9] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 9];
+
+/// One look's [`SWEEP_SAW`] and [`SWEEP_KEPT`], added to them at its end.
+#[cfg(windows)]
+#[derive(Default)]
+struct Look {
+    walked: u64,
+    stamped: u64,
+    went: [u64; 2],
+    streamed: [u64; 2],
+    ages: [u64; 3],
+    slot_old: [u64; 2],
+    kept: [[u64; 2]; 9],
+}
+
+#[cfg(windows)]
+impl Look {
+    fn kept(&mut self, why: Kept, bytes: u64) {
+        let kept = &mut self.kept[why as usize];
+        kept[0] += 1;
+        kept[1] += bytes;
+    }
+
+    /// A copy last asked for at `used` (`crate::host::moment`) let go.
+    fn went(&mut self, used: u64, bytes: u64, streamed: bool) {
+        self.went[0] += 1;
+        self.went[1] += bytes;
+        if streamed {
+            self.streamed[0] += 1;
+            self.streamed[1] += bytes;
+        }
+        let age = if !crate::host::long_ago(used, 5_000, 0) {
+            0
+        } else if !crate::host::long_ago(used, 30_000, 0) {
+            1
+        } else {
+            2
+        };
+        self.ages[age] += 1;
+    }
+
+    fn add(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let saw = [
+            1,
+            self.walked,
+            self.stamped,
+            self.went[0],
+            self.went[1],
+            self.streamed[0],
+            self.streamed[1],
+            self.ages[0],
+            self.ages[1],
+            self.ages[2],
+            self.slot_old[0],
+        ];
+        for (n, by) in SWEEP_SAW.iter().zip(saw) {
+            if by != 0 {
+                n.fetch_add(by, Relaxed);
+            }
+        }
+        if self.slot_old[1] != 0 {
+            // (Its count is the tenth above; the bytes have no place there.)
+            SLOT_OLD_BYTES.fetch_add(self.slot_old[1], Relaxed);
+        }
+        for (n, by) in SWEEP_KEPT.iter().zip(self.kept) {
+            for (n, by) in n.iter().zip(by) {
+                if by != 0 {
+                    n.fetch_add(by, Relaxed);
+                }
+            }
+        }
+    }
+}
+
+/// The bytes of [`SWEEP_SAW`]'s last count.
+#[cfg(windows)]
+static SLOT_OLD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Every 10 s, from [`let_go_idle`]: what it did since its last line, and the
+/// texture blocks now (`crate::pool::census_line`). How many textures a look
+/// walks of how many (so in how many looks it comes back to a copy), what it
+/// found and let go, how long those had been idle, what kept the others
+/// ([`Kept`]), and how many copies let go before were made again meanwhile.
+/// A copy kept for a slot, idle for long, is one a descriptor slot keeps
+/// alive although nothing asked for it: with `VICTORY_SLOT_EVICT=1` (and
+/// `VICTORY_SAMPLED_EVICT=1` for slots shaders pick by index) slot eviction
+/// may take those.
+#[cfg(windows)]
+fn sweep_lines(table: usize, idle_ms: u64, most: u64, unmapped_only: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Relaxed);
+    if now < next || NEXT.compare_exchange(next, now.saturating_add(10_000), Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let [looks, walked, stamped, went, went_bytes, streamed, streamed_bytes, young, middle, old, slot_old] =
+        SWEEP_SAW.each_ref().map(|n| n.swap(0, Relaxed));
+    let slot_old_bytes = SLOT_OLD_BYTES.swap(0, Relaxed);
+    let kept = SWEEP_KEPT.each_ref().map(|k| k.each_ref().map(|n| n.swap(0, Relaxed)));
+    // Made again since the last line, from the counts since the start.
+    static AGAIN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let [again, again_bytes] =
+        [0, 1].map(|i| KINDS[4 + i].load(Relaxed).saturating_sub(AGAIN[i].swap(KINDS[4 + i].load(Relaxed), Relaxed)));
+    let mb = |b: u64| b >> 20;
+    let per_look = walked / looks.max(1);
+    let k = |why: Kept| kept[why as usize];
+    let [not_idle, wrote, mapped, no_copy, list, slot, bytes, time, other] =
+        [Kept::NotIdle, Kept::HostWrote, Kept::Mapped, Kept::NoCopy, Kept::List, Kept::Slot, Kept::Bytes, Kept::Time, Kept::Other]
+            .map(k);
+    tracing::info!(
+        "the sweep of texture copies in the last 10 s ({}): {looks} looks walked {walked} textures, {per_look} a look of {table} \
+         (a copy is looked at again in about {} looks); {stamped} of them copies of textures the title fills with a stamp; \
+         let go {went} ({} MB; {streamed} of them first as streamed out, {} MB), idle under 5 s {young}, 5-30 s {middle}, \
+         30 s and more {old}; made again meanwhile {again} ({} MB); kept: asked for within the idle time {}, written by the \
+         host {}, mapped (the card's rule takes unmapped ones only) {}, a stamp without a copy {}, a list not reset or an \
+         upload {} ({} MB), a slot or another reference {} ({} MB; {slot_old} of them idle 30 s and more, {} MB), past the \
+         bytes asked for {}, past the look's time {}, other {}; the card's rule: idle {:.1} s, {}",
+        if sweep_copies() {
+            format!("walking the copies, VICTORY_SWEEP_COPIES=1, idle {} s at least", copies_idle_ms() / 1000)
+        } else {
+            "walking the table of every title texture; VICTORY_SWEEP_COPIES=1 walks the copies".to_owned()
+        },
+        (table as u64).div_ceil(per_look.max(1)),
+        mb(went_bytes),
+        mb(streamed_bytes),
+        mb(again_bytes),
+        not_idle[0],
+        wrote[0],
+        mapped[0],
+        no_copy[0],
+        list[0],
+        mb(list[1]),
+        slot[0],
+        mb(slot[1]),
+        mb(slot_old_bytes),
+        bytes[0],
+        time[0],
+        other[0],
+        idle_ms as f64 / 1e3,
+        match (most, unmapped_only) {
+            (_, true) => "copies of memory not mapped only".to_owned(),
+            (u64::MAX, false) => "no limit".to_owned(),
+            (most, false) => format!("at most {} MB a look", mb(most)),
+        },
+    );
+    crate::pool::census_line();
 }
 
 // Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -4930,6 +5321,7 @@ impl HostTexture {
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        rendered::born(bytes);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -4944,6 +5336,7 @@ impl HostTexture {
             flags,
             aliased_rt: None,
             _overflow_tiles: None,
+            census: Default::default(),
         }
     }
 
@@ -4957,6 +5350,7 @@ impl HostTexture {
         overflow: crate::alias_rt::OverflowLease,
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        rendered::born(0);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HostTexture {
@@ -4973,6 +5367,7 @@ impl HostTexture {
             flags,
             aliased_rt: Some(footprint),
             _overflow_tiles: Some(overflow),
+            census: Default::default(),
         }
     }
 
@@ -4984,6 +5379,7 @@ impl HostTexture {
         tiled: crate::tiles::Tiled,
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        rendered::born(0);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HostTexture {
@@ -5000,6 +5396,7 @@ impl HostTexture {
             flags,
             aliased_rt: None,
             _overflow_tiles: None,
+            census: Default::default(),
         }
     }
 }
@@ -5010,6 +5407,7 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        rendered::died(self.census.load(Relaxed), self.bytes);
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
@@ -5502,7 +5900,13 @@ impl Drop for Resource {
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
-            textures().remove(&address);
+            let mut all = textures();
+            all.remove(&address);
+            // Out of the sweep's walk under the table's lock ([`COPIES`]).
+            if sweep_copies() {
+                copies().remove(&address);
+            }
+            drop(all);
             if !fills(&self.desc) {
                 TARGET_TEXTURES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
