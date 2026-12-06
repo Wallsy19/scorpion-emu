@@ -316,7 +316,7 @@ impl Detached {
     }
 
     /// Releases this list's dynamic descriptor slots once its GPU submission
-    /// has completed, without waiting for the full `bury_lag` allocator delay.
+    /// has completed, without waiting for the full `list_lag` allocator delay.
     pub(crate) fn release_tables(&mut self) {
         // The submitted host recording was taken from the title list.
         self._state.tables_done(true);

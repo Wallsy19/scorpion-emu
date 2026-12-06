@@ -1066,16 +1066,32 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 }
 
 /// How many submissions later than it could (the last one that may use it
-/// has finished) an object let go is dropped, and a host list that has run
-/// is reset, about two frames: the device losses of the night of 2026-11-25
-/// were page faults in memory nothing of ours named any more, at no command
-/// in particular. Objects let go while nothing runs wait as well: lists
-/// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
+/// has finished) an object let go is dropped, about two frames: the device
+/// losses of the night of 2026-11-25 were page faults in memory nothing of
+/// ours named any more, at no command in particular. Objects let go while
+/// nothing runs wait as well: lists recorded and not yet sent may name them.
+/// `VICTORY_BURY_LAG=0`: not. 64 on every PC: on an RTX 2060 with 32 GB
+/// (16 then) run 76 lost the device for good at 37 min in the city, while
+/// run 79 at 64 drove 93 min with one card error the driver recovered from,
+/// at the same frame rate and some 0.4 GB more committed. A host list that
+/// has run is reset after [`list_lag`] submissions instead.
 fn bury_lag() -> u64 {
+    static LAG: OnceLock<u64> = OnceLock::new();
+    *LAG.get_or_init(|| std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(64))
+}
+
+/// How many settled submissions' host lists [`land`] keeps before it resets
+/// them for reuse: `VICTORY_LIST_LAG`, else 16 submissions on a PC of 32 GB
+/// of RAM or less and 64 on others, whatever `VICTORY_BURY_LAG` says. Each
+/// submission kept holds some six host lists and all they grew to: run 78
+/// (RTX 2060, 32 GB, both lags at 64) had 1,980 lists alive against 1,450
+/// at 16 and our own heap some 0.5 GB bigger, while what longer lags guard
+/// against is an object let go too soon ([`bury_lag`]).
+fn list_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
         let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
-        std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        std::env::var("VICTORY_LIST_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
 }
 
@@ -6785,7 +6801,7 @@ pub(crate) fn settle_for_fence() {
 fn land() {
     let landed: Vec<_> = {
         let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
+        let n = line.landed.len().saturating_sub(list_lag() as usize);
         line.landed.drain(..n).collect()
     };
     for (lists, order) in landed {
@@ -6892,7 +6908,7 @@ fn late_helper() {
             land();
             bury(FINISHED.load(Ordering::Acquire));
             helping.next("helper: looking at what queues hold");
-            crate::queue::release_held(false);
+            crate::queue::release_held_soon();
             continue;
         };
         // The card first, without the submission lock: the submitting
@@ -6912,7 +6928,7 @@ fn late_helper() {
         }
         land();
         bury(FINISHED.load(Ordering::Acquire));
-        crate::queue::release_held(false);
+        crate::queue::release_held_soon();
     }
 }
 
@@ -11474,7 +11490,7 @@ impl HostList {
 
     /// Its submission has landed: the card read its scratch chunks for the last time, so
     /// the next lists may take them now ([`spare_what_fits`]) rather than at its reset,
-    /// after the bury lag (16 or 64 submissions, [`bury_lag`]; a list held its chunks all
+    /// after the list lag (16 or 64 submissions, [`list_lag`]; a list held its chunks all
     /// that time, 130 MB for 42 landed lists in the memory bench at only 8 lists a frame).
     /// Only with shared chunks ([`scratch_pool`]); `VICTORY_SCRATCH_AT_LANDING=0`: at the
     /// reset, as before.

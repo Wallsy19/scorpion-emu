@@ -250,7 +250,7 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
-    release_held(false);
+    release_held_soon();
 }
 
 /// A submission to a queue that honours waits, list by list ([`split`]).
@@ -335,7 +335,7 @@ fn submit_split(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just held
     // may be free to run already.
-    release_held(false);
+    release_held_soon();
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -360,7 +360,36 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
-    release_where(&|_| all);
+    release_where(&|_| all, false);
+}
+
+/// [`release_held`]`(false)` for a caller that only looks whether something
+/// can move now (after a submission, from our helper): when another thread
+/// is looking already, that one looks again once it is done
+/// ([`LOOK_AGAIN`]) and this returns at once, instead of waiting behind a
+/// look that may submit for milliseconds. Fence signals and presents wait
+/// as before (`release_held`). `VICTORY_RELEASE_SOON=0`: every caller waits,
+/// as before. (After the larp project's #185, which measured waits of 4-14
+/// ms here.)
+#[cfg(windows)]
+pub(crate) fn release_held_soon() {
+    release_where(&|_| false, true);
+}
+
+#[cfg(windows)]
+fn release_soon_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELEASE_SOON").is_none_or(|v| v != "0"))
+}
+
+/// A caller of [`release_held_soon`] found another looking: that one looks
+/// again before it lets go for good.
+#[cfg(windows)]
+static LOOK_AGAIN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn forces_none(_: usize) -> bool {
+    false
 }
 
 /// How many entries each queue's line has given up so far: a queue whose
@@ -403,7 +432,7 @@ fn release_at_present(this: This) {
                     "a present runs what queues held since the present before (their waits were not met)"
                 );
             }
-            release_where(&|q| stuck.contains(&q));
+            release_where(&|q| stuck.contains(&q), false);
         }
     }
     let now = lock(&WAITING).iter().map(|&(q, _)| (q, progress(q))).collect();
@@ -422,7 +451,7 @@ fn stuck_since(
 
 /// [`release_held`], running all that queue `q` holds where `force(q)`.
 #[cfg(windows)]
-fn release_where(force: &dyn Fn(usize) -> bool) {
+fn release_where(force: &dyn Fn(usize) -> bool, soon: bool) {
     if behind::on() {
         // What queues stand at is looked at by the thread that runs them.
         behind::wake();
@@ -434,117 +463,147 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
         return;
     }
     let _looking = crate::timeline::span("looking at what queues hold");
-    let _one = lock(&RELEASING);
+    // A caller that only looks ([`release_held_soon`]) and finds another
+    // looking leaves it to that one: set before trying, so the one looking
+    // either has not cleared it yet (and its look comes after what this
+    // caller gave the queues) or finds it set when done.
+    let mut one = if soon && release_soon_on() {
+        LOOK_AGAIN.store(true, Ordering::SeqCst);
+        match RELEASING.try_lock() {
+            Ok(one) => one,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        }
+    } else {
+        lock(&RELEASING)
+    };
+    let mut force = force;
     loop {
-        let queues = lock(&WAITING).clone();
-        let mut moved = false;
-        for (q, line) in queues {
-            let all = force(q);
-            // The line is ours to read whatever the title does meanwhile; a
-            // queue it has released is retired and is not run.
-            let mut held = lock(&line.commands);
-            while !line.retired.load(Ordering::Acquire) {
-                match held.first() {
-                    None => break,
-                    Some(Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence.as_this()) < *value =>
-                    {
-                        break;
-                    }
-                    Some(Held::Value(wait)) if !all && !value_met(wait) => break,
-                    Some(_) => {}
-                }
-                *lock(&PROGRESS).get_or_insert_with(Default::default).entry(q).or_default() += 1;
-                match held.remove(0) {
-                    Held::Wait(..) => {}
-                    Held::Value(wait) => {
-                        // Passed at a present without being met: what the
-                        // queue stood at.
-                        if all && !value_met(&wait) {
-                            static SEEN: AtomicU64 = AtomicU64::new(0);
-                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
-                                tracing::warn!(
-                                    queue = format_args!("{q:#x}"),
-                                    ?wait,
-                                    "a wait for a memory value was not met at a present: the queue runs on"
-                                );
-                            }
-                        }
-                    }
-                    Held::Run(lists, order) => {
-                        #[cfg(feature = "diagnostics")]
-                        crate::capture::op(q, || {
-                            format!(
-                                "RUN held submission of {} lists (forced {all})",
-                                order.len()
-                            )
-                        });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
-                        #[cfg(feature = "diagnostics")]
+        LOOK_AGAIN.store(false, Ordering::SeqCst);
+        loop {
+            let queues = lock(&WAITING).clone();
+            let mut moved = false;
+            for (q, line) in queues {
+                let all = force(q);
+                // The line is ours to read whatever the title does meanwhile; a
+                // queue it has released is retired and is not run.
+                let mut held = lock(&line.commands);
+                while !line.retired.load(Ordering::Acquire) {
+                    match held.first() {
+                        None => break,
+                        Some(Held::Wait(fence, value))
+                            if !all && crate::fence::completed(fence.as_this()) < *value =>
                         {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
+                            break;
                         }
-                        if crate::host::late()
-                            && let Some(host) = crate::host::host()
-                        {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            crate::host::two_queues::for_title(kind_of(q), 0, || host.execute_late(lists, order));
-                        } else {
-                            let ran = {
-                                let runs: Vec<&crate::host::HostList> =
-                                    order.iter().map(|&i| lists[i].host()).collect();
-                                match crate::host::host() {
-                                    Some(host) => {
-                                        host.execute(&runs);
-                                        true
-                                    }
-                                    None => false,
+                        Some(Held::Value(wait)) if !all && !value_met(wait) => break,
+                        Some(_) => {}
+                    }
+                    *lock(&PROGRESS).get_or_insert_with(Default::default).entry(q).or_default() += 1;
+                    match held.remove(0) {
+                        Held::Wait(..) => {}
+                        Held::Value(wait) => {
+                            // Passed at a present without being met: what the
+                            // queue stood at.
+                            if all && !value_met(&wait) {
+                                static SEEN: AtomicU64 = AtomicU64::new(0);
+                                if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                                    tracing::warn!(
+                                        queue = format_args!("{q:#x}"),
+                                        ?wait,
+                                        "a wait for a memory value was not met at a present: the queue runs on"
+                                    );
                                 }
-                            };
-                            // They have run: their host lists are used again.
-                            if ran {
-                                crate::list::recycle(lists, &order);
                             }
                         }
-                        if all {
+                        Held::Run(lists, order) => {
                             #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::Forced, 1);
-                            static ONCE: AtomicBool = AtomicBool::new(false);
-                            if !ONCE.swap(true, Ordering::Relaxed) {
-                                tracing::warn!(
-                                    "a queue still held a submission at a present: its fence was not reached"
-                                );
+                            crate::capture::op(q, || {
+                                format!(
+                                    "RUN held submission of {} lists (forced {all})",
+                                    order.len()
+                                )
+                            });
+                            // Diagnostics: the part behind this one stands at
+                            // waits that are met already, so the two could have
+                            // been one host submission (one wait for the card,
+                            // each range shaders write compared once).
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+                                if waits > 0
+                                    && matches!(held.get(waits), Some(Held::Run(..)))
+                                    && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
+                                {
+                                    crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+                                }
+                            }
+                            if crate::host::late()
+                                && let Some(host) = crate::host::host()
+                            {
+                                // Not waited for: the host keeps the lists
+                                // until they are settled.
+                                crate::host::two_queues::for_title(kind_of(q), 0, || host.execute_late(lists, order));
+                            } else {
+                                let ran = {
+                                    let runs: Vec<&crate::host::HostList> =
+                                        order.iter().map(|&i| lists[i].host()).collect();
+                                    match crate::host::host() {
+                                        Some(host) => {
+                                            host.execute(&runs);
+                                            true
+                                        }
+                                        None => false,
+                                    }
+                                };
+                                // They have run: their host lists are used again.
+                                if ran {
+                                    crate::list::recycle(lists, &order);
+                                }
+                            }
+                            if all {
+                                #[cfg(feature = "diagnostics")]
+                                crate::copystat::add(crate::copystat::C::Forced, 1);
+                                static ONCE: AtomicBool = AtomicBool::new(false);
+                                if !ONCE.swap(true, Ordering::Relaxed) {
+                                    tracing::warn!(
+                                        "a queue still held a submission at a present: its fence was not reached"
+                                    );
+                                }
+                            }
+                        }
+                        // Behind what was sent to the card and not waited
+                        // for, if anything was.
+                        Held::Signal(fence, value) => {
+                            if !crate::host::late_signal(fence.as_this(), value) {
+                                crate::fence::set(fence.as_this(), value);
                             }
                         }
                     }
-                    // Behind what was sent to the card and not waited
-                    // for, if anything was.
-                    Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.as_this(), value) {
-                            crate::fence::set(fence.as_this(), value);
-                        }
-                    }
+                    moved = true;
                 }
-                moved = true;
+                if held.is_empty() {
+                    drop(held);
+                    unregister(&line);
+                }
             }
-            if held.is_empty() {
-                drop(held);
-                unregister(&line);
+            if !moved {
+                break;
             }
         }
-        if !moved {
+        drop(one);
+        // Another caller left its look to this one meanwhile: looked at again,
+        // forcing nothing (what that caller asked), unless another thread has
+        // taken the lock since, whose look clears the mark and comes after.
+        if !release_soon_on() || !LOOK_AGAIN.load(Ordering::SeqCst) {
             break;
         }
+        one = match RELEASING.try_lock() {
+            Ok(one) => one,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => break,
+        };
+        force = &forces_none;
     }
 }
 
@@ -854,7 +913,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
-        release_held(false);
+        release_held_soon();
         return;
     }
     let _ = this;
@@ -1063,7 +1122,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         if behind && waits() {
             register(this);
             // The fence may have got there meanwhile.
-            release_held(false);
+            release_held_soon();
         }
     }
     let _ = (this, value);

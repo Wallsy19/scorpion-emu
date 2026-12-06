@@ -727,6 +727,11 @@ pub(crate) struct State {
     /// write the list records, and at more). The copies are held by
     /// `root_srv_slots`, so a key is not another copy's.
     root_tails: std::collections::HashMap<usize, (u64, u64)>,
+    /// The host list (its address and epoch) and the view heap's table (its
+    /// GPU address) that [`State::heap_buffers`] ([0]) and
+    /// [`State::heap_strides`] ([1]) last asked the list about: the same
+    /// again takes no lock of the list's ([`heap_tables_kept`]).
+    heap_tables: [(usize, u64, u64); 2],
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -2056,6 +2061,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     found
 }
 
+/// Whether a bind that asks the list about the view heap's table it asked
+/// about last, in the same recording, skips the list's lock
+/// ([`State::heap_table_asked`]; `VICTORY_HEAP_TABLES_KEPT=0`: asked every
+/// time, as before).
+fn heap_tables_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TABLES_KEPT").is_none_or(|v| v != "0"))
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         for (heap, id, first, n) in self.dynamic.drain(..) {
@@ -2099,6 +2113,7 @@ impl State {
         self.root_uav_slots.clear();
         self.root_views.clear();
         self.root_tails.clear();
+        self.heap_tables = [(0, 0, 0); 2];
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
@@ -3529,7 +3544,7 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
@@ -3538,6 +3553,9 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        if self.heap_table_asked(0, list, gpu) {
+            return Some(gpu);
+        }
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
@@ -3590,7 +3608,7 @@ impl State {
     /// The GPU address of the bound view heap's stride/kind table without
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
-    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+    fn heap_strides(&mut self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
@@ -3599,6 +3617,9 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        if self.heap_table_asked(1, list, gpu) {
+            return Some(gpu);
+        }
         // Tag bit 1 (distinct from `heap_buffers`'s `| 1` and aligned guest pointers).
         if list.first_use(gpu as usize | 2)
             && let Some(buffer) = host.strides_buffer()
@@ -3606,6 +3627,25 @@ impl State {
             list.keep(buffer);
         }
         Some(gpu)
+    }
+
+    /// Whether `heap_buffers` (`which` 0) or `heap_strides` (1) already asked
+    /// `list` about the table at `gpu` in this recording: then the list's
+    /// answer is known (not the first use) and its lock is not taken. Noted
+    /// as asked otherwise; the caller asks. The list's epoch moves at every
+    /// reset, so a hit is never of an earlier recording, and at other changes
+    /// too, which only makes a miss. 5,000 such binds a frame each took the
+    /// list's lock (the larp project's #185).
+    fn heap_table_asked(&mut self, which: usize, list: &HostList, gpu: u64) -> bool {
+        if !heap_tables_kept() {
+            return false;
+        }
+        let asked = (std::ptr::from_ref(list) as usize, list.epoch(), gpu);
+        if self.heap_tables[which] == asked {
+            return true;
+        }
+        self.heap_tables[which] = asked;
+        false
     }
 
     /// Ensures textures claimed by background copy-queue uploads

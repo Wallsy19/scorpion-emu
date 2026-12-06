@@ -1,10 +1,10 @@
 # Scorpion EMU
 
 An Xbox Series emulator build for NVIDIA cards, tuned and fixed for an RTX 2060.
-It is [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) with a
-handful of fixes and settings on top, put together over a few days in late
-November 2026 and kept level with that project. No files of the title are part
-of it, and none are shared: you need your own dump of a copy you own.
+It is [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) with
+fixes and settings on top, started in late November 2026 and last merged with
+that project on 2026-12-01. No files of the title are part of it, and none are
+shared: you need your own dump of a copy you own.
 
 ## Easiest way to play: Scorpion AIO Launcher
 
@@ -36,30 +36,46 @@ is a false positive, and the release page gives the SHA-256 to check. If you are
 not sure, don't use it. The launcher is closed source; the emulator inside is
 this repository.
 
-## Where it stands (2026-12-02)
+## Where it stands (2026-12-06)
 
 Boots, menus, the open world and missions are playable (on foot, driving,
-gunfights). On the RTX 2060 below, at the spawn, FSR 3 frame generation on,
-DLSS Performance at 1080p: **11.2 real fps (~22 shown)**, no stalls.
+gunfights). The latest long test drove 91 minutes in the world, most of it
+in the city, and ended with the window closed normally. The NVIDIA driver
+logged one error in it, which it recovered from with no gap in the frame
+times.
 
-Best outdoors so far, on the build of 2026-11-30 (before the 522-commit
-upstream merge of 2026-12-01), FSR 3 frame generation on:
+Real frames a second in that test, by how busy the view was. RTX 2060 below,
+Series S profile, 1920x1080 output, DLSS Performance, FSR 3 frame generation
+2x (shown fps about double), with the settings under test listed further
+down:
 
-| Where | Real fps | Shown fps |
+| View (draws a frame) | Real fps | Frame time |
 | --- | --- | --- |
-| Open country, looking at the sky or ground | up to ~15 | up to ~30 |
-| Driving through the wilderness | 12-14 | 23-28 |
-| Standing in a town, busy view | ~10 | 19-21 |
-| Driving in town traffic | 9-10 | 18-20 |
+| Light: country, interiors (under 3,000) | ~16 | ~62 ms |
+| Mixed (3,000-4,500) | ~13 | ~78 ms |
+| Town (4,500-6,000) | ~11 | ~94 ms |
+| City (6,000-8,000) | ~9.5 | ~105 ms |
+| Dense city (over 8,000) | ~8.3 | ~119 ms |
+
+Over the whole drive: 11.3 real fps on average. The figures come from the
+emulator's own fps lines in the play log, grouped by the draw count each
+line reports. They are one PC's results, not checked by anyone else.
 
 ### Known bugs
 
-- The bed indoors is speckled and shiny in daylight (older than the merge;
-  it shows once its full textures load).
+- Long sessions: the card's memory use grows past its budget (about 6.5 GB
+  in use against 5.1 GB after half an hour, 7.2 GB after 90 minutes), and the
+  card takes 10-20% longer per frame while it is over.
+- The NVIDIA driver can log errors it recovers from (event 153 of
+  `nvlddmkm`) in long sessions. With objects freed after 16 submissions, the
+  default on PCs with 32 GB of RAM until 2026-12-06, one test lost the card
+  for good after 37 minutes and froze the PC. Freed objects now wait 64
+  submissions on every PC; the 91-minute test above ran this way.
+- The bed indoors is speckled and shiny in daylight (it shows once its full
+  textures load).
 - Body parts (legs, chest, arms, head, each on its own) can flash white for a
   moment now and then, and a few small objects (the terrarium glass) can show
-  white squares. The card is over its video memory budget (about 6.0 GB in
-  use against 4.9 GB) while this happens.
+  white squares, while the card is over its memory budget.
 - Character arms can flicker black; a single house can draw black.
 - With `VICTORY_SHADER_OPT=447` (wide pass off) bodies flicker black and white.
 - Skip Cutscene in the Scorpion menu: fixed in code, not yet tried in game.
@@ -72,10 +88,14 @@ upstream merge of 2026-12-01), FSR 3 frame generation on:
 
 ### Where a frame goes
 
-- **~95 ms a frame driving outdoors** (10-11 real fps): about 55 ms preparing
-  each frame, most of it copying ~80 MB of title memory to the card (30-40 ms),
-  and 15-20 ms copying results back. All 12 CPU threads are close to busy.
-- **Video memory is over budget**: about 6.0 GB in use against 4.9 GB.
+- **The card is the limit.** Driving in the city (105-120 ms a frame) the
+  card is about 95% busy, and 90-100 ms of that is the title's own GPU work;
+  the emulator's own lists on the card take about 5 ms. The emulator's CPU
+  work (copying title memory to the card, copying results back, translating
+  command lists) runs alongside it, so cutting it barely moves the frame
+  rate.
+- **The card's memory is over budget** (above): frames within the budget
+  took 10-20% less card time at the same draw count.
 - **Skipped draws**: ray tracing is left out on purpose (no structure builder
   yet). Outdoors that is up to ~3,400 structure-builder stages and ~1,200
   ray-tracing passes a frame, fewer indoors; they draw nothing on screen and
@@ -84,14 +104,41 @@ upstream merge of 2026-12-01), FSR 3 frame generation on:
 
 ### What we are working towards
 
-1. **Video memory under budget without a worse picture**, as Xenia and yuzu
-   do: textures unused for a while let go first, render targets kept.
-2. **Fewer buffers made and freed.** About 35 card buffers a second are
-   created and dropped; NVIDIA's driver is slow at that (RPCS3 fixed the same
-   problem by reusing them).
-3. **Less CPU work per frame**: fewer, merged copies of title memory (as
-   Xenia and shadPS4 do), and a probe of whether the NVIDIA driver can map
-   title memory onto the card without a copy.
+1. **No lost card in long sessions**: more long drives with freed objects
+   waiting 64 submissions, counting the driver's errors in each.
+2. **Card memory under budget without a worse picture**: textures and copies
+   unused for a while let go, render targets kept (the settings under test
+   below).
+3. **Less card time per frame**: finding which of the title's GPU work is
+   slow on this card, pipeline by pipeline.
+
+### Settings under test
+
+The test above ran the play defaults with these added (in
+`PLAY_SCORPION.cmd`, each as `--set NAME=VALUE`). The memory and shader
+settings among them are off by default:
+
+```
+VICTORY_DISPLAY_MODE=1920x1080 VICTORY_DLSS_MODE=performance
+VICTORY_FRAMEGEN=0 VICTORY_FSR_FRAMEGEN=1 VICTORY_FRAMEGEN_X=2
+VICTORY_CARD_WINDOWS_MB=1024 VICTORY_SPARE_FLOOR=0
+VICTORY_INPLACE=1 VICTORY_INPLACE_VIEW=1
+VICTORY_RESIDENCY_PRIORITY=1 VICTORY_SPARE_SCALE=1 VICTORY_RAM_TRIM_SHADOWS=1
+VICTORY_SWEEP_BOUNDED=1 VICTORY_SLOT_EVICT=1 VICTORY_SAMPLED_EVICT=1
+VICTORY_POOL_BEST_FIT=1 VICTORY_HEAP_EVENTS=1 VICTORY_SWEEP_HOST_WRITTEN=1
+VICTORY_COMPACT_SPARSE=1 VICTORY_UNIFORM_LOADS=1 VICTORY_LEGACY_MUL=data
+```
+
+| Setting | What it does |
+| --- | --- |
+| `VICTORY_SWEEP_HOST_WRITTEN=1` | Copies the card wrote that the title streamed out are let go after 120 s unused. Without it one test's card memory grew to 8.4 GB and a command list failed after 2 hours |
+| `VICTORY_SWEEP_BOUNDED=1` | Slot eviction and the texture sweep look at most 8,192 textures a pass, so each pass stays short |
+| `VICTORY_SLOT_EVICT=1`, `VICTORY_SAMPLED_EVICT=1` | Textures no slot shows any more are let go. Off by default: on older builds they turned grass white and made foliage flicker |
+| `VICTORY_RESIDENCY_PRIORITY=1` | Title render targets idle for 60 s get a low residency priority, so the driver moves them out first |
+| `VICTORY_POOL_BEST_FIT=1` | A texture goes in the smallest free range of its block that holds it |
+| `VICTORY_COMPACT_SPARSE=1` | While the card is over budget, idle textures of blocks under half full are let go, so whole blocks empty |
+| `VICTORY_INPLACE=1` | Windows of title memory outside buffers are read by the card where they lie instead of copied (11.6 fps against 11.0 at the spawn) |
+| `VICTORY_UNIFORM_LOADS=1`, `VICTORY_LEGACY_MUL=data` | Two shader translation changes: a buffer load all lanes make from one address needs no exchange between the two halves of a 64-lane wave, and a cheaper form of the console's legacy multiply (only where the title's data cannot hold an infinity against a zero). Changing either needs a new shader preload |
 
 ## Testers wanted
 
@@ -159,11 +206,11 @@ For how the script calls work and their current limits, see
 [docs/script-calls.md](docs/script-calls.md). The experimental vehicle route
 follows the description in the [scripthook-vi project](https://github.com/modpapi/scripthook-vi).
 The new Player, Current Vehicle, World and Teleport rows above are ported
-from its trainer by modpapi (GPL-3.0), with the arguments the trainer
+from that project's trainer (GPL-3.0), with the arguments the trainer
 passes. Native facts use its NativeDB data, licensed
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The cash, weapon,
 vehicle and world rows (`crates/victory-hle/src/trainer.rs`) are ported from
-[Z-ROX](https://git.gtahub.st/recklessfish/Z-ROX--mod-menu) by Zettrox
+the [Z-ROX mod menu](https://git.gtahub.st/recklessfish/Z-ROX--mod-menu)
 (GPL-3.0-or-later, like this repository). Each address is checked before
 use against a hash of the bytes Z-ROX expects there, and on another build
 of the title every one of those rows turns off. The clothing changer
@@ -187,8 +234,8 @@ recommended on a 6 GB card: it takes GPU time from the title.
 
 **What you need**
 
-- Windows 10 or 11, an NVIDIA RTX card (6 GB or more), 32 GB of RAM
-  recommended.
+- Windows 10 or 11, an NVIDIA RTX card (6 GB or more), a CPU with AVX2 (the
+  title needs it), 32 GB of RAM recommended.
 - **Your own dump** of the title's Xbox Series build v1.0.2.1 (the folder
   with `game_scarlett_master.exe`).
 - About 10 GB free for the shader cache and the emulator's files.
@@ -302,6 +349,14 @@ On top of VIctory-NVIDIA (merged up to 2026-11-30), measured on the PC below.
 | **No white textures on 6 GB cards** | Upstream keeps 512 MB of the card's budget free of texture copies (`VICTORY_TEXTURE_KEEP_FREE_MB`). On a 6 GB card the rest of the card's memory already fills the budget less that reserve, so every new texture was refused: ground, foliage and skin drew white. This fork sets it to 0 |
 | **Texel lookups as before** | The title's texel lookup (XG `GetTexelCoordinate`) is refused again for XOR-swizzled textures, as before upstream PR #2468, from which skin turned patchy in a bisect (`VICTORY_XG_XOR_COORDINATES=1` answers them) |
 | **No stalls** | Two ports from other forks (a weak-reference buffer sweep and a tier-by-tier buffer lookup) caused 0.4-11 s stalls. Both reverted: 7 stalls at the spawn -> 0 |
+| **No lost card in long sessions** | Objects the emulator lets go are dropped 64 submissions after their last use on every PC (`VICTORY_BURY_LAG`); it was 16 on PCs with 32 GB of RAM or less. Command lists that have run keep the shorter delay (`VICTORY_LIST_LAG`), so memory stays near where it was. On the PC below: the card lost for good after 37 minutes at 16, a 91-minute drive with one error the driver recovered from at 64 |
+| **Faster in the city** | Barriers narrowed to the resource and subresource they guard (`VICTORY_NARROW_BARRIERS`, VIctory-NVIDIA's switch, on in play here): 10.7 real fps against 8.4 on a city drive |
+| **Card memory closer to its budget** | Small textures in 4 KiB pieces again (`VICTORY_POOL_SMALL`: 4.98 GB in use of a 5.03 GB budget instead of ~5.9), and windows the card refuses for its budget placed in its texture blocks' free ranges (`VICTORY_HOLE_BUFFERS`, this fork's: the card 60-100 ms a frame near the city instead of 269) |
+| **Fewer long stalls** | The address-space walk every 5 s is off (`VICTORY_PROCESS_MEMORY=0`: 23 minutes with no stall over 1 s and 11.9 real fps, against stalls of 1-3.4 s and 9.8 fps), and no new texture staging buffer is made under 1.5 GB of free RAM (`VICTORY_STAGING_RAM_RESERVE_MB`) |
+| **Less lock waiting** | Binds that ask about the same heap table again skip the command list's lock (`VICTORY_HEAP_TABLES_KEPT=0` turns it off), and threads that only look at what the queues hold no longer wait behind each other (`VICTORY_RELEASE_SOON=0`). Both from the larp project |
+| **Audio off the title's threads** | DSP convolution and Opus decoding run on threads of their own (`VICTORY_DSP_ASYNC`, `VICTORY_APU_ASYNC`, on), after the ReVictory-RDNA3 fork |
+| **Built for AVX2** | Windows builds target x86-64-v3 (AVX2, FMA, BMI1/2); the title needs AVX2 anyway. The build setting is from the SandBar fork |
+| **Memory work under test** | The sweeps, eviction limits, residency priority, best fit and compaction under "Settings under test", off by default. Compaction follows VIctory-NVIDIA's (its commit 87ab23ea8) |
 | **Frame generation stays on** | FSR 3 frame generation used to switch off whenever a frame came late; it now allows two late frames first (`VICTORY_FG_PREPARE_GRACE`, from the idea of upstream PR #3863) |
 | **Faster at the spawn** | `VICTORY_GUARD_HOT=50` and `VICTORY_AHEAD_GAP_KB=65536`: 7.9 -> 8.6 real fps. The launcher sets them; `PLAY_SCORPION.cmd` does not yet |
 | **~25 ms a frame faster in busy views** | `VICTORY_CARD_BUFFERS_MIN_KB=64`: title buffers under 1 MB are compared on the card instead of copied and compared on the CPU (120 -> 95 ms a frame at the same draw count) |
@@ -319,9 +374,10 @@ On top of VIctory-NVIDIA (merged up to 2026-11-30), measured on the PC below.
 - `VICTORY_SEND_CHANGED=1` (~110 ms a frame slower, 8 -> 4 fps) and
   `VICTORY_PORT_CONSTANTS=1` (13.6 ms slower): both stopped the neon green
   vehicles of older builds, which no longer show in play on the current build.
-- Title memory in place: `VICTORY_INPLACE=1` drew objects black;
-  `VICTORY_INPLACE=3` gave 8.1 fps against 8.6 (the card could map only 108
-  of 1,760 windows).
+- `VICTORY_INPLACE=3` (title memory in place, buffers too): 8.1 fps against
+  8.6, the card could map only 108 of 1,760 windows. `VICTORY_INPLACE=1` drew
+  objects black on the build of 2026-11-30; on the current one it is under
+  test (above).
 - `VICTORY_LIST_PRIORITY=-1`: 7.4 fps against 7.9.
 - `VICTORY_EXACT_MERGE=pc`: right colours, 53 ms a frame slower (kept as a
   diagnostic switch).
@@ -335,19 +391,23 @@ On top of VIctory-NVIDIA (merged up to 2026-11-30), measured on the PC below.
 | CPU | AMD Ryzen 5 5600X (6 cores, 12 threads), Windows power plan High performance |
 | GPU | NVIDIA GeForce RTX 2060, 6 GB; repasted, overclocked +100 core, +215 memory |
 | RAM | 32 GB DDR4-2666 (2x16 GB) |
-| OS | Windows 10 (19045), D3D12 Agility SDK 1.614.1 |
+| OS | Windows 10 (19045), D3D12 Agility SDK 1.614.1, NVIDIA driver 610.47 |
 | Display | 2560x1440 |
 
 ## How it was put together
 
-Over a few days, by measuring rather than guessing:
+By measuring rather than guessing:
 
 1. **Started from VIctory-NVIDIA**, the fastest and best-looking build on this
    card, and later merged its newest changes in.
 2. **Found where the time goes**: GPU timing per command, a frame timeline,
    CPU profiles of the emulator's threads, and PresentMon for presents. The
-   title's own GPU work is most of each frame; of the emulator's CPU work,
-   most is copying the title's memory to the card.
+   title's own GPU work is most of each frame, and the card is busy nearly
+   all of it; of the emulator's CPU work, most is copying the title's memory
+   to the card.
+5. **Long drives for stability**: the play log, the card's memory lines and
+   Windows' event log for the driver's errors, over an hour or more in the
+   city.
 3. **Tested each idea in a fixed scene**, against a fit of frame time to draw
    count, or with the emulator's A/B tester that switches settings on and off
    within one session. Only what measured better was kept.
@@ -363,7 +423,7 @@ the code is theirs.
 
 **The project this fork is built on**
 
-- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**:
+- **[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**:
   the whole emulator on NVIDIA (the shader translator, the Direct3D 12 layer,
   DLSS and FSR 3 frame generation, the F1 menu, the shader preload, the relay
   and late wait that keep the card busy). Also the switch that fixes the green
@@ -373,23 +433,32 @@ the code is theirs.
 
 **What VIctory-NVIDIA is built on, as its own credits name them**
 
-- **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by readmet3xt-lab:
+- **[foxhound](https://github.com/readmet3xt-lab/foxhound)**:
   VIctory-NVIDIA's base since 2026-11-26 (see also
   [docs/README-foxhound.md](docs/README-foxhound.md)).
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
+- **[VIctory](https://github.com/Marvisak/VIctory)** and its contributors:
+  the loader, the runtime services, the Direct3D 12 back end and
   the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**,
-  **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**
+- **[victory-fork](https://github.com/fxceless/victory-fork)**,
+  **[VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**
   (among others, the submission line),
-  **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)**,
-  **[DexNom/VIctory](https://github.com/DexNom/VIctory)**,
-  **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**
+  **[cool_fox](https://github.com/codec-d/cool_fox)**, the
+  **[AMD VIctory fork](https://github.com/DexNom/VIctory)**,
+  **[VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**
   (the descriptor sync and lock changes, A/B tested here), and the others
   foxhound's README names.
 - Everyone who sent pull requests to VIctory-NVIDIA, and the testers it
-  thanks, including [DueTonight](https://github.com/DueTonight) and
-  [mikan123pro](https://github.com/mikan123pro) for save sharing.
+  thanks, among them those who shared saves.
+
+**Other projects this fork took from**
+
+- **VIctory-Turing**: the cheaper legacy multiply and four-dword loads.
+- **The larp project**: the heap-table lock skip, the queue looks and the
+  heap-event hooks.
+- **The ReVictory-RDNA3 fork**: audio work on threads of its own (written
+  anew here). **The SandBar fork**: the x86-64-v3 build setting.
+- **The scripthook-vi project**, **the Z-ROX mod menu** and **the jaxe
+  project**: the mod menu's rows, as the Scorpion menu section says.
 
 **Other companies' parts and the tools used**
 
@@ -401,9 +470,7 @@ the code is theirs.
   this repository), PIX and the Windows Performance Toolkit.
 - Measured with **[samply](https://github.com/mstange/samply)**,
   **[PresentMon](https://github.com/GameTechDev/PresentMon)** and **LLVM**'s
-  symbolizer. The mod menu's engine actions are ported from
-  **[Z-ROX](https://git.gtahub.st/recklessfish/Z-ROX--mod-menu)** by Zettrox
-  (GPL-3.0-or-later). Much of this fork's code and testing was done with
+  symbolizer. Much of this fork's code and testing was done with
   [Claude Code](https://claude.com/claude-code).
 
 ## Changes from VIctory-NVIDIA
@@ -413,18 +480,19 @@ Modified in November and December 2026:
 
 | Where | Change |
 | --- | --- |
-| `crates/victory-gpu` | The two reverted buffer ports, FSR 3 frame-generation grace (`streamline/fsr.rs`), the memory report by kind, optional PIX capture (`VICTORY_PIX`, F11), `VICTORY_EXACT_MERGE` (`shadow.rs`), the menu plugin loader (`host/plugin.rs`) |
+| `crates/victory-gpu` | The two reverted buffer ports, FSR 3 frame-generation grace (`streamline/fsr.rs`), the memory report by kind, optional PIX capture (`VICTORY_PIX`, F11), `VICTORY_EXACT_MERGE` (`shadow.rs`), the menu plugin loader (`host/plugin.rs`), the free delay and command-list delay (`host.rs`), windows in texture blocks' free ranges, the texture sweeps, eviction limits, residency priority, best fit and compaction (`resource.rs`, `resource/rendered.rs`, `pool.rs`, `sweeping.rs`), the heap-table lock skip (`draw.rs`), the queue looks (`queue.rs`), heap events (`heapfeed.rs`), the late-frame timeline (`timeline/`) |
 | `crates/victory-shader` | Cheaper legacy multiply and four-dword loads, the wave64 ballot loop, one descriptor handle per index, the shader census and tests |
-| `crates/victory-hle` | The audio decoder's priority (`modules/audio.rs`), input (`modules/gameinput.rs`), the title's window kept in front (`modules/lifecycle.rs`), write-guard runs (`writewatch.rs`), script calls and natives (`scriptvm.rs`, `natives.rs`), the mod menu's actions ported from Z-ROX (`trainer.rs`), texel lookups of XOR textures refused (`modules/xg.rs`) |
-| `crates/victory-loader` | Groundwork for the script calls |
-| `apps/victory` | Play defaults (among them no texture keep-free reserve), the preload keyed by the translator, `VICTORY_PRELOAD_QUICK` |
+| `crates/victory-hle` | The audio decoder's priority (`modules/audio.rs`), audio on its own threads (`modules/dsp.rs`, `modules/apu.rs`), the mix's stream lock given back without an output (`audiomix.rs`), input (`modules/gameinput.rs`), the title's window kept in front (`modules/lifecycle.rs`), write-guard runs (`writewatch.rs`), script calls and natives (`scriptvm.rs`, `natives.rs`), the mod menu's actions (`trainer.rs`, `clothing.rs`), heap events (`heap_events.rs`), texel lookups of XOR textures refused (`modules/xg.rs`) |
+| `crates/victory-loader` | Groundwork for the script calls, the heap-event hooks (`detour.rs`), profiler phases (`profile.rs`) |
+| `apps/victory` | Play defaults (among them no texture keep-free reserve, narrowed barriers, small textures, no address-space walk), the preload keyed by the translator, `VICTORY_PRELOAD_QUICK` |
+| `.cargo/config.toml` | New: x86-64-v3 for Windows builds |
 | `extras/scorpion-menu` | New: the F4 mod menu DLL |
 | `PLAY_SCORPION.cmd` | New: starts the title with this fork's settings |
 | `README.md` | Rewritten for this fork |
 
-The settings this fork recommends (`VICTORY_CARD_BUFFERS_MIN_KB=64` and the
-others in the table above) are switches
-VIctory-NVIDIA already has.
+Most settings this fork turns on (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
+`VICTORY_NARROW_BARRIERS` and others above) are switches VIctory-NVIDIA
+already has; the tables above say which ones this fork added.
 
 ## License
 
