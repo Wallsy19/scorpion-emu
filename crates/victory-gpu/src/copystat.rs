@@ -1153,17 +1153,21 @@ fn log_memory() {
     );
     {
         let out = crate::resource::STREAMED_OUT.each_ref().map(|n| n.load(Relaxed));
+        let wrote = crate::resource::STREAMED_OUT_HOST_WRITTEN.each_ref().map(|n| n.load(Relaxed));
         let gone = crate::descriptor::host::GONE_NEUTRAL.each_ref().map(|n| n.load(Relaxed));
         tracing::info!(
             "memory of streamed-out textures: host copies of placed textures the title fills whose memory is not mapped \
              now {:.0} MB, of them {:.0} MB still shown by a slot (estimates from every 16th); since the start the sweep \
-             let go {} such copies first ({:.0} MB; VICTORY_SWEEP_UNMAPPED=0: not); slots given up as streamed out {} \
+             let go {} such copies first ({:.0} MB; VICTORY_SWEEP_UNMAPPED=0: not), {} of them written by the host GPU \
+             ({:.0} MB; VICTORY_SWEEP_HOST_WRITTEN=1); slots given up as streamed out {} \
              shown the neutral texture, {} of them put first in the queue when their memory came back \
              (VICTORY_GONE_NEUTRAL=0: null, as before)",
             mb(census[8]),
             mb(census[9]),
             out[0],
             mb(out[1]),
+            wrote[0],
+            mb(wrote[1]),
             gone[0],
             gone[1],
         );

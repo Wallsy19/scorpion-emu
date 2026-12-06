@@ -5,6 +5,10 @@
 //! the times (each in a file of its own, the second in its name): a Chrome trace (JSON, for
 //! `chrome://tracing` or Perfetto) and beside it a text summary (`.txt`)
 //! with the chain of work and waits each frame's present came out of.
+//! `VICTORY_TIMELINE_LATE=<ms>,<files>,<path>` records successive windows
+//! of 24 frames from `VICTORY_TIMELINE_AT` (60 seconds) on and writes those
+//! with a frame at least that long as `<path>-late-<n>.json` and `.txt`
+//! (at most `<files>`, 20 s apart; the others are let go).
 //! When no present comes for `VICTORY_TIMELINE_STALL` seconds (10; 0: never)
 //! while it records, what it has is written, `.stall` in the file's name.
 //!

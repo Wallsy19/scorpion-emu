@@ -793,6 +793,10 @@ pub fn run(
     unsafe { victory_hle::natives::install(image.base(), image.info().size_of_image as usize) };
     // SAFETY: as above.
     unsafe { victory_hle::scriptvm::install(image.base()) };
+    // SAFETY: as above; refused unless the image is the build its table is for.
+    unsafe { victory_hle::heap_events::install(image.base(), hash.as_str()) };
+    // SAFETY: as above; refused unless the image is the build its offsets are for.
+    unsafe { victory_hle::audiomix::install(image.base(), hash.as_str()) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.

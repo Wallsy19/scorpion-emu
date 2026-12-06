@@ -543,7 +543,7 @@ pub(crate) fn with_copy_queue_sync(
 ///
 /// A hint only: nothing reads or writes differently, and a card under its
 /// budget pages nothing.
-fn residency_priority_on() -> bool {
+pub(crate) fn residency_priority_on() -> bool {
     let on = crate::asked_for!("VICTORY_RESIDENCY_PRIORITY");
     static SAID: std::sync::Once = std::sync::Once::new();
     if on {
@@ -594,6 +594,49 @@ fn prioritise(device: &ID3D12Device, object: &impl Interface) {
     {
         tracing::info!("render targets, depth and memory shaders write: high residency priority");
     }
+}
+
+/// With [`residency_priority_on`]: the host copies of title targets idle a
+/// minute and more (`true`) go down to `D3D12_RESIDENCY_PRIORITY_LOW`, and
+/// those used again (`false`) back up to the priority [`prioritise`] gave
+/// them; in one call. Only committed copies of the card that have a priority
+/// of their own ([`residency_priority`]): others are left out. How many
+/// went low and back up.
+///
+/// Why: run 70 (2026-12-05) ended with 431 of the title's 1,077 targets
+/// unused for a minute and more (706 MB of their console layouts) on a card
+/// 2 GB past its budget, every one of them high, so Windows moved textures
+/// in use to the PC's memory before them. Low, they go first; their bytes
+/// are kept (paged, not dropped), and one used again comes back on its own,
+/// its priority within the next look (5 s).
+pub(crate) fn target_priorities(device: &ID3D12Device, turns: &[(ID3D12Resource, bool)]) -> [u64; 2] {
+    if turns.is_empty() || !residency_priority_on() {
+        return [0; 2];
+    }
+    let Ok(device1) = device.cast::<ID3D12Device1>() else { return [0; 2] };
+    let mut objects = Vec::with_capacity(turns.len());
+    let mut priorities = Vec::with_capacity(turns.len());
+    let mut counts = [0u64; 2];
+    for (resource, idle) in turns {
+        let mut heap = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: a live resource; fails for placed and reserved ones.
+        if unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_err() {
+            continue;
+        }
+        // SAFETY: a live resource.
+        let flags = unsafe { resource.GetDesc() }.Flags;
+        let Some(own) = residency_priority(flags, heap.Type, heap.MemoryPoolPreference) else { continue };
+        let Ok(pageable) = resource.cast::<ID3D12Pageable>() else { continue };
+        objects.push(Some(pageable));
+        priorities.push(if *idle { D3D12_RESIDENCY_PRIORITY_LOW } else { own });
+        counts[usize::from(!*idle)] += 1;
+    }
+    if objects.is_empty() {
+        return [0; 2];
+    }
+    // SAFETY: as many live objects as priorities.
+    let set = unsafe { device1.SetResidencyPriority(objects.len() as u32, objects.as_ptr(), priorities.as_ptr()) };
+    if set.is_ok() { counts } else { [0; 2] }
 }
 
 /// [`prioritise`] for a heap that holds render targets only: the physical
@@ -8444,6 +8487,7 @@ impl Host {
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        crate::heapfeed::sent_up(shadow.span().0, ranges.iter().map(|&(a, b)| (a as usize, b as usize)));
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                         if own.is_none() && before.is_some() && !ranges.is_empty() {
@@ -16371,6 +16415,7 @@ impl Meter {
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);
+        crate::heapfeed::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {

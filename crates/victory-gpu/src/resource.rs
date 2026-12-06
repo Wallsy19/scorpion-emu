@@ -1520,6 +1520,9 @@ struct Hosted {
     slot_returned: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
+    /// The host copy (its address) given the low residency priority of an
+    /// idle target ([`crate::host::target_priorities`]; 0: none).
+    lowered: std::sync::atomic::AtomicUsize,
     /// For want of the card's room its host copy is made from this level on
     /// ([`make_small`]; 0: none): the texture shows its small levels, not a
     /// stand-in or another texture, until [`grow_small`] lets it have the
@@ -1962,6 +1965,23 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 fn textures_now() -> Option<std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>>> {
     match TEXTURES.try_lock() {
         Ok(all) => Some(all),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The host copy's lock of `r`, or None while another thread holds it: for
+/// slot eviction ([`slot_look`], [`slot_still_victim`], [`slot_apply`]),
+/// which asks it while holding the table. Its look runs on a thread of its
+/// own (`VICTORY_SLOT_EVICT_ASIDE`), and a thread holding a host copy's lock
+/// may come to want the table (a slot made takes the table under its lock:
+/// `crate::descriptor::host::HostHeap::texture_slot_evicted`); waited for,
+/// the two could wait for each other for ever. A copy whose lock is held
+/// is being made or used, so it is not one to let go.
+#[cfg(windows)]
+fn made_now(r: &Resource) -> Option<std::sync::MutexGuard<'_, Option<Made>>> {
+    match r.host.made.try_lock() {
+        Ok(made) => Some(made),
         Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
         Err(std::sync::TryLockError::WouldBlock) => None,
     }
@@ -3495,7 +3515,7 @@ pub(crate) fn let_go_idle() {
     // while the sweep let go older copies still mapped and 9,224 of those were
     // made and uploaded again). A part of the table at each look.
     if sweep_unmapped_on() {
-        const PART: usize = 8192;
+        const PART: usize = UNMAPPED_PART;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (mut looked, mut next) = (0, 0);
         for &at in all.range(FROM.load(Relaxed)..).take(PART) {
@@ -3504,20 +3524,26 @@ pub(crate) fn let_go_idle() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if !streamed_out_candidate(
-                r.host.placed.load(Relaxed),
-                fills(&r.desc),
-                used,
-                used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES),
-                crate::texture::host_wrote(at),
-            ) || crate::texture::committed(r.data().cast_const(), 1)
+            // The cheap tests first: most entries have no copy or one in use.
+            let idle = used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES);
+            if !idle || !r.host.placed.load(Relaxed) {
+                continue;
+            }
+            // One the host GPU wrote goes too once idle much longer, if asked.
+            let wrote = crate::texture::host_wrote(at);
+            let wrote_and_gone = wrote
+                && sweep_host_written_on()
+                && crate::host::long_ago(used, HOST_WRITTEN_UNMAPPED_IDLE_MS, IDLE_FRAMES);
+            if !streamed_out_candidate(true, fills(&r.desc), used, idle, wrote && !wrote_and_gone)
+                || crate::texture::committed(r.data().cast_const(), 1)
             {
                 continue;
             }
+            let idle_ms = if wrote { HOST_WRITTEN_UNMAPPED_IDLE_MS } else { STREAMED_OUT_IDLE_MS };
             let gone = {
                 let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
                 let free = made.as_ref().is_some_and(|(host, _)| {
-                    crate::host::long_ago(r.host.used.load(Relaxed), STREAMED_OUT_IDLE_MS, IDLE_FRAMES)
+                    crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::references(&host.texture) == 1
                 });
@@ -3537,6 +3563,10 @@ pub(crate) fn let_go_idle() {
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 STREAMED_OUT[0].fetch_add(1, Relaxed);
                 STREAMED_OUT[1].fetch_add(host.bytes, Relaxed);
+                if wrote {
+                    STREAMED_OUT_HOST_WRITTEN[0].fetch_add(1, Relaxed);
+                    STREAMED_OUT_HOST_WRITTEN[1].fetch_add(host.bytes, Relaxed);
+                }
                 look.went(used, host.bytes, true);
                 went += 1;
                 bytes += host.bytes;
@@ -3555,10 +3585,12 @@ pub(crate) fn let_go_idle() {
     static COPIES_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
-    let full_scan = flush != 0 || whole;
+    // The bounded port caps ordinary scans even when the legacy whole-table
+    // switch is set; explicit flushes still keep their requested full walk.
+    let full_scan = flush != 0 || (whole && !crate::sweeping::bounded());
     // `VICTORY_SWEEP_COPIES=1`: the copies are walked, not the table (a
-    // flush and `whole` walk the table as before), and the card's rule takes
-    // none idle less than [`copies_idle_ms`]. The holders asked are the same.
+    // flush, or `whole` without the bounded switch, walks the table), and the
+    // card's rule takes none idle less than [`copies_idle_ms`]. The holders asked are the same.
     let walking = sweep_copies() && !full_scan;
     let idle_ms = if walking && !unmapped_only { idle_ms.max(copies_idle_ms()) } else { idle_ms };
     let cursor = if walking { &COPIES_FROM } else { &FROM };
@@ -4145,8 +4177,10 @@ fn sweep_lines(table: usize, idle_ms: u64, most: u64, unmapped_only: bool) {
 /// Counts of [`slot_evict`]: textures let go though slots showed them,
 /// their bytes, slots put back to waiting, textures made again since, of
 /// them those back within [`FAST_BACK_MS`] (bad victims), the summed
-/// tenths of a second they were away, and attempts given up because a draw
-/// used the texture meanwhile.
+/// tenths of a second they were away, attempts given up because a draw
+/// used the texture meanwhile, and textures or looks passed over because
+/// another thread held a lock eviction does not wait for ([`made_now`],
+/// `crate::descriptor::evictable_slots`).
 #[cfg(windows)]
 pub(crate) static SLOT_EVICT: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
@@ -4199,15 +4233,15 @@ fn eviction_delta(last: &mut [u64; 8], totals: [u64; 8]) -> [u64; 8] {
 /// waiting, made again or given up.
 #[cfg(windows)]
 fn slot_evict_text(counts: [u64; 8], state: [u64; 4]) -> Option<String> {
-    let [gone, bytes, waiting, back, soon, away, given_up, _] = counts;
-    if gone + waiting + back + given_up == 0 {
+    let [gone, bytes, waiting, back, soon, away, given_up, busy] = counts;
+    if gone + waiting + back + given_up + busy == 0 {
         return None;
     }
     let [on, kept, blocked, idle] = state;
     // Tenths of a second, summed over the textures made again.
     let away = if back == 0 { 0.0 } else { away as f64 / 10.0 / back as f64 };
     Some(format!(
-        "slot eviction since the last line (VICTORY_SLOT_EVICT=1): {gone} host copies of textures let go though slots showed them ({:.1} MB), {waiting} slots put back to waiting; {back} let go before and made again, {soon} of them within {} s (let go too soon), away {away:.1} s on average; {given_up} given up as a draw used the texture meanwhile. Evicting: {}; of the last {idle} idle-looking textures, {kept} kept as a draw's table showed them, {blocked} not to be taken (a slot shaders pick by index shows them)",
+        "slot eviction since the last line (VICTORY_SLOT_EVICT=1): {gone} host copies of textures let go though slots showed them ({:.1} MB), {waiting} slots put back to waiting; {back} let go before and made again, {soon} of them within {} s (let go too soon), away {away:.1} s on average; {given_up} given up as a draw used the texture meanwhile; {busy} passed over as another thread held a lock (not waited for). Evicting: {}; of the last {idle} idle-looking textures, {kept} kept as a draw's table showed them, {blocked} not to be taken (a slot shaders pick by index shows them)",
         bytes as f64 / 1e6,
         FAST_BACK_MS / 1000,
         if on != 0 { "yes" } else { "no" },
@@ -4425,6 +4459,14 @@ fn reclaim_dead_render_targets_with(
     let mut slot_rts = 0u64;
     let mut dead_bytes = 0u64;
     let mut slot_candidates: Vec<(usize, usize, u64, bool)> = Vec::new();
+    // For the line every minute ([`idle_targets_line`]): the title's targets
+    // with a host copy, those idle a minute and more, and the bytes of their
+    // console layouts.
+    let mut census = [0u64; 3];
+    // Host copies whose residency priority turns: idle (low) or used again
+    // (`crate::host::target_priorities`), set once `TEXTURES` is let go.
+    let priorities = crate::host::residency_priority_on();
+    let mut turns: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> = Vec::new();
     {
         let all = textures();
         for &at in all.iter() {
@@ -4437,6 +4479,28 @@ fn reclaim_dead_render_targets_with(
             let data = r.data() as u64;
             if data == 0 {
                 continue;
+            }
+            census[0] += 1;
+            let idle_long = crate::host::long_ago(used, IDLE_TARGET_MS, idle_frames);
+            if idle_long {
+                census[1] += 1;
+                census[2] += footprint(&r.desc).map_or(0, |f| f.size);
+            }
+            let lowered = r.host.lowered.load(Relaxed);
+            if priorities && (idle_long || lowered != 0) {
+                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((host, _)) = made.as_ref() {
+                    let raw = windows::core::Interface::as_raw(&host.texture) as usize;
+                    // Lowered now: this very copy (a copy made since has its
+                    // own priority again).
+                    let low = lowered == raw;
+                    if idle_long != low {
+                        turns.push((host.texture.clone(), idle_long));
+                        r.host.lowered.store(if idle_long { raw } else { 0 }, Relaxed);
+                    }
+                } else if lowered != 0 {
+                    r.host.lowered.store(0, Relaxed);
+                }
             }
             let idle_superseded = crate::host::long_ago(used, superseded_idle_ms, idle_frames);
             if !idle_superseded {
@@ -4499,6 +4563,14 @@ fn reclaim_dead_render_targets_with(
         }
     }
     // `TEXTURES` is dropped before querying descriptor heaps or evicting slots.
+    if !turns.is_empty()
+        && let Some(host) = crate::host::host()
+    {
+        let [low, high] = crate::host::target_priorities(&host.device, &turns);
+        TARGETS_LOW[0].fetch_add(low, Relaxed);
+        TARGETS_LOW[1].fetch_add(high, Relaxed);
+    }
+    drop(turns);
     if !slot_candidates.is_empty() {
         let frame = crate::frame::current();
         if let Some(cutoff) = record_frame_ring(frame, now_ms, superseded_idle_ms) {
@@ -4576,8 +4648,58 @@ fn reclaim_dead_render_targets_with(
             "reclaimed dead idle render targets"
         );
     }
+    DEAD_TARGETS[0].fetch_add(unmapped_rts, Relaxed);
+    DEAD_TARGETS[1].fetch_add(superseded_rts, Relaxed);
+    idle_targets_line(now_ms, census);
     (unmapped_rts, superseded_rts, slot_rts, dead_bytes)
 }
+
+/// How long a title target's host copy must have been unused to count as
+/// idle in [`idle_targets_line`].
+#[cfg(windows)]
+const IDLE_TARGET_MS: u64 = 60_000;
+
+/// Once a minute: the title's targets (textures it renders to or writes)
+/// with a host copy, and those unused a minute and more with their console
+/// layouts' bytes. Run 69 (2026-12-05): the title made 1,269 targets in 75
+/// minutes and let go of 82, and the host's copies of them grew from 1.58 to
+/// 1.75 GB of a card 2.7 GB over its budget; the dead ones' sweep above takes
+/// only copies whose title memory went or a newer target replaced, and took
+/// none. A copy holds what the host drew, which title memory does not, so an
+/// idle one cannot simply go: this says how much a way to let them go
+/// (written back first) would give.
+#[cfg(windows)]
+fn idle_targets_line(now_ms: u64, [targets, idle, bytes]: [u64; 3]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.load(Relaxed);
+    if now_ms < next || NEXT.compare_exchange(next, now_ms.saturating_add(60_000), Relaxed, Relaxed).is_err() {
+        return;
+    }
+    tracing::info!(
+        "title targets with a host copy: {targets}, of them unused {} s and more {idle} ({} MB of their console layouts); \
+         those let go since the start: {} unmapped, {} replaced by a newer one at their address; \
+         idle ones' copies put to a low residency priority since the start (VICTORY_RESIDENCY_PRIORITY=1): {}, back up when used again: {}",
+        IDLE_TARGET_MS / 1000,
+        bytes >> 20,
+        DEAD_TARGETS[0].load(Relaxed),
+        DEAD_TARGETS[1].load(Relaxed),
+        TARGETS_LOW[0].load(Relaxed),
+        TARGETS_LOW[1].load(Relaxed),
+    );
+}
+
+/// Since the start: idle title targets' host copies put to a low residency
+/// priority, and copies put back up when used again
+/// ([`crate::host::target_priorities`]).
+#[cfg(windows)]
+static TARGETS_LOW: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Since the start: title targets' host copies the dead ones' sweep let go
+/// because their title memory went, and because a newer target replaced
+/// them ([`reclaim_dead_render_targets_with`]).
+#[cfg(windows)]
+static DEAD_TARGETS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
@@ -4649,8 +4771,19 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     let all = textures();
     let mut look = SlotLook::default();
-    for &at in all.iter() {
+    static BOUNDED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let bounded = !forced && crate::sweeping::bounded() && !slot_evict_aside();
+    let from = if bounded { BOUNDED_FROM.load(Relaxed) } else { 0 };
+    let (part, next) = if bounded {
+        table_part(&all, from, crate::sweeping::PART)
+    } else {
+        (all.iter().copied().collect(), None)
+    };
+    for at in part {
         slot_look(at, &job, &mut look);
+    }
+    if bounded {
+        BOUNDED_FROM.store(next.unwrap_or(0), Relaxed);
     }
     drop(all);
     let victims = slot_choose(look, &job);
@@ -4713,7 +4846,12 @@ fn slot_look(at: usize, job: &SlotJob, look: &mut SlotLook) {
     if stamp == 0 || !crate::host::long_ago(stamp, job.evict_idle_ms, job.frames) {
         return;
     }
-    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    // Not waited for under the table ([`made_now`]): the look runs aside, on
+    // a thread of its own, and a copy being made is in use anyway.
+    let Some(made) = made_now(r) else {
+        SLOT_EVICT[7].fetch_add(1, Relaxed);
+        return;
+    };
     if let Some((host, _)) = made.as_ref()
         && std::sync::Arc::strong_count(host) == 1
     {
@@ -4732,7 +4870,10 @@ fn slot_choose(look: SlotLook, job: &SlotJob) -> Vec<SlotVictim> {
     if copies.is_empty() {
         return Vec::new();
     }
-    let (mut slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, job.frame, job.cutoff);
+    let Some((mut slots, kept, blocked, cold)) = crate::descriptor::evictable_slots(&raws, job.frame, job.cutoff) else {
+        SLOT_EVICT[7].fetch_add(1, Relaxed);
+        return Vec::new();
+    };
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);
@@ -4822,14 +4963,24 @@ fn slot_look_aside(job: SlotJob) {
         let _done = Done;
         let began = std::time::Instant::now();
         let mut look = SlotLook::default();
-        let mut from = 0usize;
+        static ASIDE_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let bounded = crate::sweeping::bounded() && job.flush == 0;
+        let mut from = if bounded { ASIDE_FROM.load(Relaxed) } else { 0 };
         loop {
             let all = textures();
-            let (part, next) = table_part(&all, from, SLOT_LOOK_PART);
+            let (part, next) = table_part(
+                &all,
+                from,
+                if bounded { crate::sweeping::PART } else { SLOT_LOOK_PART },
+            );
             for &at in &part {
                 slot_look(at, &job, &mut look);
             }
             drop(all);
+            if bounded {
+                ASIDE_FROM.store(next.unwrap_or(0), Relaxed);
+                break;
+            }
             match next {
                 Some(next) => from = next,
                 None => break,
@@ -4899,9 +5050,11 @@ fn slot_still_victim(victim: &SlotVictim, job: &SlotJob) -> bool {
             let stamp = r.host.used.load(Relaxed);
             stamp != 0
                 && crate::host::long_ago(stamp, job.evict_idle_ms, job.frames)
-                && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(host, _)| {
-                    std::sync::Arc::strong_count(host) == 1
-                        && windows::core::Interface::as_raw(&host.texture) as usize == victim.raw
+                && made_now(r).is_some_and(|made| {
+                    made.as_ref().is_some_and(|(host, _)| {
+                        std::sync::Arc::strong_count(host) == 1
+                            && windows::core::Interface::as_raw(&host.texture) as usize == victim.raw
+                    })
                 })
         }
     };
@@ -4939,8 +5092,12 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
             } else {
                 // SAFETY: `at` is still in `TEXTURES` under the held lock.
                 let r = unsafe { &*(at as *const Resource) };
-                let gone = {
-                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let gone = 'gone: {
+                    // Busy: in use, kept, its slots made again below.
+                    let Some(mut made) = made_now(r) else {
+                        SLOT_EVICT[7].fetch_add(1, Relaxed);
+                        break 'gone None;
+                    };
                     let idle = !changed && made.as_ref().is_some_and(|(host, _)| {
                         crate::host::long_ago(r.host.used.load(Relaxed), evict_idle_ms, frames)
                             && std::sync::Arc::strong_count(host) == 1
@@ -5030,6 +5187,51 @@ fn sweep_unmapped_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_UNMAPPED").is_none_or(|v| v != "0"))
 }
+
+/// How long a copy of a streamed-out texture the host GPU wrote must have
+/// been unused before [`let_go_idle`]'s first part lets it go too (ms), with
+/// [`sweep_host_written_on`]. Such a copy holds what title memory does not
+/// (a baked texture went black when one was made again from title memory,
+/// `placed_copied`), so it waits twenty times as long as the others: a
+/// texture the title moves in its streaming memory is mapped again within
+/// seconds, and one whose memory stays unmapped for minutes the title can
+/// no longer read.
+#[cfg(windows)]
+const HOST_WRITTEN_UNMAPPED_IDLE_MS: u64 = 120_000;
+
+/// `VICTORY_SWEEP_HOST_WRITTEN=1`: [`let_go_idle`]'s first part also lets go
+/// of copies of streamed-out textures the host GPU wrote, once idle for
+/// [`HOST_WRITTEN_UNMAPPED_IDLE_MS`] (off: kept for the run, as before). In
+/// run 74 they grew to 0.86 GB of the 1.2 GB of streamed-out copies, the
+/// card to 8.4 GB of its 6, and a host list failed after two hours.
+#[cfg(windows)]
+fn sweep_host_written_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SWEEP_HOST_WRITTEN").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "copies of streamed-out textures the host GPU wrote are let go after {} s unused (VICTORY_SWEEP_HOST_WRITTEN=1)",
+                HOST_WRITTEN_UNMAPPED_IDLE_MS / 1000
+            );
+        }
+        on
+    })
+}
+
+/// Entries of the texture table [`let_go_idle`]'s first part looks at each
+/// time (once a second): the table held some 800,000 entries late in run
+/// 74, so at 8,192 a pass took 100 s and copies held by nothing and idle
+/// 30 s and more stayed (0.2 to 0.3 GB). A look at an entry is a few loads
+/// until it is an idle placed copy.
+#[cfg(windows)]
+const UNMAPPED_PART: usize = 65_536;
+
+/// Since the start: copies of streamed-out textures the host GPU wrote that
+/// [`let_go_idle`] let go ([`sweep_host_written_on`]), and their bytes.
+#[cfg(windows)]
+pub(crate) static STREAMED_OUT_HOST_WRITTEN: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a host copy is one to look at for [`let_go_idle`]'s first part,
 /// before its memory is asked about and its holders counted: of a placed
@@ -5864,6 +6066,7 @@ fn hand_out_resource(
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
+            lowered: std::sync::atomic::AtomicUsize::new(0),
             small: std::sync::atomic::AtomicU32::new(0),
         },
     });
@@ -6742,8 +6945,9 @@ mod tests {
         }
         // Only made again, nothing let go this time: still told.
         assert!(slot_evict_text([0, 0, 0, 1, 0, 30, 0, 0], [0, 0, 0, 0]).is_some_and(|t| t.contains("Evicting: no")));
+        // Only passed over for a lock held elsewhere: told too.
+        assert!(slot_evict_text([0, 0, 0, 0, 0, 0, 0, 4], [1, 0, 0, 0]).is_some_and(|t| t.contains("4 passed over")));
     }
-
     #[cfg(windows)]
     #[test]
     fn idle_detach_keeps_a_mapped_middle_page() {

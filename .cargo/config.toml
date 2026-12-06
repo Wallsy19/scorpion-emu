@@ -1,2 +1,11 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# Builds for x86-64-v3 (AVX2, FMA, BMI1/2, LZCNT, MOVBE, F16C): the compiler
+# may use those anywhere, not only where the code asks for them at run time.
+# The titles are built for Zen 2 and need AVX2 already (`check_cpu_features`
+# in apps/victory/src/run.rs refuses a CPU without it), so no PC that can run
+# them loses anything; a CPU without AVX2 now stops at start without that
+# message. Taken from the SandBar fork's build setting (GPL-3.0).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

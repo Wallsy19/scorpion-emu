@@ -239,12 +239,33 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
+    /// A place for `len` bytes at a multiple of `align`: the lowest, or with
+    /// [`best_fit`] the one in the smallest range that holds it.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        self.take_with(len, align, best_fit())
+    }
+
+    fn take_with(&mut self, len: u64, align: u64, best: bool) -> Option<u64> {
+        let fits = |(&start, &size): (&u64, &u64)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
-        })?;
+        };
+        let (start, size, at) = if best {
+            let mut found: Option<(u64, u64, u64)> = None;
+            for range in self.0.iter() {
+                if let Some(fit) = fits(range)
+                    && found.is_none_or(|f| fit.1 < f.1)
+                {
+                    found = Some(fit);
+                    if fit.1 - (fit.2 - fit.0) == len {
+                        break;
+                    }
+                }
+            }
+            found?
+        } else {
+            self.0.iter().find_map(fits)?
+        };
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -567,6 +588,24 @@ impl<B: Clone> Pool<B> {
 fn fullest_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_none_or(|v| v != "0"))
+}
+
+/// Whether a piece goes in the smallest free range of its block that holds
+/// it (`VICTORY_POOL_BEST_FIT=1`; off by default: the lowest one). Run 71
+/// (two hours): the texture blocks grew from 1,408 to 2,688 MB while their
+/// free bytes were 650 to 1,379 MB in some 4,000 ranges, the widest 26 MB.
+/// Cut from the lowest range, small textures split the wide ones, and a
+/// texture wider than every hole that is left makes a new block. Cut from
+/// the smallest that holds it, the wide ranges stay whole for wide textures.
+fn best_fit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_POOL_BEST_FIT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("texture pieces go in the smallest free range that holds them (VICTORY_POOL_BEST_FIT=1)");
+        }
+        on
+    })
 }
 
 /// A pool's blocks at one moment: how many there are, their bytes, the
@@ -1698,6 +1737,28 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    /// With best fit a piece goes in the smallest range that holds it, so
+    /// the wide one stays whole for a wide piece.
+    #[test]
+    fn best_fit_keeps_the_wide_range_whole() {
+        let mut r = Ranges::new(1024);
+        for _ in 0..4 {
+            r.take_with(128, 64, false);
+        }
+        // Free now: 512+512. Holes of 64 at 128 and 128 at 320.
+        r.give(128, 64);
+        r.give(320, 128);
+        assert_eq!(r.take_with(64, 64, true), Some(128), "the exact hole");
+        assert_eq!(r.take_with(100, 4, true), Some(320), "the 128 hole, not the wide range");
+        assert_eq!(r.take_with(512, 64, true), Some(512), "the wide range is still whole");
+        assert_eq!(r.take_with(28, 4, true), Some(420), "what is left of the 128 hole");
+        r.give(512, 512);
+        r.give(320, 100);
+        r.give(420, 28);
+        r.give(128, 64);
+        assert_eq!(r.take_with(64, 64, false), Some(128), "first fit takes the lowest");
     }
 
     /// A piece is cut from the fullest block with room, so that a sparse

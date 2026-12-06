@@ -78,6 +78,8 @@ mod heap_marks;
 #[cfg(windows)]
 pub mod heap_hooks;
 #[cfg(windows)]
+pub mod heapfeed;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
@@ -330,6 +332,7 @@ pub mod streamline;
 #[cfg(windows)]
 pub mod upscale_fallback;
 mod switch;
+mod sweeping;
 mod hot;
 // Also in builds with the `ab` feature alone (A/B in a release build).
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]

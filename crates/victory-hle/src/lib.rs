@@ -41,12 +41,17 @@ pub use victory_gpu::frames_begun;
 pub use victory_gpu::cpu_mirror_files;
 
 pub mod awake;
+#[cfg(windows)]
+pub mod audiomix;
 pub mod modules;
 #[cfg(windows)]
 pub mod cheatunlock;
+#[cfg(windows)]
+pub mod heap_events;
 pub mod mousehook;
 pub mod natives;
 pub mod trainer;
+pub mod clothing;
 pub mod scriptvm;
 #[cfg(windows)]
 pub mod moneycall;

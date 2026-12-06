@@ -140,10 +140,12 @@ only). State of each row:
 | World: No Traffic | may not work as named; Density is the frame-by-frame way |
 | World: Density 100/50/25/0 % | new, not yet tried in game |
 | Player: Fast Run; World: Slow Motion, Clear Area, Skip Cutscene | new, not yet tried in game |
-| Current Vehicle: Repair & Clean, Flip Upright, Boost, Invincible, More Power | new, not yet tried in game |
+| Current Vehicle: Repair & Clean, Flip Upright, Boost, Invincible, More Power | found no vehicle in run 71; they now use the game's own current-vehicle pointer, not yet tried in game |
+| Current Vehicle: Warp Into Last Vehicle | new, not yet tried in game |
+| Player: Clothing (Load Clothing List, then outfits and items by category; Take Off) | new, not yet tried in game: the list is written to `clothing.tsv` in the home folder |
 | Daylight for Tests (first row of the main page and of World: noon, sunny, clock stopped); World: Hour stepper | new, from the clock and weather natives above |
 | Player: Clean Up, Invisible, Everyone Ignores You; Current Vehicle: Stay On Bike; World: Wind: Calm, More Weather (9 weather types the scripts use, names unknown) | new, not yet tried in game |
-| Teleport to Waypoint (Teleport page, and now the main page) | not yet confirmed in game |
+| Teleport to Waypoint (main page; takes the vehicle you're in, waits up to 8 s for the ground to load, else brings you back) | not yet confirmed in game |
 | World: People, Scenario People, Traffic, Random Cars, Parked Cars (each its own slider; Density still sets all five); Clock +15 Minutes / +1 Hour; Wind: Strong; No Random Cops, No Trains, No Boats | new, not yet tried in game |
 | Player: Cannot Be Damaged, All Damage Proofs, Only You Can Hurt You, Freeze Position, No Gravity, No Collision, Unlimited Breath and Swim Time, Put Out Fire, No Sweat, Perfect Accuracy, Jump, Suicide; Full Heal, Keep Health Full, Launch Upwards | new, not yet tried in game |
 | Current Vehicle: Wash, Put Out Fire, Stop Dead, Engine On/Off, Lights, Full Beam, Interior Light, Hazards, Lock/Unlock and Open/Close/Break Off Doors, Fix Tyres, Handbrake, Burnout, Alarm, Invisible, Mark as Owned, Next Radio Station, Explode, Launch Upwards | new, not yet tried in game |
@@ -164,7 +166,10 @@ vehicle and world rows (`crates/victory-hle/src/trainer.rs`) are ported from
 [Z-ROX](https://git.gtahub.st/recklessfish/Z-ROX--mod-menu) by Zettrox
 (GPL-3.0-or-later, like this repository). Each address is checked before
 use against a hash of the bytes Z-ROX expects there, and on another build
-of the title every one of those rows turns off.
+of the title every one of those rows turns off. The clothing changer
+(`crates/victory-hle/src/clothing.rs`) and the current-vehicle pointer the
+vehicle rows use are ported from the jaxe project's trainer (GPL-3.0),
+checked the same way against the bytes it expects.
 
 ## What your card runs
 

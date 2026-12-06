@@ -2160,13 +2160,17 @@ pub(crate) struct EvictionSlot {
 /// other slots are all a draw's to make again: their slots picked by index
 /// come with the others, flagged as indexed, and are queued again
 /// once a shader reads them (`crate::sampled::evicted`).
+///
+/// `None` if another thread held a slot's lock: the look waits for no lock
+/// while it holds `SHADER_HEAPS` ([`host::HostHeap::slots_showing_now`]),
+/// and takes nothing this time.
 #[cfg(windows)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
-) -> (std::collections::HashMap<usize, Vec<EvictionSlot>>, u64, u64, Vec<usize>) {
+) -> Option<(std::collections::HashMap<usize, Vec<EvictionSlot>>, u64, u64, Vec<usize>)> {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<EvictionSlot>> = std::collections::HashMap::new();
     let mut blocked = std::collections::HashSet::new();
@@ -2182,7 +2186,7 @@ pub(crate) fn evictable_slots(
             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
                 continue;
             };
-            for (index, raw, key, ok, lately, indexed) in host.slots_showing(&set, frame, cutoff) {
+            for (index, raw, key, ok, lately, indexed) in host.slots_showing_now(&set, frame, cutoff)? {
                 if lately {
                     seen.insert(raw);
                 }
@@ -2211,12 +2215,12 @@ pub(crate) fn evictable_slots(
     by_texture.retain(|raw, _| {
         !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
     });
-    (
+    Some((
         by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect(),
         kept,
         blocked.len() as u64,
         cold,
-    )
+    ))
 }
 
 /// For slot eviction aside (`crate::resource`, `VICTORY_SLOT_EVICT_ASIDE`):

@@ -42,7 +42,8 @@ pub struct Calls {
     /// `ms` until `native_stop`.
     pub native: extern "C" fn(u64, *const u64, usize, u32),
     pub native_stop: extern "C" fn(u64),
-    /// Version 4 on: teleports the player to the active waypoint.
+    /// Version 4 on: teleports the player to the active waypoint. Unused now: the menu asks for
+    /// the trainer's waypoint action through `native`, which shows in the log. Kept for the layout.
     pub teleport_waypoint: extern "C" fn(),
 }
 
@@ -278,8 +279,6 @@ fn send(calls: &Calls, ask: menu::Ask) {
             }
         }
         menu::Ask::NativeStop(rva) if calls.version >= 3 => (calls.native_stop)(rva),
-        menu::Ask::TeleportWaypoint if calls.version >= 4 => (calls.teleport_waypoint)(),
-        menu::Ask::TeleportWaypoint => {}
         menu::Ask::Native(..) | menu::Ask::NativeStop(_) => {}
         menu::Ask::Many(asks) => {
             for a in asks {
@@ -326,7 +325,6 @@ pub unsafe extern "C" fn scorpion_menu_frame(frame: *const Frame) -> u32 {
         }
         let Some(st) = shared.0.as_mut() else { return 0 };
         st.menu.natives = calls.version >= 3;
-        st.menu.waypoint = calls.version >= 4;
         st.menu.unlocked = (calls.version >= 2).then(|| (calls.unlock_cheats)(2) == 1);
         for key in input::take() {
             let was_open = st.menu.open;

@@ -41,11 +41,7 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// cannot use up the log and hide a one-off test from `native-ask.txt`).
 static CALLED: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 const LOGGED: usize = 20;
-const IS_WAYPOINT_ACTIVE: usize = 0x44c0de0;
-const GET_WAYPOINT_COORDS: usize = 0x44be440;
-const GET_GROUND_Z: usize = 0x3e85910;
 pub(crate) const SET_ENTITY_COORDS: usize = 0x3c13760;
-const GROUND_RETRIES: u8 = 30;
 const GET_PED_NEARBY_PEDS: usize = 0x04BC_B640;
 const SET_PED_MONEY: usize = 0x04BD_A140;
 const GET_PED_MONEY: usize = 0x04BC_D440;
@@ -217,60 +213,12 @@ fn ped_cash(base: usize, player: [u64; 2]) {
     }
 }
 
-struct Waypoint { cells: [u64; 2], retries: u8 }
-static WAYPOINT: std::sync::Mutex<Option<Waypoint>> = std::sync::Mutex::new(None);
-
 pub(crate) fn vector_cells(x: f32, y: f32, z: f32) -> [u64; 2] {
     [u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32), u64::from(z.to_bits())]
 }
 
 pub(crate) fn vector_from_cells(cells: [u64; 2]) -> [f32; 3] {
     [f32::from_bits(cells[0] as u32), f32::from_bits((cells[0] >> 32) as u32), f32::from_bits(cells[1] as u32)]
-}
-
-fn teleport_waypoint(base: usize, player: [u64; 2]) {
-    let mut seq = WAYPOINT.lock().unwrap_or_else(|e| e.into_inner());
-    if seq.is_none() && victory_gpu::native_asks::take_teleport_waypoint() {
-        tracing::info!(native = format_args!("{:#x}", PREFERRED + IS_WAYPOINT_ACTIVE), "waypoint step 1: checking active waypoint");
-        // SAFETY: verified no-argument native handler in the mapped image, on its script thread.
-        let active = unsafe { call(base, IS_WAYPOINT_ACTIVE, &[]) }[0] != 0;
-        tracing::info!(active, "waypoint step 1 complete");
-        if active {
-            tracing::info!(native = format_args!("{:#x}", PREFERRED + GET_WAYPOINT_COORDS), "waypoint step 2: reading coordinates");
-            // SAFETY: verified no-argument native handler in the mapped image, on its script thread.
-            let cells = unsafe { call(base, GET_WAYPOINT_COORDS, &[]) };
-            *seq = Some(Waypoint { cells: [cells[0], cells[1]], retries: 0 });
-            tracing::info!(coords = ?vector_from_cells([cells[0], cells[1]]), "waypoint step 2 complete");
-        } else {
-            tracing::info!("waypoint teleport stopped: no active waypoint");
-        }
-    }
-    let Some(mut waypoint) = seq.take() else { return };
-    let [x, y, _] = vector_from_cells(waypoint.cells);
-    let mut ground_z = 0.0f32;
-    let mut normal = [0.0f32; 3];
-    let probe = vector_cells(x, y, 1000.0);
-    let args = [probe[0], probe[1], (&mut ground_z as *mut f32) as u64, normal.as_mut_ptr() as u64];
-    tracing::info!(native = format_args!("{:#x}", PREFERRED + GET_GROUND_Z), retry = waypoint.retries, "waypoint step 3: querying ground height");
-    // SAFETY: verified 2 vector slots and two writable output pointers expected by this native.
-    let found = unsafe { call(base, GET_GROUND_Z, &args) }[0] != 0;
-    tracing::info!(found, ground_z, normal = ?normal, "waypoint step 3 complete");
-    if !found {
-        waypoint.retries += 1;
-        if waypoint.retries <= GROUND_RETRIES {
-            *seq = Some(waypoint);
-            victory_gpu::native_asks::wake();
-        } else {
-            tracing::warn!(attempts = waypoint.retries, "waypoint teleport stopped: ground height was not found");
-        }
-        return;
-    }
-    let dest = vector_cells(x, y, ground_z + 1.0);
-    let args = [player[0], player[1], dest[0], dest[1], 0, 0, 0, 0, (-1.0f32).to_bits() as u64];
-    tracing::info!(native = format_args!("{:#x}", PREFERRED + SET_ENTITY_COORDS), coords = ?vector_from_cells(dest), "waypoint step 4: setting player coordinates");
-    // SAFETY: verified nine argument slots (entity, vector, four booleans, float).
-    unsafe { call(base, SET_ENTITY_COORDS, &args) };
-    tracing::info!("waypoint step 4 complete: player moved to waypoint");
 }
 
 fn log_this(rva: usize) -> bool {
@@ -433,7 +381,8 @@ unsafe extern "C" fn returned(_rax: u64, slot: *mut u64) {
             );
         }
     }
-    teleport_waypoint(base, player);
+    // SAFETY: the script thread between two natives; `base` the mapped image.
+    unsafe { crate::trainer::waypoint_tick(base, player) };
     ped_cash(base, player);
 }
 

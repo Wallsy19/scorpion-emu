@@ -4699,13 +4699,57 @@ impl HostHeap {
         frame: u64,
         cutoff: u64,
     ) -> Vec<(u32, usize, u64, bool, bool, bool)> {
-        self.kept
+        self.slots_showing_with(raws, frame, cutoff, true).unwrap_or_default()
+    }
+
+    /// [`HostHeap::slots_showing`] without waiting for any slot's lock:
+    /// `None` if another thread holds one. For slot eviction's look aside
+    /// (`crate::resource`, `VICTORY_SLOT_EVICT_ASIDE`), which holds
+    /// `SHADER_HEAPS` while it looks and so must not wait for another lock:
+    /// a thread holding a slot's lock that then asks for `SHADER_HEAPS`
+    /// behind a heap being made or dropped (a waiting writer holds back new
+    /// readers) would wait for the look, and the look for it. Runs 65 and 68
+    /// (2026-12-04, `VICTORY_SLOT_EVICT=1`) both stopped the submitting
+    /// thread for good or for seconds right after eviction passes.
+    pub(crate) fn slots_showing_now(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        frame: u64,
+        cutoff: u64,
+    ) -> Option<Vec<(u32, usize, u64, bool, bool, bool)>> {
+        self.slots_showing_with(raws, frame, cutoff, false)
+    }
+
+    fn slots_showing_with(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        frame: u64,
+        cutoff: u64,
+        wait: bool,
+    ) -> Option<Vec<(u32, usize, u64, bool, bool, bool)>> {
+        let mut busy = false;
+        let found = self
+            .kept
             .iter()
             .enumerate()
             .filter_map(|(i, slot)| {
+                if busy {
+                    return None;
+                }
                 let i = i as u32;
                 let (raw, key) = {
-                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let r = if wait {
+                        slot.lock().unwrap_or_else(|e| e.into_inner())
+                    } else {
+                        match slot.try_lock() {
+                            Ok(r) => r,
+                            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                busy = true;
+                                return None;
+                            }
+                        }
+                    };
                     let raw = windows::core::Interface::as_raw(r.as_ref()?) as usize;
                     if !raws.contains(&raw) {
                         return None;
@@ -4721,7 +4765,8 @@ impl HostHeap {
                 let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
                 Some((i, raw, key, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok))
             })
-            .collect()
+            .collect();
+        (!busy).then_some(found)
     }
 
     /// [`HostHeap::slots_showing`] again for one slot found there, when the
@@ -11882,6 +11927,14 @@ mod zero_alloc_tests {
         let (index, shown, key, ok, _, indexed) = found[0];
         assert_eq!((index, shown, key), (s0, raw, 0));
         assert!(!ok && !indexed, "neither made again by a draw nor picked by index: blocked");
+        // Slot eviction's look aside waits for no slot's lock: another
+        // thread holding one, it finds nothing this time.
+        let set = std::collections::HashSet::from([raw]);
+        assert_eq!(heap.slots_showing_now(&set, 0, 0).map(|f| f.len()), Some(1));
+        // (Held here: `try_lock` of a held lock fails for its holder too.)
+        let held = heap.kept[s0 as usize].lock().unwrap();
+        assert!(heap.slots_showing_now(&set, 0, 0).is_none(), "a slot whose lock is held gives up the look");
+        drop(held);
         heap.keep_ref(s0, None);
     }
 

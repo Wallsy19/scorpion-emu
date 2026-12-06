@@ -1220,6 +1220,10 @@ impl Written {
         }
         // A fence's value: the events waiting for it are set.
         crate::fence::written(at as usize, bytes);
+        // A write of ours into title memory: in the graphics heap it is
+        // stated as the title's own statements are.
+        #[cfg(windows)]
+        crate::heapfeed::written(at as usize, bytes, crate::heapfeed::Event::Layer);
     }
 }
 

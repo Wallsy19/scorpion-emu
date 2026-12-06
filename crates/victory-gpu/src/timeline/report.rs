@@ -213,6 +213,14 @@ impl Names {
         }
         parts.join(" < ")
     }
+
+    /// Module-relative addresses for comparing with a sampling profiler.
+    fn offsets(&self, stack: &[usize; DEPTH]) -> String {
+        stack.iter().take_while(|a| **a != 0).map(|&address| {
+            let (file, at, ours) = Self::module(address);
+            if ours { format!("victory.exe+{at:#x}") } else { format!("image+{at:#x} ({file})") }
+        }).collect::<Vec<_>>().join(" < ")
+    }
 }
 
 /// A part of a chain: what was done, or waited for, from when to when.
@@ -499,7 +507,7 @@ fn by_cause(parts: &[Part], label: &dyn Fn(u32) -> String) -> Vec<(String, u64)>
 }
 
 /// The summary.
-pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]], before: &Threads, after: &Threads) -> String {
+pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]], before: &Threads, after: &Threads, late_threshold: Option<u64>) -> String {
     let mut text = String::new();
     let Some((&(start, _), &(stop, _))) = trace.frames.first().zip(trace.frames.last()) else {
         return "no frames\n".into();
@@ -680,7 +688,100 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
     for (site, (sum, n)) in calls.into_iter().take(25) {
         let _ = writeln!(text, "  {:7.2} ms in {:7.1}  {site}", ms(sum) / frames, n as f64 / frames);
     }
+    if let Some(threshold) = late_threshold {
+        late_details(trace, names, stacks, &label, threshold, &mut text);
+    }
     text
+}
+
+fn doing_at(trace: &Trace, thread: u32, at: u64, names: &mut Names, stacks: &[[usize; DEPTH]]) -> String {
+    if let Some(name) = trace.spans.get(&thread).into_iter().flatten().filter_map(|&i| {
+        let e = &trace.events[i];
+        (e.t0 <= at && e.t1 >= at).then_some((e.t0, std::cmp::Reverse(e.t1), e.name))
+    }).max().map(|(_, _, name)| name) {
+        return name.to_string();
+    }
+    if let Some(w) = trace.waits.get(&thread).into_iter().flatten().find(|w| w.t0 <= at && w.t1 >= at) {
+        return trace.events[w.event].name.to_string();
+    }
+    trace.events.iter().filter(|e| e.kind == Kind::Sample && e.thread == thread)
+        .min_by_key(|e| e.t0.abs_diff(at)).filter(|e| e.t0.abs_diff(at) <= frequency() / 1000)
+        .map_or_else(|| "no recorded span, wait, or nearby sample".into(), |e| {
+            let stack = (e.stack as usize).checked_sub(1).and_then(|i| stacks.get(i))
+                .map_or_else(String::new, |s| names.site(s));
+            format!("sampled at {} {stack}", names.of(e.a as usize))
+        })
+}
+
+fn late_details(
+    trace: &Trace,
+    names: &mut Names,
+    stacks: &[[usize; DEPTH]],
+    label: &impl Fn(u32) -> String,
+    threshold: u64,
+    text: &mut String,
+) {
+    let mut late_frames = Vec::new();
+    for pair in trace.frames.windows(2) {
+        if pair[1].0.saturating_sub(pair[0].0) >= threshold {
+            late_frames.push((pair[0].0, pair[1].0, pair[1].1));
+        }
+    }
+    let _ = writeln!(text, "\nlate frames (at least {:.1} ms)", ms(threshold));
+    if late_frames.is_empty() {
+        let _ = writeln!(text, "  none in this window");
+        return;
+    }
+    for (start, stop, present_thread) in late_frames {
+        let _ = writeln!(text, "\nframe {:.2} to {:.2} ms, present on {}", ms(start), ms(stop), label(present_thread));
+        let ids: std::collections::BTreeSet<u32> = trace.events.iter()
+            .filter(|e| e.t0 < stop && e.t1 > start && matches!(e.kind, Kind::Calls | Kind::Sample | Kind::Wait)
+                && !label(e.thread).contains("\"victory-"))
+            .map(|e| e.thread).collect();
+        let _ = writeln!(text, "  waits longer than 50 ms");
+        let mut found = false;
+        for thread in &ids {
+            for w in trace.waits.get(thread).into_iter().flatten().filter(|w| w.t1 > start && w.t0 < stop && ms(w.t1 - w.t0) > 50.0) {
+                found = true;
+                let e = &trace.events[w.event];
+                let waker = trace.waker(*thread, w);
+                let woke = waker.map_or_else(|| "no recorded waker".into(), |(id, at)| {
+                    let who = label(id);
+                    let who = if who.contains("\"victory-") { who } else { id.to_string() };
+                    format!("{who} doing {}", doing_at(trace, id, at, names, stacks))
+                });
+                let observed = trace.events.iter().find(|p| p.kind == Kind::Point && p.a == w.object).map(|p| p.name);
+                let object = if w.fence == COPY_QUEUE { "the tracked card copy queue".to_string() }
+                    else if w.fence != 0 { format!("tracked card fence {:#x}", w.fence) }
+                    else if let Some(name) = observed { format!("tracked object: {name}") }
+                    else if waker.is_some() { "object observed by the wake wrapper".into() }
+                    else { "unclassified object".into() };
+                let stack = (e.stack as usize).checked_sub(1).and_then(|i| stacks.get(i))
+                    .map_or_else(|| "no stack captured".into(), |s| names.offsets(s));
+                let _ = writeln!(text, "    {} | {} object {:#x} ({object}) | {:.2} ms | woke by {woke} | {stack}",
+                    label(*thread), e.name, w.object, ms(w.t1 - w.t0));
+            }
+        }
+        if !found { let _ = writeln!(text, "    none recorded"); }
+
+        let mut calls: Vec<(u64, u64)> = trace.events.iter().filter(|e| e.kind == Kind::Calls && e.t0 < stop && e.t1 > start)
+            .map(|e| (e.t0.max(start), e.t1.min(stop))).collect();
+        calls.sort_unstable();
+        let mut gaps = Vec::new();
+        let mut at = start;
+        for (a, b) in calls {
+            if a > at { gaps.push((at, a)); }
+            at = at.max(b);
+        }
+        if at < stop { gaps.push((at, stop)); }
+        gaps.sort_by_key(|(a, b)| std::cmp::Reverse(b - a));
+        let _ = writeln!(text, "  longest gaps without a title list call");
+        for (a, b) in gaps.into_iter().take(5) {
+            let mid = a + (b - a) / 2;
+            let doing = ids.iter().map(|id| format!("{}: {}", label(*id), doing_at(trace, *id, mid, names, stacks))).collect::<Vec<_>>().join("; ");
+            let _ = writeln!(text, "    {:.2} ms at {:.2} ms: {}", ms(b - a), ms(a - start), doing);
+        }
+    }
 }
 
 fn self_waker(trace: &Trace, thread: u32, w: &Wait) -> Option<(u32, u64)> {
@@ -800,10 +901,18 @@ pub(super) fn chrome(
 
 /// Writes both files.
 pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: Vec<(u64, u64)>) {
+    write_inner(file, data, before, after, stamps, None);
+}
+
+pub(super) fn write_late(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: Vec<(u64, u64)>, threshold: u64) {
+    write_inner(file, data, before, after, stamps, Some(threshold));
+}
+
+fn write_inner(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: Vec<(u64, u64)>, late_threshold: Option<u64>) {
     let mut names = Names::new();
     let (events, lost) = (data.events.len(), data.lost);
     let trace = Trace::new(data.events, &stamps);
-    let mut text = summary(&trace, &mut names, &data.stacks, before, after);
+    let mut text = summary(&trace, &mut names, &data.stacks, before, after, late_threshold);
     if lost > 0 {
         let _ = writeln!(text, "\n{lost} events were lost: the buffer was full");
     }
@@ -1067,7 +1176,7 @@ mod tests {
         let mut json = Vec::new();
         chrome(&trace, &mut names, &data.stacks, &Threads::now(), &mut json).unwrap();
         assert!(json.starts_with(b"{\"traceEvents\""));
-        let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now());
+        let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now(), None);
         assert!(text.contains("frames in"));
     }
 }

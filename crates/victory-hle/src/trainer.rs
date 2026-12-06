@@ -5,7 +5,7 @@
 //! cutscene. They run on the title's script thread from the natives hook
 //! (`natives.rs`), asked by the menu with an RVA tagged [`ENGINE`]; the rest
 //! of the RVA is the action ([`GIVE_CASH`] ...). A second group, [`STEP_FORWARD`] to
-//! [`LAUNCH_PLAYER`], is natives only, chained here because each needs another's result
+//! [`WARP_LAST_VEHICLE`], is natives only, chained here because each needs another's result
 //! (coordinates, maximum health): see [`run_native_action`].
 //!
 //! Ported from Z-ROX (Zettrox; GPL-3.0-or-later, the licence of this
@@ -48,10 +48,9 @@
 //! `SET_ENTITY_PROOFS` is left out: it takes a bitset whose bits this build's
 //! NativeDB does not name.
 //!
-//! shortcut: the vehicle is the one the ped's in-vehicle info names, Z-ROX's
-//! first test; its second (the ped vehicle component, set a moment earlier
-//! by a seat change) is left out, so for the first frames in a seat the
-//! actions see no vehicle.
+//! The vehicle is the one the game's own Repair cheat reads ([`PLAYER_VEHICLE`]);
+//! when that site differs, the one the ped's in-vehicle info names, Z-ROX's
+//! first test (which named none in run 71 while the player drove).
 //! Noclip is not ported: Z-ROX moves the player every frame from the camera
 //! and the controls, and the asks here run at most a few times a second.
 
@@ -112,6 +111,18 @@ pub const EXPLOSION_AHEAD: usize = 22;
 pub const LAUNCH_VEHICLE: usize = 23;
 /// `[]`: throws the player upwards at [`LAUNCH_PLAYER_MS`].
 pub const LAUNCH_PLAYER: usize = 24;
+/// `[]`: moves the player (or vehicle) to the waypoint, holding it there until the ground under
+/// the waypoint has loaded ([`waypoint_tick`]).
+pub const TELEPORT_WAYPOINT: usize = 25;
+/// `[]`: seats the player in the driver's seat of the last vehicle they were in.
+pub const WARP_LAST_VEHICLE: usize = 26;
+// The clothing changer (`clothing.rs`, from the jaxe project), with sites of its own.
+/// `[]`: writes `clothing.tsv`, every outfit and item of the character played, for the menu.
+pub const CLOTHING_LIST: usize = 27;
+/// `[hash, outfit]`: puts on the item (or outfit, when `outfit` is 1) `hash`.
+pub const CLOTHING_EQUIP: usize = 28;
+/// `[hash, outfit]`: takes off the item (or outfit) `hash`.
+pub const CLOTHING_REMOVE: usize = 29;
 /// `PROOF + kind`, `[on]`: the player takes none (1) or normal (0) damage
 /// of one kind ([`BULLET`] ...).
 pub const PROOF: usize = 0x100;
@@ -148,6 +159,17 @@ const TIME_WARP_BLOCKED: usize = 0x098F_8278;
 /// The anim scene manager and the lock of its scene map (read in its update).
 const ANIM_SCENE_MANAGER: usize = 0x0A9E_CAC8;
 const ANIM_SCENE_MANAGER_LOCK: usize = 0x0800_3018;
+/// `CVehicle*` of the vehicle the player is in, null on foot: the game's own Repair cheat reads
+/// it (`mov rdi, [rip + disp]`, [`PLAYER_VEHICLE_SITE`]), and the jaxe project's trainer
+/// (GPL-3.0) reads it for its repair, flip and delete. Ped component 51's in-vehicle info, which
+/// Z-ROX reads, named no vehicle in run 71 while the player drove one ("not in a vehicle").
+const PLAYER_VEHICLE: usize = 0x0AB7_60C8;
+/// (RVA, length, FNV-1a 64) of the Repair cheat's load of [`PLAYER_VEHICLE`]. Checked apart from
+/// [`SITES`]: when it differs only the global goes unused, and the vehicle is looked for the
+/// older way.
+const PLAYER_VEHICLE_SITE: (usize, usize, u64) = (0x0301_1A91, 7, 0x7629_FBDD_583D_F8CA);
+/// [`PLAYER_VEHICLE_SITE`] matched ([`verified`]).
+static PLAYER_VEHICLE_PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // Functions.
 const ITEMDEF_FIND: usize = 0x00B1_ED80;
@@ -332,12 +354,12 @@ const SITES: [(&str, usize, usize, u64); 39] = [
     ("AnimScene_TriggerSkipById", ANIM_SCENE_SKIP, 24, 0x259A_194A_6751_00EF),
 ];
 
-fn fnv1a(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
 /// Reads `n` bytes of this process at `at`; None where unreadable.
-fn read_bytes(at: usize, n: usize) -> Option<Vec<u8>> {
+pub(crate) fn read_bytes(at: usize, n: usize) -> Option<Vec<u8>> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     let mut out = vec![0u8; n];
     let mut got = 0usize;
@@ -397,8 +419,17 @@ fn verified(base: usize, size: usize) -> Verified {
                 }
             }
         }
+        let (rva, len, want) = PLAYER_VEHICLE_SITE;
+        let pinned = rva + len <= size && read_bytes(base + rva, len).is_some_and(|b| fnv1a(&b) == want);
+        PLAYER_VEHICLE_PINNED.store(pinned, Ordering::Relaxed);
+        if !pinned {
+            tracing::warn!(
+                rva = format_args!("{rva:#x}"),
+                "trainer: the Repair cheat's load of the player's vehicle differs; vehicles are looked for through ped component 51"
+            );
+        }
         if ok.core {
-            tracing::info!(sites = SITES.len(), skip_cutscene = ok.cutscene, "trainer actions ready (Series 1.0.2.1)");
+            tracing::info!(sites = SITES.len(), skip_cutscene = ok.cutscene, vehicle_global = pinned, "trainer actions ready (Series 1.0.2.1)");
         }
         ok
     })
@@ -594,11 +625,19 @@ unsafe fn ped_component_51(base: usize, ped: usize) -> Option<usize> {
     }
 }
 
-/// The vehicle the player sits in (Z-ROX `ped_vehicle`, its first test).
+/// The vehicle the player sits in: the game's own [`PLAYER_VEHICLE`] when its site matched,
+/// else Z-ROX `ped_vehicle`'s first test.
 ///
 /// # Safety
 /// `base` is the verified image.
 unsafe fn player_vehicle(base: usize) -> Option<usize> {
+    if PLAYER_VEHICLE_PINNED.load(Ordering::Relaxed) {
+        // SAFETY: a global the matched site loads; null on foot.
+        let v = unsafe { rd::<usize>(base + PLAYER_VEHICLE) };
+        if plausible(v) {
+            return Some(v);
+        }
+    }
     // SAFETY: the verified functions; the info is the game's, read in place.
     unsafe {
         let c = ped_component_51(base, player_ped(base)?)?;
@@ -977,6 +1016,35 @@ const STOP_FIRE_IN_RANGE: usize = 0x03C1_74E0;
 const ADD_EXPLOSION: usize = 0x03C0_4930;
 /// SET_ENTITY_VELOCITY(entity, Vector3) (corroborated).
 const SET_ENTITY_VELOCITY: usize = 0x03C1_4F10;
+/// IS_WAYPOINT_ACTIVE() -> BOOL (corroborated).
+const IS_WAYPOINT_ACTIVE: usize = 0x044C_0DE0;
+/// GET_WAYPOINT_COORDS() -> Vector3.
+const GET_WAYPOINT_COORDS: usize = 0x044B_E440;
+/// GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD(Vector3, float*, Vector3*) -> BOOL (corroborated; the
+/// height is a `float *`, the normal a pointer to a two-cell vector).
+const GET_GROUND_Z_AND_NORMAL: usize = 0x03E8_5910;
+/// FREEZE_ENTITY_POSITION(entity, BOOL) (corroborated).
+const FREEZE_ENTITY_POSITION: usize = 0x03C0_8A00;
+/// REQUEST_COLLISION_AT_COORD(Vector3) (corroborated).
+const REQUEST_COLLISION_AT_COORD: usize = 0x0446_9E80;
+/// GET_PLAYERS_LAST_VEHICLE() -> Vehicle (verified-medium: the vehicle the player is in, else
+/// the one they were last in).
+const GET_PLAYERS_LAST_VEHICLE: usize = 0x0450_1530;
+/// DOES_ENTITY_EXIST(entity) -> BOOL (corroborated).
+const DOES_ENTITY_EXIST: usize = 0x03C0_7510;
+/// SET_PED_INTO_VEHICLE(ped, vehicle, int seat) (corroborated, seen seating the player in game);
+/// seat -1 is the driver's, as the scripthook-vi trainer passes it.
+const SET_PED_INTO_VEHICLE: usize = 0x04BF_8EA0;
+const DRIVER_SEAT: i32 = -1;
+/// The waypoint teleport: the height the player (or vehicle) is held at, frozen, while the ground
+/// under the waypoint loads; the height the ground is looked for down from; how often it is
+/// looked for; and how long before giving up and going back.
+const WAYPOINT_HOLD_Z: f32 = 300.0;
+const WAYPOINT_PROBE_Z: f32 = 1000.0;
+const WAYPOINT_PROBE_MS: u64 = 100;
+const WAYPOINT_GIVE_UP_MS: u64 = 8000;
+/// Metres above the ground found that the teleport puts the player.
+const WAYPOINT_ABOVE_GROUND: f32 = 1.0;
 /// Bounds and fixed values of these actions.
 const MAX_STEP: u64 = 500;
 const SLOTS: usize = 3;
@@ -1032,6 +1100,140 @@ unsafe fn set_velocity(base: usize, h: [u64; 2], v: [f32; 3]) {
     unsafe { crate::natives::call(base, SET_ENTITY_VELOCITY, &[h[0], h[1], c[0], c[1]]) };
 }
 
+/// # Safety
+/// `base` is the mapped image, `h` a live handle; the script thread.
+unsafe fn freeze(base: usize, h: [u64; 2], on: bool) {
+    // SAFETY: (entity, BOOL).
+    unsafe { crate::natives::call(base, FREEZE_ENTITY_POSITION, &[h[0], h[1], u64::from(on)]) };
+}
+
+/// A waypoint teleport under way ([`waypoint_tick`]).
+struct WaypointTrip {
+    /// What is moved: the vehicle the player was using, else the player.
+    target: [u64; 2],
+    to: [f32; 2],
+    /// Where it was, to go back to when the ground never loads.
+    from: Option<[f32; 3]>,
+    started: std::time::Instant,
+    probed: Option<std::time::Instant>,
+    probes: u32,
+}
+
+static TRIP: std::sync::Mutex<Option<WaypointTrip>> = std::sync::Mutex::new(None);
+
+/// Starts a waypoint teleport: reads the waypoint and holds the player (or the vehicle they are
+/// using) frozen above it, so the ground there loads. None without a waypoint.
+///
+/// # Safety
+/// On the title's script thread between two natives; `base` the mapped image.
+unsafe fn start_waypoint_trip(base: usize, player: [u64; 2]) -> Option<WaypointTrip> {
+    // SAFETY: the caller's promise; no-argument natives, then natives given a live handle.
+    unsafe {
+        if crate::natives::call(base, IS_WAYPOINT_ACTIVE, &[])[0] as u32 == 0 {
+            tracing::info!("trainer: no waypoint on the map to teleport to");
+            return None;
+        }
+        let r = crate::natives::call(base, GET_WAYPOINT_COORDS, &[]);
+        let [x, y, z] = crate::natives::vector_from_cells([r[0], r[1]]);
+        if !x.is_finite() || !y.is_finite() || (x == 0.0 && y == 0.0) {
+            tracing::warn!(x, y, "trainer: the waypoint's position reads as no place");
+            return None;
+        }
+        let target = using_vehicle(base, player).unwrap_or(player);
+        let from = coords(base, target);
+        freeze(base, target, true);
+        move_to(base, target, [x, y, WAYPOINT_HOLD_Z]);
+        tracing::info!(to = ?[x, y, z], ?from, in_vehicle = target != player, "trainer: waypoint teleport: holding above it while the ground loads");
+        Some(WaypointTrip { target, to: [x, y], from, started: std::time::Instant::now(), probed: None, probes: 0 })
+    }
+}
+
+/// Runs the waypoint teleport a step at a time, from the natives hook after the menu's asks: a
+/// new ask ([`TELEPORT_WAYPOINT`], or the menu's older Calls entry) starts it; then every
+/// [`WAYPOINT_PROBE_MS`] the ground under the waypoint is looked for, and once found the player
+/// (or vehicle) is let go just above it. The first version looked 30 times in a row before
+/// moving anyone, within a frame or two, so a waypoint whose ground had not loaded yet failed.
+///
+/// # Safety
+/// On the title's script thread between two natives; `base` the mapped image.
+pub(crate) unsafe fn waypoint_tick(base: usize, player: [u64; 2]) {
+    let asked = victory_gpu::native_asks::take_teleport_waypoint();
+    let mut trip = TRIP.lock().unwrap_or_else(|e| e.into_inner());
+    if asked {
+        if trip.is_some() {
+            tracing::info!("trainer: a waypoint teleport is already under way");
+        } else if player == [0, 0] {
+            tracing::warn!("trainer: no player handle for the waypoint teleport");
+        } else {
+            // SAFETY: the caller's promise.
+            *trip = unsafe { start_waypoint_trip(base, player) };
+        }
+    }
+    let Some(t) = trip.as_mut() else { return };
+    // Keeps the hook calling back until the trip ends.
+    victory_gpu::native_asks::wake();
+    let now = std::time::Instant::now();
+    if t.probed.is_some_and(|p| now.duration_since(p).as_millis() < u128::from(WAYPOINT_PROBE_MS)) {
+        return;
+    }
+    t.probed = Some(now);
+    t.probes += 1;
+    let [x, y] = t.to;
+    let probe = crate::natives::vector_cells(x, y, WAYPOINT_PROBE_Z);
+    let mut ground = 0.0f32;
+    let mut normal = [0.0f32; 4];
+    // SAFETY: the caller's promise; a vector and two writable pointers that outlive the call.
+    let found = unsafe {
+        crate::natives::call(base, GET_GROUND_Z_AND_NORMAL, &[probe[0], probe[1], (&mut ground as *mut f32) as u64, normal.as_mut_ptr() as u64])[0] as u32
+            != 0
+    };
+    let waited = now.duration_since(t.started).as_millis() as u64;
+    // SAFETY: the caller's promise; `t.target` was live when the trip started (a handle that
+    // went since resolves to nothing in these natives).
+    unsafe {
+        if found && ground.is_finite() {
+            freeze(base, t.target, false);
+            move_to(base, t.target, [x, y, ground + WAYPOINT_ABOVE_GROUND]);
+            tracing::info!(at = ?[x, y, ground + WAYPOINT_ABOVE_GROUND], probes = t.probes, waited_ms = waited, "trainer: waypoint teleport done");
+            *trip = None;
+        } else if waited >= WAYPOINT_GIVE_UP_MS {
+            freeze(base, t.target, false);
+            if let Some(from) = t.from {
+                move_to(base, t.target, from);
+            }
+            tracing::warn!(probes = t.probes, waited_ms = waited, back = ?t.from, "trainer: waypoint teleport gave up: no ground loaded under the waypoint; moved back");
+            *trip = None;
+        } else {
+            let hold = crate::natives::vector_cells(x, y, WAYPOINT_HOLD_Z);
+            crate::natives::call(base, REQUEST_COLLISION_AT_COORD, &[hold[0], hold[1]]);
+        }
+    }
+}
+
+/// Seats the player in the driver's seat of the last vehicle they were in.
+///
+/// # Safety
+/// On the title's script thread between two natives; `base` the mapped image.
+unsafe fn warp_into_last_vehicle(base: usize, player: [u64; 2]) {
+    // SAFETY: the caller's promise; handles are the player's or one a native returned non-zero.
+    unsafe {
+        if using_vehicle(base, player).is_some() {
+            tracing::info!("trainer: already in a vehicle; nothing to warp into");
+            return;
+        }
+        let r = crate::natives::call(base, GET_PLAYERS_LAST_VEHICLE, &[]);
+        let v = [r[0], r[1]];
+        if v == [0, 0] || crate::natives::call(base, DOES_ENTITY_EXIST, &[v[0], v[1]])[0] as u32 == 0 {
+            tracing::warn!("trainer: no last vehicle to warp into (none yet, or it is gone)");
+            return;
+        }
+        let from = coords(base, player);
+        crate::natives::call(base, SET_PED_INTO_VEHICLE, &[player[0], player[1], v[0], v[1], DRIVER_SEAT as u64]);
+        let now = using_vehicle(base, player);
+        tracing::info!(?from, vehicle_at = ?coords(base, v), seated = now.is_some(), "trainer: warped into the last vehicle");
+    }
+}
+
 /// Sets the player's health to the maximum: when `only_alive_and_low`, only while alive and below it.
 /// (health, max) read, or None when the maximum reads zero or less.
 ///
@@ -1052,7 +1254,7 @@ unsafe fn heal(base: usize, player: [u64; 2], only_alive_and_low: bool) -> Optio
     }
 }
 
-/// Runs one of the native actions ([`STEP_FORWARD`] to [`LAUNCH_PLAYER`]); each does nothing,
+/// Runs one of the native actions ([`STEP_FORWARD`] to [`WARP_LAST_VEHICLE`]); each does nothing,
 /// with a log line (a few only, as the menu repeats toggles), when a handle or result is zero.
 ///
 /// # Safety
@@ -1180,6 +1382,9 @@ unsafe fn run_native_action(base: usize, player: [u64; 2], id: usize, arg: u64) 
                 }
                 None => tracing::warn!("trainer: not in a vehicle to launch"),
             },
+            // Started at the end of this same hook call ([`waypoint_tick`]).
+            TELEPORT_WAYPOINT => victory_gpu::native_asks::teleport_waypoint(),
+            WARP_LAST_VEHICLE => warp_into_last_vehicle(base, player),
             _ => {
                 set_velocity(base, player, [0.0, 0.0, LAUNCH_PLAYER_MS]);
                 tracing::info!("trainer: player launched");
@@ -1195,7 +1400,7 @@ unsafe fn run_native_action(base: usize, player: [u64; 2], id: usize, arg: u64) 
 pub unsafe fn run(base: usize, size: usize, player: [u64; 2], id: usize, extra: &[u64]) {
     static LOGGED: AtomicUsize = AtomicUsize::new(0);
     let first = |n: usize| LOGGED.fetch_add(1, Ordering::Relaxed) < n;
-    if (STEP_FORWARD..=LAUNCH_PLAYER).contains(&id) {
+    if (STEP_FORWARD..=WARP_LAST_VEHICLE).contains(&id) {
         // Natives only, no Z-ROX site: the natives hook already refuses another build.
         // SAFETY: the caller's promise (the script thread, the mapped image).
         unsafe { run_native_action(base, player, id, extra.first().copied().unwrap_or(0)) };
@@ -1203,6 +1408,18 @@ pub unsafe fn run(base: usize, size: usize, player: [u64; 2], id: usize, extra: 
     }
     let ok = verified(base, size);
     if !ok.core {
+        return;
+    }
+    if (CLOTHING_LIST..=CLOTHING_REMOVE).contains(&id) {
+        let (hash, outfit) = (extra.first().copied().unwrap_or(0) as u32, extra.get(1).is_some_and(|&o| o != 0));
+        // SAFETY: the caller's promise; `clothing` checks its own sites first.
+        unsafe {
+            match id {
+                CLOTHING_LIST => crate::clothing::write_list(base, size),
+                CLOTHING_EQUIP => crate::clothing::equip(base, size, hash, outfit),
+                _ => crate::clothing::remove(base, size, hash, outfit),
+            }
+        }
         return;
     }
     if id == SKIP_CUTSCENE && !ok.cutscene {
@@ -1371,13 +1588,29 @@ mod tests {
             EXPLOSION_AHEAD,
             LAUNCH_VEHICLE,
             LAUNCH_PLAYER,
+            TELEPORT_WAYPOINT,
+            WARP_LAST_VEHICLE,
+            CLOTHING_LIST,
+            CLOTHING_EQUIP,
+            CLOTHING_REMOVE,
             PROOF + FALL,
         ];
         for (i, id) in ids.iter().enumerate() {
             assert_eq!(id & (ENGINE | (1 << 63)), 0);
             assert!(!ids[..i].contains(id), "action {id} named twice");
         }
-        const { assert!(LAUNCH_PLAYER < PROOF) };
+        const { assert!(CLOTHING_REMOVE < PROOF) };
+    }
+
+    #[test]
+    fn the_vehicle_site_loads_the_vehicle_global() {
+        // `mov rdi, [rip + disp32]`: the 7 bytes' hash, and the global the displacement reaches.
+        let bytes = [0x48, 0x8B, 0x3D, 0x30, 0x46, 0xB6, 0x07];
+        let (rva, len, want) = PLAYER_VEHICLE_SITE;
+        assert_eq!((len, fnv1a(&bytes)), (bytes.len(), want));
+        let disp = i32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]) as isize;
+        assert_eq!((rva + len).wrapping_add_signed(disp), PLAYER_VEHICLE);
+        assert!(SITES.iter().all(|s| s.1 != rva));
     }
 
     #[test]

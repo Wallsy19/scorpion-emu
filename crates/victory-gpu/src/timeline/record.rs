@@ -71,6 +71,7 @@ static SLOTS: AtomicPtr<Slot> = AtomicPtr::new(std::ptr::null_mut());
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static STACK: AtomicPtr<[usize; DEPTH]> = AtomicPtr::new(std::ptr::null_mut());
 static NEXT_STACK: AtomicUsize = AtomicUsize::new(0);
+static LATE_SAMPLING: AtomicBool = AtomicBool::new(false);
 
 /// [`ticks`] per second.
 pub(super) fn frequency() -> u64 {
@@ -378,8 +379,9 @@ fn sample() {
     #[repr(C, align(16))]
     struct Aligned(CONTEXT);
     let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
-    while on() {
+    while on() || LATE_SAMPLING.load(Ordering::Relaxed) {
         for place in &TITLES {
+            if !on() { continue; }
             let id = place.load(Ordering::Relaxed);
             if id == 0 {
                 continue;
@@ -428,6 +430,12 @@ fn sample() {
             }
             put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames));
         }
+        // The late mode records the whole drive: a sample a millisecond or so,
+        // without a core spinning.
+        if LATE_SAMPLING.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
         let until = ticks() + frequency() / 4000;
         while ticks() < until {
             std::hint::spin_loop();
@@ -461,6 +469,13 @@ struct Asked {
     /// all the same (0: never).
     stall: f64,
     started: std::time::Instant,
+    late: Option<Late>,
+}
+
+struct Late {
+    threshold: u64,
+    files: usize,
+    path: std::path::PathBuf,
 }
 
 /// `<from s>[+<from s>..],<frames>,<file>`, or a file alone.
@@ -482,22 +497,38 @@ fn asked() -> Option<&'static Asked> {
     static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
     ASKED
         .get_or_init(|| {
-            let file = std::env::var_os("VICTORY_TIMELINE").filter(|v| !v.is_empty())?;
+            let normal = std::env::var_os("VICTORY_TIMELINE").filter(|v| !v.is_empty());
+            let late = std::env::var("VICTORY_TIMELINE_LATE").ok().and_then(|v| {
+                let mut parts = v.splitn(3, ',');
+                let ms = parts.next()?.trim().parse::<u64>().ok()?;
+                let files = parts.next()?.trim().parse::<usize>().ok()?;
+                let path = std::path::PathBuf::from(parts.next()?.trim());
+                (ms > 0 && files > 0 && !path.as_os_str().is_empty()).then_some(Late {
+                    threshold: ms.saturating_mul(frequency()) / 1000,
+                    files,
+                    path,
+                })
+            });
+            if normal.is_none() && late.is_none() { return None; }
             let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<f64>().ok());
-            let text = file.to_string_lossy();
-            let (when, file) = parse(&text);
-            let (after, frames) = when.unwrap_or_else(|| {
-                (
+            let (file, after, frames) = if let Some(file) = normal {
+                let text = file.to_string_lossy();
+                let (when, file) = parse(&text);
+                let (after, frames) = when.unwrap_or_else(|| (
                     vec![number("VICTORY_TIMELINE_AT").unwrap_or(60.0)],
                     number("VICTORY_TIMELINE_FRAMES").map_or(3, |n| n as u64),
-                )
-            });
+                ));
+                (std::path::PathBuf::from(file), after, frames)
+            } else {
+                (late.as_ref().unwrap().path.clone(), vec![number("VICTORY_TIMELINE_AT").unwrap_or(60.0)], 40)
+            };
             Some(Asked {
-                file: file.into(),
+                file,
                 after,
                 frames: frames.clamp(1, 60),
                 stall: number("VICTORY_TIMELINE_STALL").unwrap_or(10.0).max(0.0),
                 started: std::time::Instant::now(),
+                late,
             })
         })
         .as_ref()
@@ -517,6 +548,13 @@ struct Stage {
     made: usize,
     writing: bool,
     before: Option<super::report::Threads>,
+    late_started: bool,
+    late_last: u64,
+    late_frames: usize,
+    late_found: bool,
+    late_files: usize,
+    late_written: Option<std::time::Instant>,
+    late_stall_written: bool,
 }
 
 static STAGE: Mutex<Stage> = Mutex::new(Stage {
@@ -526,6 +564,13 @@ static STAGE: Mutex<Stage> = Mutex::new(Stage {
     made: 0,
     writing: false,
     before: None,
+    late_started: false,
+    late_last: 0,
+    late_frames: 0,
+    late_found: false,
+    late_files: 0,
+    late_written: None,
+    late_stall_written: false,
 });
 
 /// When the last present came back ([`ticks`]).
@@ -538,6 +583,10 @@ pub(crate) fn presented() {
     };
     LAST_PRESENT.store(ticks(), Ordering::Relaxed);
     let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if asked.late.is_some() {
+        late_present(asked, stage);
+        return;
+    }
     let Some(&after) = asked.after.get(stage.made) else {
         return;
     };
@@ -574,6 +623,85 @@ pub(crate) fn presented() {
     write(asked, stage, after, "");
 }
 
+/// Records complete windows and resets the linear buffers only at a present.
+fn late_present(asked: &Asked, mut stage: std::sync::MutexGuard<'_, Stage>) {
+    let late = asked.late.as_ref().expect("late mode");
+    let now = ticks();
+    if stage.writing || stage.late_stall_written || stage.late_files >= late.files || asked.started.elapsed().as_secs_f64() < asked.after[0] {
+        return;
+    }
+    if !stage.late_started {
+        make_room();
+        crate::host::timeline_ready();
+        stage.before = Some(super::report::Threads::now());
+        stage.late_started = true;
+        LATE_SAMPLING.store(true, Ordering::Relaxed);
+        stage.late_last = now;
+        begin();
+        if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
+            tracing::warn!("the timeline is without samples of the title's threads");
+        }
+        if asked.stall > 0.0 && std::thread::Builder::new().name("victory-stall".into()).spawn(watch).is_err() {
+            tracing::warn!("a hang will not write the timeline");
+        }
+        frame();
+        return;
+    }
+    let took = now.saturating_sub(stage.late_last);
+    stage.late_found |= took >= late.threshold;
+    stage.late_last = now;
+    frame();
+    stage.late_frames += 1;
+    if stage.late_frames < LATE_FRAMES && NEXT.load(Ordering::Relaxed) < EVENTS * 85 / 100 && NEXT_STACK.load(Ordering::Relaxed) < STACKS * 85 / 100 {
+        return;
+    }
+
+    let can_write = stage.late_found
+        && stage.late_files < late.files
+        && stage.late_written.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(20));
+    if can_write {
+        let data = end();
+        let stamps = crate::host::timeline_stamps();
+        crate::host::timeline_restart();
+        let after = super::report::Threads::now();
+        stage.late_files += 1;
+        let file = late_file(&late.path, stage.late_files, "");
+        let before = stage.before.take().unwrap_or_default();
+        let threshold = late.threshold;
+        // Written on a thread of its own: the presenting thread goes on, and
+        // the next window records into the buffers `end` emptied.
+        let write = move || super::report::write_late(&file, data, &before, &after, stamps, threshold);
+        if std::thread::Builder::new().name("victory-timeline".into()).spawn(write).is_err() {
+            tracing::warn!("no thread to write the timeline");
+        }
+        stage.late_written = Some(std::time::Instant::now());
+    } else {
+        discard();
+        crate::host::timeline_restart();
+    }
+    if stage.late_files >= late.files {
+        LATE_SAMPLING.store(false, Ordering::Relaxed);
+        return;
+    }
+    stage.before = Some(super::report::Threads::now());
+    stage.late_frames = 0;
+    stage.late_found = false;
+    NEXT.store(0, Ordering::SeqCst);
+    NEXT_STACK.store(0, Ordering::SeqCst);
+    begin();
+    frame();
+}
+
+/// Frames in a window of the late mode: some forty submissions a frame, so the
+/// card's times of a whole window fit the stamps (`host::stamps`, 1,024).
+const LATE_FRAMES: usize = 24;
+
+fn late_file(path: &std::path::Path, number: usize, mark: &str) -> std::path::PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = if mark.is_empty() { "json" } else { mark };
+    path.with_file_name(format!("{stem}-late-{number}.{ext}"))
+}
+
 /// While a recording goes on: if no present comes for `VICTORY_TIMELINE_STALL`
 /// seconds, what was recorded so far is written (a hang would never write it).
 fn watch() {
@@ -584,6 +712,26 @@ fn watch() {
     loop {
         std::thread::sleep(std::time::Duration::from_millis(250));
         let stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(late) = &asked.late {
+            if !stage.late_started || stage.writing || stage.late_stall_written || stage.late_files >= late.files {
+                return;
+            }
+            let waited = ticks().saturating_sub(LAST_PRESENT.load(Ordering::Relaxed));
+            if waited < most {
+                continue;
+            }
+            tracing::warn!(seconds = asked.stall, frames = stage.late_frames, "no present: the late timeline window is written as it stands");
+            let mut stage = stage;
+            stage.writing = true;
+            stage.late_stall_written = true;
+            LATE_SAMPLING.store(false, Ordering::Relaxed);
+            let data = end();
+            let after = super::report::Threads::now();
+            let before = stage.before.take().unwrap_or_default();
+            let file = late_file(&late.path, stage.late_files + 1, "stall.json");
+            super::report::write_late(&file, data, &before, &after, crate::host::timeline_stamps(), late.threshold);
+            return;
+        }
         if !stage.began || stage.writing {
             return;
         }
@@ -691,6 +839,23 @@ pub(super) fn end() -> Data {
         stacks,
         lost: taken.saturating_sub(EVENTS),
     }
+}
+
+/// Recording ends and what was recorded is let go: a window of the late mode
+/// without a late frame. As [`end`], without copying the events out.
+pub(super) fn discard() {
+    ON.store(false, Ordering::SeqCst);
+    // Those about to write do.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let taken = NEXT.load(Ordering::SeqCst).min(EVENTS);
+    TITLES.iter().for_each(|t| t.store(0, Ordering::SeqCst));
+    let slots = SLOTS.load(Ordering::Acquire);
+    for at in 0..taken {
+        // SAFETY: within the buffer; nothing writes while recording is off.
+        unsafe { (*slots.add(at)).written.store(false, Ordering::Release) };
+    }
+    NEXT.store(0, Ordering::SeqCst);
+    NEXT_STACK.store(0, Ordering::SeqCst);
 }
 
 /// Objects threads stand at now, by a hash of theirs: releases of a lock

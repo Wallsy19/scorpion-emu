@@ -28,6 +28,8 @@ mod console_insn;
 #[cfg(windows)]
 mod crash;
 #[cfg(windows)]
+mod detour;
+#[cfg(windows)]
 pub mod descriptor_sites;
 #[cfg(windows)]
 pub mod heap_sites;
@@ -58,6 +60,8 @@ pub use crash::{
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
+#[cfg(windows)]
+pub use detour::{DetourError, detour};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]

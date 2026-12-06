@@ -21,6 +21,10 @@ pub enum Page {
     MoreWeather,
     /// One vehicle class's list, by index into the class list.
     VehicleClass(usize),
+    /// The clothing changer: loading the list, taking off, and the list's groups.
+    Clothing,
+    /// One group of `clothing.tsv` (the outfits, or one category of items), by index.
+    ClothingGroup(usize),
 }
 
 impl Page {
@@ -37,6 +41,7 @@ impl Page {
             Page::Lab => "NATIVES (TEST)",
             Page::MoreWeather => "MORE WEATHER",
             Page::VehicleClass(_) => "VEHICLES",
+            Page::Clothing | Page::ClothingGroup(_) => "CLOTHING",
         }
     }
 }
@@ -48,7 +53,6 @@ pub enum Does {
     Vehicle(String),
     /// Needs the game's own functions, not found yet.
     Soon,
-    TeleportWaypoint,
     /// victory's switch: the game's cheat codes answer as unlocked.
     UnlockCheats,
     /// The game's native at this RVA, called once with the player and these slots.
@@ -79,6 +83,10 @@ pub enum Does {
     Population(usize),
     /// A heading: not selectable.
     Heading,
+    /// Puts on an outfit (true) or item of `clothing.tsv`, by hash.
+    Wear(u32, bool),
+    /// Takes off what [`Does::Wear`] last put on.
+    TakeOff,
 }
 
 #[derive(Clone, Debug)]
@@ -216,6 +224,14 @@ const STOP_FIRES: u64 = ENGINE | 21; // [radius m], up to 500
 const EXPLOSION_AHEAD: u64 = ENGINE | 22; // [explosion type], 0 to 80
 const LAUNCH_VEHICLE: u64 = ENGINE | 23; // []
 const LAUNCH_PLAYER: u64 = ENGINE | 24; // []
+/// Moves the player (or the vehicle they're in) to the waypoint, waiting for the ground there.
+const TELEPORT_WAYPOINT: u64 = ENGINE | 25; // []
+/// Seats the player in the driver's seat of the last vehicle they were in.
+const WARP_LAST_VEHICLE: u64 = ENGINE | 26; // []
+/// The clothing changer (victory's `clothing.rs`, ported from the jaxe project's trainer).
+const CLOTHING_LIST: u64 = ENGINE | 27; // []: writes clothing.tsv
+const CLOTHING_EQUIP: u64 = ENGINE | 28; // [hash, outfit]
+const CLOTHING_REMOVE: u64 = ENGINE | 29; // [hash, outfit]
 /// The step of the teleport steps (metres).
 const STEP_M: u64 = 5;
 /// The density choices, percent, in the order Enter steps through them.
@@ -282,7 +298,6 @@ pub enum Ask {
     UnlockCheats(bool),
     Native(u64, Vec<u64>, u32),
     NativeStop(u64),
-    TeleportWaypoint,
     Many(Vec<Ask>),
 }
 
@@ -313,10 +328,49 @@ pub struct Menu {
     pub unlocked: Option<bool>,
     /// victory can call natives (Calls version 3 on).
     pub natives: bool,
-    /// victory can run the waypoint sequence (Calls version 4 on).
-    pub waypoint: bool,
     /// Natives repeating now, by RVA.
     pub repeating: Vec<u64>,
+    /// `clothing.tsv`'s rows and its groups ([`load_clothes`]).
+    clothes: Vec<Cloth>,
+    cloth_groups: Vec<String>,
+    /// What [`Does::Wear`] last put on: hash, outfit, name.
+    worn: Option<(u32, bool, String)>,
+}
+
+/// A row of `clothing.tsv`: its group (an index into the group names), name, hash, outfit.
+#[derive(Clone, Debug, PartialEq)]
+struct Cloth {
+    group: usize,
+    name: String,
+    hash: u32,
+    outfit: bool,
+}
+
+/// `clothing.tsv` from the home folder (victory writes it when Load Clothing List asks).
+fn load_clothes() -> (Vec<Cloth>, Vec<String>) {
+    home().and_then(|h| std::fs::read_to_string(h.join("clothing.tsv")).ok()).map_or_else(|| (Vec::new(), Vec::new()), |t| parse_clothes(&t))
+}
+
+/// A header, then kind (`outfit` or `item`), category, name, hash (hex). Every outfit goes in
+/// one group, Outfits; items go in their category's; groups in the order the file has them.
+fn parse_clothes(text: &str) -> (Vec<Cloth>, Vec<String>) {
+    let (mut rows, mut groups) = (Vec::new(), Vec::<String>::new());
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [kind, category, name, hash] = fields[..] else { continue };
+        let Ok(hash) = u32::from_str_radix(hash.trim(), 16) else { continue };
+        let outfit = kind == "outfit";
+        let group = if outfit { "Outfits" } else { category };
+        let group = match groups.iter().position(|g| g == group) {
+            Some(i) => i,
+            None => {
+                groups.push(group.to_owned());
+                groups.len() - 1
+            }
+        };
+        rows.push(Cloth { group, name: name.to_owned(), hash, outfit });
+    }
+    (rows, groups)
 }
 
 fn home() -> Option<PathBuf> {
@@ -496,8 +550,10 @@ impl Menu {
             vehicle_class: Vec::new(),
             unlocked: None,
             natives: false,
-            waypoint: false,
             repeating: Vec::new(),
+            clothes: Vec::new(),
+            cloth_groups: Vec::new(),
+            worn: None,
         }
     }
 
@@ -511,18 +567,23 @@ impl Menu {
         match self.page {
             Page::Main => vec![
                 row("Daylight for Tests", DAYLIGHT_NOTE, Does::Daylight),
-                row("Teleport to Waypoint", "Moves you to the active waypoint.", Does::TeleportWaypoint),
-                row("Player", "God mode, wanted level, money.", Does::Open(Page::Player)),
+                row(
+                    "Teleport to Waypoint",
+                    "Moves you, and the vehicle you're in, to the waypoint; holds you there a moment while the ground loads, and brings you back if it never does.",
+                    Does::Native(TELEPORT_WAYPOINT, vec![]),
+                ),
+                row("Player", "God mode, wanted level, money, clothing.", Does::Open(Page::Player)),
                 row("Vehicles", "Every vehicle, by class. Type letters to search them all.", Does::Open(Page::Vehicles)),
                 row("Current Vehicle", "Repair, flip, boost and protect the vehicle you're in.", Does::Open(Page::CurrentVehicle)),
                 row("Weapons", "Weapons and ammo.", Does::Open(Page::Weapons)),
                 row("World", "Time of day, weather, traffic.", Does::Open(Page::World)),
-                row("Teleport", "Go to the waypoint or a place.", Does::Open(Page::Teleport)),
+                row("Teleport", "Steps, saved positions, removing the waypoint.", Does::Open(Page::Teleport)),
                 row("Natives (test)", "Natives being tried out: watch what each does and report it.", Does::Open(Page::Lab)),
                 row("Settings", "Menu side and size.", Does::Open(Page::Settings)),
             ],
             Page::Player => vec![
                 unlock,
+                row("Clothing", "Outfits and clothing items from the game's own lists: put one on, take it off.", Does::Open(Page::Clothing)),
                 row("God Mode", "Nothing hurts you while on.", Does::NativeToggle(INVINCIBLE, vec![1], Some(vec![0]))),
                 row("Heal", "Restores health to 200.", Does::Native(SET_ENTITY_HEALTH, vec![200, 0, 0, 0, 0])),
                 row("Never Wanted", "Police ignore you and no stars, while on.", Does::NeverWanted),
@@ -670,6 +731,11 @@ impl Menu {
             }))
             .collect(),
             Page::CurrentVehicle => vec![
+                row(
+                    "Warp Into Last Vehicle",
+                    "Puts you in the driver's seat of the last vehicle you were in, wherever it is. New, not yet tried in game.",
+                    Does::Native(WARP_LAST_VEHICLE, vec![]),
+                ),
                 row("Repair & Clean", "Fixes and cleans the vehicle you're in; it shows on the next frame.", Does::Native(VEHICLE_REPAIR, vec![])),
                 row("Flip Upright", "Puts the vehicle you're in back on its wheels.", Does::Native(VEHICLE_FLIP, vec![])),
                 row("Boost", "Shoots the vehicle you're in forward at about 180 km/h.", Does::Native(VEHICLE_BOOST, vec![50])),
@@ -735,7 +801,7 @@ impl Menu {
                 row("Explode", "Blows up the vehicle you're in, you with it. New, not yet tried in game.", Does::Native(EXPLODE_VEHICLE, vec![1, 0, 0, 0])),
                 row("Launch Upwards", "Throws the vehicle you're in up into the air. New, not yet tried in game.", Does::Native(LAUNCH_VEHICLE, vec![])),
             ],
-            Page::Teleport => vec![row("To Waypoint", "Moves you to the active waypoint.", Does::TeleportWaypoint), row("To Safehouse", SOON, Does::Soon), row("Remove Waypoint", "Takes the waypoint off the map. New, not yet tried in game.", Does::Native(SET_WAYPOINT_OFF, vec![]))]
+            Page::Teleport => vec![row("To Safehouse", SOON, Does::Soon), row("Remove Waypoint", "Takes the waypoint off the map. New, not yet tried in game.", Does::Native(SET_WAYPOINT_OFF, vec![]))]
                 .into_iter()
                 .chain([
                     row("Step Forward", "Moves you 5 m the way you face, with the vehicle you're in. New, not yet tried in game.", Does::Native(STEP_FORWARD, vec![STEP_M])),
@@ -784,6 +850,42 @@ impl Menu {
                     .zip(&self.vehicle_class)
                     .filter(|(r, k)| class.is_none_or(|c| c == **k) && (q.is_empty() || r.label.to_lowercase().contains(&q)))
                     .map(|(r, _)| r.clone())
+                    .collect();
+                if found.is_empty() { vec![row("No match", "Backspace removes a letter.", Does::Heading)] } else { found }
+            }
+            Page::Clothing => {
+                let take_off = match &self.worn {
+                    Some((_, _, name)) => format!("Take Off: {name}"),
+                    None => "Take Off Last Put On".into(),
+                };
+                let mut rows = vec![
+                    row(
+                        "Load Clothing List",
+                        "Reads every outfit and item the game has for the character you play, named as the wardrobe names them, into clothing.tsv; the list shows here a moment later. Again after switching character. New, not yet tried in game.",
+                        Does::Native(CLOTHING_LIST, vec![]),
+                    ),
+                    row(&take_off, "Takes off what you last put on here. New, not yet tried in game.", Does::TakeOff),
+                ];
+                if self.cloth_groups.is_empty() {
+                    rows.push(row("No list yet", "Load Clothing List first (it needs VICTORY_HOME).", Does::Heading));
+                }
+                rows.extend(self.cloth_groups.iter().enumerate().map(|(i, g)| {
+                    let n = self.clothes.iter().filter(|c| c.group == i).count();
+                    Row { label: format!("{g} ({n})"), note: "Enter on one puts it on. Type letters to search.".into(), does: Does::Open(Page::ClothingGroup(i)) }
+                }));
+                rows
+            }
+            Page::ClothingGroup(g) => {
+                let q = self.search.to_lowercase();
+                let found: Vec<Row> = self
+                    .clothes
+                    .iter()
+                    .filter(|c| c.group == g && (q.is_empty() || c.name.to_lowercase().contains(&q)))
+                    .map(|c| Row {
+                        label: c.name.clone(),
+                        note: format!("Puts {} on ({:08X}). New, not yet tried in game.", if c.outfit { "the whole outfit" } else { "it" }, c.hash),
+                        does: Does::Wear(c.hash, c.outfit),
+                    })
                     .collect();
                 if found.is_empty() { vec![row("No match", "Backspace removes a letter.", Does::Heading)] } else { found }
             }
@@ -855,6 +957,7 @@ impl Menu {
     pub fn title(&self) -> String {
         match self.page {
             Page::VehicleClass(i) => self.classes.get(i).map_or("VEHICLES".into(), |c| c.to_uppercase()),
+            Page::ClothingGroup(i) => self.cloth_groups.get(i).map_or("CLOTHING".into(), |c| c.to_uppercase()),
             p => p.title().into(),
         }
     }
@@ -865,6 +968,7 @@ impl Menu {
             self.open = !self.open;
             if self.open {
                 (self.vehicles, self.classes, self.vehicle_class) = load_vehicles();
+                (self.clothes, self.cloth_groups) = load_clothes();
                 let rows = self.rows();
                 self.settle(&rows, 1);
             }
@@ -872,6 +976,10 @@ impl Menu {
         }
         if !self.open {
             return None;
+        }
+        if self.page == Page::Clothing {
+            // victory writes the list a moment after Load Clothing List: any key here shows it.
+            (self.clothes, self.cloth_groups) = load_clothes();
         }
         let rows = self.rows();
         match key {
@@ -919,13 +1027,22 @@ impl Menu {
                         }
                     }
                     Does::Soon => self.say("Coming soon"),
-                    Does::TeleportWaypoint => {
-                        if self.waypoint {
-                            self.say("Teleporting to waypoint");
-                            return Some(Ask::TeleportWaypoint);
+                    Does::Wear(hash, outfit) => {
+                        if !self.natives {
+                            self.say("Needs a newer victory.exe");
+                        } else {
+                            self.say(format!("Putting on: {}", r.label));
+                            self.worn = Some((hash, outfit, r.label.clone()));
+                            return Some(Ask::Native(CLOTHING_EQUIP, vec![u64::from(hash), u64::from(outfit)], 0));
                         }
-                        self.say("Needs a newer victory.exe");
                     }
+                    Does::TakeOff => match self.worn.take() {
+                        Some((hash, outfit, name)) => {
+                            self.say(format!("Taking off: {name}"));
+                            return Some(Ask::Native(CLOTHING_REMOVE, vec![u64::from(hash), u64::from(outfit)], 0));
+                        }
+                        None => self.say("Nothing put on here yet"),
+                    },
                     Does::Native(rva, extra) => {
                         if !self.natives {
                             self.say("Needs a newer victory.exe");
@@ -1059,7 +1176,7 @@ impl Menu {
                 }
             }
             Key::Back => {
-                if matches!(self.page, Page::Vehicles | Page::VehicleClass(_)) && !self.search.is_empty() {
+                if matches!(self.page, Page::Vehicles | Page::VehicleClass(_) | Page::ClothingGroup(_)) && !self.search.is_empty() {
                     self.search.pop();
                     self.at = 0;
                     let rows = self.rows();
@@ -1073,7 +1190,7 @@ impl Menu {
                 }
             }
             Key::Char(c) => {
-                if matches!(self.page, Page::Vehicles | Page::VehicleClass(_)) {
+                if matches!(self.page, Page::Vehicles | Page::VehicleClass(_) | Page::ClothingGroup(_)) {
                     self.search.push(c.to_ascii_lowercase());
                     self.at = 0;
                     let rows = self.rows();
@@ -1089,6 +1206,16 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clothing_rows_and_groups() {
+        let text = "kind\tcategory\tname\thash\noutfit\tOutfits\tBeach Day\t0000ABCD\nitem\tTops\tTee\t00001234\nitem\tShoes\tBoots\t5\nitem\tTops\tbad hash\tzz\nshort\n";
+        let (rows, groups) = parse_clothes(text);
+        assert_eq!(groups, ["Outfits", "Tops", "Shoes"]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], Cloth { group: 0, name: "Beach Day".into(), hash: 0xABCD, outfit: true });
+        assert_eq!((rows[1].group, rows[2].group, rows[2].hash), (1, 2, 5));
+    }
 
     #[test]
     fn class_names_and_order() {
