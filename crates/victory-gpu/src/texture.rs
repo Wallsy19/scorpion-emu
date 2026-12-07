@@ -893,26 +893,48 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// them, 2.1 GB, at the end of run 24). The next list that samples such a
 /// texture makes a staging buffer anew, detiles and uploads once more.
 /// Called before a submission starts, by the thread that submits.
+/// The table held by another thread: passed over until the next sweep
+/// (`crate::host::sweep_waits`).
 pub(crate) fn let_go_idle() {
-    let_go_staging(crate::host::ram_idle_ms(crate::residency::headroom()));
+    let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
+    let_go_staging_as(idle_ms, crate::host::sweep_waits());
 }
 
 /// [`let_go_idle`] with the idle time given; how many went and their bytes.
 pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
+    let_go_staging_as(idle_ms, true)
+}
+
+/// [`let_go_staging`]; `wait`: for the table if another thread holds it
+/// (else none go this time). Those let go are freed once the table is.
+fn let_go_staging_as(idle_ms: u64, wait: bool) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
+    crate::host::sweep_step("staging of textures: the table's lock and the look");
+    let mut map = if wait {
+        STAGING.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match STAGING.try_lock() {
+            Ok(map) => map,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                crate::host::SWEEP_GAVE_WAY[crate::host::GAVE_STAGING].fetch_add(1, Relaxed);
+                return (0, 0);
+            }
+        }
+    };
+    let Some(table) = map.as_mut() else {
         return (0, 0);
     };
-    if map.is_empty() {
+    if table.is_empty() {
         return (0, 0);
     }
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
     let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
+    let mut gone: Vec<Arc<Staging>> = Vec::new();
+    table.retain(|_, s| {
         let keep = Arc::strong_count(s) > 1
             || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
         if !keep {
@@ -920,9 +942,13 @@ pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
             LET_GO[1].fetch_add(s.bytes, Relaxed);
             went += 1;
             bytes += s.bytes;
+            gone.push(Arc::clone(s));
         }
         keep
     });
+    drop(map);
+    crate::host::sweep_step("staging of textures: those let go freed");
+    drop(gone);
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }

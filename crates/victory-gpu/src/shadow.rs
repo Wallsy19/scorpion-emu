@@ -5657,15 +5657,31 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle(video: Option<[u64; 4]>) {
     const IDLE_FRAMES: u64 = 4;
+    crate::host::sweep_step("windows: the exact pool's trim");
     trim_exact_pool(crate::residency::pressured());
+    crate::host::sweep_step("windows: those taken over");
     let_go_taken_over();
     let normal_idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let trim_early = ram_trim_shadows() && crate::residency::pressured();
     let idle_ms = if trim_early { (normal_idle_ms / 4).max(2_000) } else { normal_idle_ms };
+    crate::host::sweep_step("windows: the table's lock and the look");
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        // under the same lock, so none is handed out in between. Held by
+        // another thread: passed over until the next sweep
+        // (`crate::host::sweep_waits`).
+        let mut map = if crate::host::sweep_waits() {
+            LOOSE.write().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match LOOSE.try_write() {
+                Ok(map) => map,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    crate::host::SWEEP_GAVE_WAY[crate::host::GAVE_WINDOWS].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+        };
         if map.is_empty() {
             return;
         }
@@ -5685,7 +5701,9 @@ pub(crate) fn let_go_idle(video: Option<[u64; 4]>) {
             .collect();
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
+    crate::host::sweep_step("windows: late ones on the card");
     card_late_windows();
+    crate::host::sweep_step("windows: those let go");
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
@@ -5699,6 +5717,7 @@ pub(crate) fn let_go_idle(video: Option<[u64; 4]>) {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    crate::host::sweep_step("windows: those only slots show");
     let_go_shown(video, idle_ms, IDLE_FRAMES);
 }
 

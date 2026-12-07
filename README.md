@@ -37,10 +37,10 @@ not sure, don't use it. The launcher is open source too: its code is in
 [extras/scorpion-launcher](extras/scorpion-launcher), with how to build it, and
 the emulator inside is this repository.
 
-## Where it stands (2026-12-06)
+## Where it stands (2026-12-07)
 
 Boots, menus, the open world and missions are playable (on foot, driving,
-gunfights). The latest long test drove 91 minutes in the world, most of it
+gunfights). The latest long test drove 114 minutes in the world, most of it
 in the city, and ended with the window closed normally. The NVIDIA driver
 logged one error in it, which it recovered from with no gap in the frame
 times.
@@ -52,21 +52,28 @@ down:
 
 | View (draws a frame) | Real fps | Frame time |
 | --- | --- | --- |
-| Light: country, interiors (under 3,000) | ~16 | ~62 ms |
-| Mixed (3,000-4,500) | ~13 | ~78 ms |
-| Town (4,500-6,000) | ~11 | ~94 ms |
-| City (6,000-8,000) | ~9.5 | ~105 ms |
-| Dense city (over 8,000) | ~8.3 | ~119 ms |
+| Light: country, interiors (under 3,000) | ~16 | ~65 ms |
+| Mixed (3,000-4,500) | ~12.6 | ~79 ms |
+| Town (4,500-6,000) | ~11 | ~90 ms |
+| City (6,000-8,000) | ~9.6 | ~106 ms |
+| Dense city (over 8,000) | ~8.4 | ~120 ms |
 
-Over the whole drive: 11.3 real fps on average. The figures come from the
+Over the whole drive: 11.0 real fps on average. The figures come from the
 emulator's own fps lines in the play log, grouped by the draw count each
 line reports. They are one PC's results, not checked by anyone else.
 
 ### Known bugs
 
-- Long sessions: the card's memory use grows past its budget (about 6.5 GB
-  in use against 5.1 GB after half an hour, 7.2 GB after 90 minutes), and the
-  card takes 10-20% longer per frame while it is over.
+- Long sessions: the card's memory use grows past its budget (about 6.4 GB
+  in use against 5.1 GB after half an hour, 6.9-7.0 GB after an hour), and
+  the card takes 10-20% longer per frame while it is over.
+- RAM: about 24 GB committed after half an hour and 27-28 GB after 90
+  minutes on a 32 GB PC. The growth slows down, but the emulator's own small
+  allocations still add about half a gigabyte an hour.
+- A texture copy the card would refuse is left out instead of ending the
+  game; the play log says "a texture copy D3D12 would refuse is left out".
+  None were left out in the 114-minute test. If a texture looks wrong after
+  a long session, look for that line.
 - The NVIDIA driver can log errors it recovers from (event 153 of
   `nvlddmkm`) in long sessions. With objects freed after 16 submissions, the
   default on PCs with 32 GB of RAM until 2026-12-06, one test lost the card
@@ -353,6 +360,8 @@ On top of VIctory-NVIDIA (merged up to 2026-11-30), measured on the PC below.
 | **No lost card in long sessions** | Objects the emulator lets go are dropped 64 submissions after their last use on every PC (`VICTORY_BURY_LAG`); it was 16 on PCs with 32 GB of RAM or less. Command lists that have run keep the shorter delay (`VICTORY_LIST_LAG`), so memory stays near where it was. On the PC below: the card lost for good after 37 minutes at 16, a 91-minute drive with one error the driver recovered from at 64 |
 | **Faster in the city** | Barriers narrowed to the resource and subresource they guard (`VICTORY_NARROW_BARRIERS`, VIctory-NVIDIA's switch, on in play here): 10.7 real fps against 8.4 on a city drive |
 | **Card memory closer to its budget** | Small textures in 4 KiB pieces again (`VICTORY_POOL_SMALL`: 4.98 GB in use of a 5.03 GB budget instead of ~5.9), and windows the card refuses for its budget placed in its texture blocks' free ranges (`VICTORY_HOLE_BUFFERS`, this fork's: the card 60-100 ms a frame near the city instead of 269) |
+| **No game-ending texture copies** | The emulator can hold a texture without its largest levels. Copies into or out of such a texture now use the level it holds, and a copy that would not fit is left out. Before, one such copy ended the game after about an hour ("a host command list did not close") |
+| **No stalls in the memory sweep** | The once-a-second memory sweep no longer waits for locks other threads hold; it passes them over until the next sweep (`VICTORY_SWEEP_WAIT=1` waits). One sweep had held the game 2.6 s and the title's own watchdog ended it; in two drives since (71 and 114 minutes) the longest took 0.45 s. Sweeps of 250 ms and more name their slow steps in the log |
 | **Fewer long stalls** | The address-space walk every 5 s is off (`VICTORY_PROCESS_MEMORY=0`: 23 minutes with no stall over 1 s and 11.9 real fps, against stalls of 1-3.4 s and 9.8 fps), and no new texture staging buffer is made under 1.5 GB of free RAM (`VICTORY_STAGING_RAM_RESERVE_MB`) |
 | **Less lock waiting** | Binds that ask about the same heap table again skip the command list's lock (`VICTORY_HEAP_TABLES_KEPT=0` turns it off), and threads that only look at what the queues hold no longer wait behind each other (`VICTORY_RELEASE_SOON=0`). Both from the larp project |
 | **Audio off the title's threads** | DSP convolution and Opus decoding run on threads of their own (`VICTORY_DSP_ASYNC`, `VICTORY_APU_ASYNC`, on), after the ReVictory-RDNA3 fork |
@@ -481,7 +490,7 @@ Modified in November and December 2026:
 
 | Where | Change |
 | --- | --- |
-| `crates/victory-gpu` | The two reverted buffer ports, FSR 3 frame-generation grace (`streamline/fsr.rs`), the memory report by kind, optional PIX capture (`VICTORY_PIX`, F11), `VICTORY_EXACT_MERGE` (`shadow.rs`), the menu plugin loader (`host/plugin.rs`), the free delay and command-list delay (`host.rs`), windows in texture blocks' free ranges, the texture sweeps, eviction limits, residency priority, best fit and compaction (`resource.rs`, `resource/rendered.rs`, `pool.rs`, `sweeping.rs`), the heap-table lock skip (`draw.rs`), the queue looks (`queue.rs`), heap events (`heapfeed.rs`), the late-frame timeline (`timeline/`) |
+| `crates/victory-gpu` | The two reverted buffer ports, FSR 3 frame-generation grace (`streamline/fsr.rs`), the memory report by kind, optional PIX capture (`VICTORY_PIX`, F11), `VICTORY_EXACT_MERGE` (`shadow.rs`), the menu plugin loader (`host/plugin.rs`), the free delay and command-list delay (`host.rs`), windows in texture blocks' free ranges, the texture sweeps, eviction limits, residency priority, best fit and compaction (`resource.rs`, `resource/rendered.rs`, `pool.rs`, `sweeping.rs`), the heap-table lock skip (`draw.rs`), the queue looks (`queue.rs`), heap events (`heapfeed.rs`), the late-frame timeline (`timeline/`), texture copies by the level a texture holds (`list.rs`, `resource.rs`), the memory sweep's step timing and lock skips (`host.rs`, `shadow.rs`, `texture.rs`) |
 | `crates/victory-shader` | Cheaper legacy multiply and four-dword loads, the wave64 ballot loop, one descriptor handle per index, the shader census and tests |
 | `crates/victory-hle` | The audio decoder's priority (`modules/audio.rs`), audio on its own threads (`modules/dsp.rs`, `modules/apu.rs`), the mix's stream lock given back without an output (`audiomix.rs`), input (`modules/gameinput.rs`), the title's window kept in front (`modules/lifecycle.rs`), write-guard runs (`writewatch.rs`), script calls and natives (`scriptvm.rs`, `natives.rs`), the mod menu's actions (`trainer.rs`, `clothing.rs`), heap events (`heap_events.rs`), texel lookups of XOR textures refused (`modules/xg.rs`) |
 | `crates/victory-loader` | Groundwork for the script calls, the heap-event hooks (`detour.rs`), profiler phases (`profile.rs`) |

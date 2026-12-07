@@ -943,7 +943,10 @@ fn idle_reclaim() -> bool {
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
+/// Each step is timed ([`SweepTimed`]), and what another thread holds is
+/// passed over until the next sweep ([`sweep_waits`]).
 fn sweep() {
+    let _clock = SweepTimed::start("in place: the probe and census");
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
@@ -952,11 +955,13 @@ fn sweep() {
     }
     let mut reclaimed_request = false;
     if crate::draw::take_idle_reclaim_request() {
+        sweep_step("textures: idle copies, as a draw asked");
         crate::resource::let_go_idle();
         reclaimed_request = true;
     }
     // Slot eviction chosen off this thread since the last sweep: carried out
     // here, at every submission's sweep (`VICTORY_SLOT_EVICT_ASIDE`).
+    sweep_step("textures: slot eviction carried out");
     crate::resource::slot_evict_ready();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
@@ -969,12 +974,18 @@ fn sweep() {
         return;
     }
     #[cfg(feature = "diagnostics")]
-    crate::book::check();
+    {
+        sweep_step("the books' check");
+        crate::book::check();
+    }
+    sweep_step("residency: refresh");
     crate::residency::refresh();
     // (Every sweep: the send memory in use lately, which its trim keeps.)
+    sweep_step("send memory: tick");
     send::tick();
     let pressured = crate::residency::pressured();
     if pressured {
+        sweep_step("trims under pressure");
         if idle_reclaim() {
             crate::list::trim_idle(now);
         }
@@ -984,20 +995,162 @@ fn sweep() {
         send::trim();
         crate::texture::trim_spare_linear();
     }
+    sweep_step("snapshot pool and spare unordered buffers");
     crate::shadow::trim_snapshot_pool(pressured);
     uav_pool::sweep_uav_spare();
+    sweep_step("the card's memory, the pool's room, the memory line");
     let video = host().and_then(|h| h.video_memory());
     crate::residency::note_shared(video);
     crate::pool::room(video);
     memory_now(video);
+    sweep_line();
     // Every 10 s: host textures by kind, against the card's rest.
+    sweep_step("host textures by kind");
     crate::resource::rendered_line(video);
+    sweep_step("pipeline library: trim");
     crate::pipeline::trim_library();
+    sweep_step("windows: let go when idle");
     crate::shadow::let_go_idle(video);
+    sweep_step("staging of textures: let go when idle");
     crate::texture::let_go_idle();
     if !reclaimed_request {
+        sweep_step("textures: let go when idle");
         crate::resource::let_go_idle();
     }
+}
+
+/// One sweep's clock, on the thread that sweeps: the step running, each
+/// named where it begins ([`sweep_step`]), and those that took
+/// [`SWEEP_STEP_SHOWN_US`] or more. Run 80: one sweep held the submitting
+/// thread 2.6 s with the card idle, and the title's own watchdog ended the
+/// game a second later (an unsignaled cross-queue barrier); the log could
+/// only say that the time went to the sweep.
+struct SweepClock {
+    began: Instant,
+    step: &'static str,
+    step_began: Instant,
+    long: Vec<(&'static str, u64)>,
+}
+
+thread_local! {
+    static SWEEP_CLOCK: std::cell::RefCell<Option<SweepClock>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A step of a slow sweep this long or longer is named in its line.
+const SWEEP_STEP_SHOWN_US: u64 = 10_000;
+
+/// Since the start: sweeps that took [`sweep_slow_ms`] or more, and the
+/// longest sweep (microseconds).
+static SWEEP_SLOW: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `VICTORY_SWEEP_SLOW_MS`: a sweep that held the submitting thread this
+/// long is told at warn with its long steps (250; 0: never).
+fn sweep_slow_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_SWEEP_SLOW_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250))
+}
+
+/// Times the sweep on this thread from its making until it is dropped.
+struct SweepTimed;
+
+impl SweepTimed {
+    fn start(first: &'static str) -> Self {
+        let now = Instant::now();
+        SWEEP_CLOCK.with(|clock| {
+            *clock.borrow_mut() = Some(SweepClock { began: now, step: first, step_began: now, long: Vec::new() });
+        });
+        Self
+    }
+}
+
+impl Drop for SweepTimed {
+    fn drop(&mut self) {
+        sweep_step("");
+        let Some(clock) = SWEEP_CLOCK.with(|clock| clock.borrow_mut().take()) else {
+            return;
+        };
+        let us = clock.began.elapsed().as_micros() as u64;
+        SWEEP_SLOW[1].fetch_max(us, Ordering::Relaxed);
+        let slow = sweep_slow_ms();
+        if slow == 0 || us < slow * 1000 {
+            return;
+        }
+        SWEEP_SLOW[0].fetch_add(1, Ordering::Relaxed);
+        let steps = if clock.long.is_empty() {
+            "no step of 10 ms or more".to_string()
+        } else {
+            clock.long.iter().map(|(name, us)| format!("{name} {:.1} ms", *us as f64 / 1e3)).collect::<Vec<_>>().join(", ")
+        };
+        tracing::warn!(
+            "a sweep held the submitting thread {:.1} ms before a submission (VICTORY_SWEEP_SLOW_MS={slow}): {steps}",
+            us as f64 / 1e3
+        );
+        trail(|| format!("sweep: {:.1} ms: {steps}", us as f64 / 1e3));
+    }
+}
+
+/// The sweep running on this thread goes on with step `name` (no sweep
+/// running: nothing).
+pub(crate) fn sweep_step(name: &'static str) {
+    SWEEP_CLOCK.with(|clock| {
+        if let Some(clock) = clock.borrow_mut().as_mut() {
+            let now = Instant::now();
+            let us = now.duration_since(clock.step_began).as_micros() as u64;
+            if us >= SWEEP_STEP_SHOWN_US {
+                clock.long.push((clock.step, us));
+            }
+            clock.step = name;
+            clock.step_began = now;
+        }
+    });
+}
+
+/// `VICTORY_SWEEP_WAIT=1`: the sweep waits for the tables and host copies
+/// other threads hold, as before. Unset: it passes over what is held (the
+/// table of textures, a texture's host copy, the staging of textures, the
+/// windows' table) and looks again at the next sweep, a second later; a
+/// held one is in use anyway. Run 80 lost the game to a sweep that held
+/// the submitting thread 2.6 s after its memory line, in the steps that
+/// wait for those.
+pub(crate) fn sweep_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_WAIT").is_some_and(|v| v == "1"))
+}
+
+/// What the sweep passed over as another thread held it ([`sweep_waits`]),
+/// since the start, by [`GAVE_TEXTURES`], [`GAVE_COPY`], [`GAVE_STAGING`]
+/// and [`GAVE_WINDOWS`].
+pub(crate) static SWEEP_GAVE_WAY: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// The table of title textures.
+pub(crate) const GAVE_TEXTURES: usize = 0;
+/// A texture's host copy.
+pub(crate) const GAVE_COPY: usize = 1;
+/// The table of texture staging buffers.
+pub(crate) const GAVE_STAGING: usize = 2;
+/// The table of windows outside buffers.
+pub(crate) const GAVE_WINDOWS: usize = 3;
+
+/// Once a minute, at the sweep: slow sweeps and what the sweep passed over.
+fn sweep_line() {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 60_000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let gave = SWEEP_GAVE_WAY.each_ref().map(|c| c.load(Ordering::Relaxed));
+    tracing::info!(
+        "the sweep since the start: {} sweeps of {} ms and more (VICTORY_SWEEP_SLOW_MS), the longest {:.1} ms; \
+         passed over as another thread held it (VICTORY_SWEEP_WAIT=1 waits): the table of textures {} times, \
+         a texture's host copy {}, the staging of textures {}, the windows' table {}",
+        SWEEP_SLOW[0].load(Ordering::Relaxed),
+        sweep_slow_ms(),
+        SWEEP_SLOW[1].load(Ordering::Relaxed) as f64 / 1e3,
+        gave[GAVE_TEXTURES],
+        gave[GAVE_COPY],
+        gave[GAVE_STAGING],
+        gave[GAVE_WINDOWS],
+    );
 }
 
 /// Once a second at info: the process's committed memory and the card's
@@ -1177,6 +1330,33 @@ fn bury(finished: u64) {
                 "slow retirement"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod sweep_clock_tests {
+    use super::{SWEEP_CLOCK, SweepTimed, sweep_step};
+
+    fn long_steps() -> Option<Vec<&'static str>> {
+        SWEEP_CLOCK.with(|clock| clock.borrow().as_ref().map(|c| c.long.iter().map(|&(name, _)| name).collect()))
+    }
+
+    /// A sweep keeps the steps of 10 ms and more by the name they began
+    /// with, and its clock goes when it ends; outside a sweep a step is
+    /// nothing.
+    #[test]
+    fn a_sweep_names_its_long_steps() {
+        sweep_step("before");
+        assert_eq!(long_steps(), None);
+        let clock = SweepTimed::start("first");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        sweep_step("second");
+        sweep_step("third");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        sweep_step("fourth");
+        assert_eq!(long_steps(), Some(vec!["first", "third"]));
+        drop(clock);
+        assert_eq!(long_steps(), None);
     }
 }
 

@@ -1586,8 +1586,47 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             ensure_state(list, src, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-            // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
+            if crate::resource::alike(to, from) {
+                // SAFETY: an open list and live textures laid out alike.
+                unsafe { list.list.CopyResource(to, from) };
+            } else {
+                // One host copy begins at a later level than the other (held
+                // levels, or made small): a whole copy between them is one
+                // D3D12 refuses, and the list did not close (0x80070057, the
+                // game ended: run 81 after 71 minutes). Level by level where
+                // both hold it; the title's other levels are left out.
+                let (pairs, left) = crate::resource::whole_copy_pairs(dst, to, src, from);
+                // SAFETY: live textures.
+                let source_format = unsafe { from.GetDesc() }.Format.0 as u32;
+                let mut skipped = left;
+                for (a, b) in pairs {
+                    let fits = crate::resource::host_sub_extent(from, b)
+                        .is_some_and(|extent| crate::resource::region_fits(to, a, [0; 3], extent, source_format));
+                    if !fits {
+                        skipped += 1;
+                        continue;
+                    }
+                    let to_location = CopyLocation { resource: windows::core::Interface::as_raw(to).cast_const().cast(), kind: 0, footprint: crate::resource::PlacedFootprint::subresource(a) };
+                    let from_location = CopyLocation { resource: windows::core::Interface::as_raw(from).cast_const().cast(), kind: 0, footprint: crate::resource::PlacedFootprint::subresource(b) };
+                    // SAFETY: an open list; both locations in the host's
+                    // layout (asserted in `copy_texture_region`), naming
+                    // subresources of live textures, the destination's as
+                    // large as the source's.
+                    unsafe {
+                        list.list.CopyTextureRegion((&raw const to_location).cast(), 0, 0, 0, (&raw const from_location).cast(), None)
+                    };
+                }
+                if skipped != 0 {
+                    crate::resource::copy_left_out(dst, src, "whole copy, levels not held", || {
+                        // SAFETY: live textures.
+                        let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+                        format!(
+                            "{skipped} subresources of {}x{} {} levels from {}x{} {} levels",
+                            a.Width, a.Height, a.MipLevels, b.Width, b.Height, b.MipLevels
+                        )
+                    });
+                }
+            }
             // As for a region copy (`crate::resource::placed_twins`).
             for (twin, twin_levels) in crate::resource::placed_twins(dst) {
                 // A whole copy only into a twin of as many levels and a format
@@ -1719,7 +1758,33 @@ extern "system" fn copy_texture_region(
         if unlike(dst.resource, src.resource) {
             return;
         }
+        // The title's subresource in our copy, which may begin at a later
+        // level (held levels, or made small): title level L is its level
+        // L - base. With the title's index the copy went into another level,
+        // or past the copy's last one, which D3D12 refuses: the list did not
+        // close (0x80070057) and the game ended (run 81, after 71 minutes;
+        // runs on 11-26 and 12-06). A level it does not hold gets no copy.
+        let dst_sub = if dst.kind == FOOTPRINT {
+            dst.footprint.offset as u32
+        } else {
+            match crate::resource::host_sub_in(dst.resource, to, dst.footprint.offset as u32) {
+                Some(sub) => sub,
+                None => {
+                    if !crate::texture::host_wrote(dst.resource as usize) {
+                        crate::resource::want_level(dst.resource, 0);
+                    }
+                    crate::resource::copy_left_out(dst.resource, src.resource, "destination level not held", || {
+                        // SAFETY: a live texture.
+                        let d = unsafe { to.GetDesc() };
+                        format!("title subresource {} of a {}x{} copy of {} levels", dst.footprint.offset as u32, d.Width, d.Height, d.MipLevels)
+                    });
+                    return;
+                }
+            }
+        };
         let mut from = src;
+        // The host texture read and its subresource (set below).
+        let mut source = None;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
         let _upload; // keeps the source alive while this call records it
@@ -1758,6 +1823,20 @@ extern "system" fn copy_texture_region(
             let Some(texture) = crate::resource::host_resource(src.resource) else {
                 return;
             };
+            // As the destination's: the level in our copy, or none.
+            let Some(src_sub) = crate::resource::host_sub_in(src.resource, texture, src.footprint.offset as u32) else {
+                if !crate::texture::host_wrote(src.resource as usize) {
+                    crate::resource::want_level(src.resource, 0);
+                }
+                crate::resource::copy_left_out(dst.resource, src.resource, "source level not held", || {
+                    // SAFETY: a live texture.
+                    let d = unsafe { texture.GetDesc() };
+                    format!("title subresource {} of a {}x{} copy of {} levels", src.footprint.offset as u32, d.Width, d.Height, d.MipLevels)
+                });
+                return;
+            };
+            from.footprint.offset = u64::from(src_sub);
+            source = Some((texture, src_sub));
             // The same subresource of one host texture on both sides (two
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
@@ -1765,7 +1844,7 @@ extern "system" fn copy_texture_region(
             same = texture.as_raw() == to.as_raw()
                 && src.kind != FOOTPRINT
                 && dst.kind != FOOTPRINT
-                && src.footprint.offset as u32 == dst.footprint.offset as u32;
+                && src_sub == dst_sub;
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1819,7 +1898,34 @@ extern "system" fn copy_texture_region(
         // of this list (`crate::tiles`): the title's bake copies each level
         // of its result into a block-compressed texture of that kind, and
         // a copy into a level without memory is dropped.
-        crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
+        // A last guard: what the copy reaches fits our subresource. D3D12
+        // refuses a copy that does not: the list does not close and the game
+        // ends.
+        // SAFETY: the title passes no box or six coordinates in the D3D12 layout.
+        let title_box = unsafe { source_box.as_ref() };
+        let (whole, source_format) = match source {
+            // SAFETY: a live texture.
+            Some((texture, sub)) => (crate::resource::host_sub_extent(texture, sub), unsafe { texture.GetDesc() }.Format.0 as u32),
+            None => (Some(src.footprint.extent()), src.footprint.format()),
+        };
+        let extent = copy_extent(title_box, whole)
+            .and_then(|e| crate::resource::region_fits(to, dst_sub, [x, y, z], e, source_format).then_some(e).ok_or("past the destination's edge"));
+        let extent = match extent {
+            Ok(e) => e,
+            Err(why) if !same => {
+                crate::resource::copy_left_out(dst.resource, src.resource, why, || {
+                    // SAFETY: a live texture.
+                    let d = unsafe { to.GetDesc() };
+                    format!(
+                        "into subresource {dst_sub} of a {}x{} f{} copy of {} levels at {x},{y},{z}, from kind {} subresource {} f{source_format} of {whole:?}, box {title_box:?}",
+                        d.Width, d.Height, d.Format.0, d.MipLevels, src.kind, from.footprint.offset as u32
+                    )
+                });
+                return;
+            }
+            Err(_) => [0; 3],
+        };
+        crate::texture::card_writes(list, dst.resource, to, Some(dst_sub));
         crate::texture::host_written(dst.resource);
         #[cfg(feature = "diagnostics")]
         laps.lap(3);
@@ -1831,6 +1937,7 @@ extern "system" fn copy_texture_region(
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
+        to_location.footprint.offset = u64::from(dst_sub);
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
@@ -1898,6 +2005,10 @@ extern "system" fn copy_texture_region(
                 crate::resource::twin_copy_left_out(twin, twin_sub, "level not held");
                 continue;
             };
+            if !crate::resource::region_fits(other, host_sub, [x, y, z], extent, source_format) {
+                crate::resource::twin_copy_left_out(twin, twin_sub, "region does not fit");
+                continue;
+            }
             crate::texture::host_written(twin);
             crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
@@ -1927,6 +2038,25 @@ extern "system" fn copy_texture_region(
     let _ = (this, dst, x, y, z, src, source_box);
 }
 
+/// The texels a copy takes from its source: the title's box, or all of the
+/// source (`whole`: a footprint's, or a host subresource's). `Err`: no such
+/// source, an empty box, or one past the source's edge, each a copy D3D12
+/// refuses.
+#[cfg(windows)]
+fn copy_extent(source_box: Option<&[u32; 6]>, whole: Option<[u32; 3]>) -> Result<[u32; 3], &'static str> {
+    let whole = whole.ok_or("no such source subresource")?;
+    let Some(&[left, top, front, right, bottom, back]) = source_box else {
+        return Ok(whole);
+    };
+    if right <= left || bottom <= top || back <= front {
+        return Err("an empty box");
+    }
+    if right > whole[0] || bottom > whole[1] || back > whole[2] {
+        return Err("a box past the source's edge");
+    }
+    Ok([right - left, bottom - top, back - front])
+}
+
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
 /// into `list`, or says why not.
 #[cfg(windows)]
@@ -1952,16 +2082,20 @@ fn read_back(
     }
     let host = crate::host::host().ok_or("no host")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    // The title's subresource in our copy (`copy_texture_region`).
+    let sub = crate::resource::host_sub_in(src.resource, texture, src.footprint.offset as u32).ok_or("source level not held")?;
     // SAFETY: the title supplies either no box or six coordinates in the D3D12 layout.
     let extent = if let Some(&[left, top, front, right, bottom, back]) = unsafe { source_box.as_ref() } {
         if right <= left || bottom <= top || back <= front { return Ok(()); }
+        // A box past the source's edge: a copy D3D12 refuses.
+        let edge = crate::resource::host_sub_extent(texture, sub).ok_or("invalid source subresource")?;
+        if right > edge[0] || bottom > edge[1] || back > edge[2] { return Err("a box past the source's edge"); }
         [right - left, bottom - top, back - front]
     } else {
         // A null box copies the source subresource, which may be smaller than
         // the destination footprint. The device also knows the plane's extent.
         let mut layout = windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0;
-        let sub = src.footprint.offset as u32;
         // SAFETY: a live source texture and output space for one footprint.
         let desc = unsafe { texture.GetDesc() };
         unsafe { host.device.GetCopyableFootprints(&desc, sub, 1, 0, Some(&mut layout), None, None, Some(&mut total)) };
@@ -1984,6 +2118,7 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    from.footprint.offset = u64::from(sub);
     let mut to = dst;
     to.resource = buffer.resource().as_raw().cast_const().cast();
     to.footprint = footprint;
@@ -4315,6 +4450,18 @@ const _: () = assert!(object::slots(&NEWER_THIN_FUNCTIONS) >= object::console_sl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The texels a texture copy takes: its box, or all of its source; an
+    /// empty box or one past the source's edge is a copy D3D12 refuses.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_takes_its_box_or_all_of_its_source() {
+        assert_eq!(copy_extent(None, Some([128, 64, 1])), Ok([128, 64, 1]));
+        assert_eq!(copy_extent(Some(&[16, 8, 0, 48, 40, 1]), Some([128, 64, 1])), Ok([32, 32, 1]));
+        assert_eq!(copy_extent(Some(&[16, 8, 0, 16, 40, 1]), Some([128, 64, 1])), Err("an empty box"));
+        assert_eq!(copy_extent(Some(&[0, 0, 0, 256, 64, 1]), Some([128, 64, 1])), Err("a box past the source's edge"));
+        assert!(copy_extent(None, None).is_err());
+    }
 
     /// One call's unordered access barriers fold into one on every
     /// resource after a write, and go when nothing wrote; others stay in

@@ -832,6 +832,22 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    /// Width, height and depth in texels.
+    pub(crate) fn extent(&self) -> [u32; 3] {
+        [self.width, self.height, self.depth]
+    }
+
+    /// Its format, by DXGI number.
+    pub(crate) fn format(&self) -> u32 {
+        self.format
+    }
+
+    /// A copy location's subresource index, in the footprint's place (the
+    /// two share their first bytes).
+    pub(crate) fn subresource(sub: u32) -> Self {
+        Self { offset: u64::from(sub), format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 }
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block_width, block_height) = texel_block(self.format)?;
@@ -3453,6 +3469,7 @@ pub(crate) fn let_go_idle() {
         return;
     }
     // Copies replaced by ones with more levels, as any let go.
+    crate::host::sweep_step("textures: copies replaced by ones with more levels");
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
         let (gone, keep): (Vec<_>, Vec<_>) =
@@ -3507,8 +3524,27 @@ pub(crate) fn let_go_idle() {
     // For the line every 10 s ([`sweep_lines`]).
     let mut look = Look::default();
     // Before the table's lock: the pools' own (see [`compact_sparse`]).
+    crate::host::sweep_step("textures: the compaction's plan");
     let sparse = if flush == 0 { compact_plan(memory) } else { None };
-    let all = textures();
+    // A flush (F7, F8) waits for the table and the copies; the sweep passes
+    // over what another thread holds (`crate::host::sweep_waits`).
+    let waits = flush != 0 || crate::host::sweep_waits();
+    crate::host::sweep_step("textures: the table's lock");
+    let all = if waits {
+        textures()
+    } else {
+        let Some(all) = textures_now() else {
+            crate::host::SWEEP_GAVE_WAY[crate::host::GAVE_TEXTURES].fetch_add(1, Relaxed);
+            // Slot eviction keeps its frames and looks on a thread of its own.
+            if slot_evict_aside() {
+                crate::host::sweep_step("textures: slot eviction");
+                slot_evict(memory, card_rule.0, IDLE_FRAMES, flush);
+            }
+            return;
+        };
+        all
+    };
+    crate::host::sweep_step("textures: streamed-out copies");
     // First, whatever the card's use: copies of placed textures the title
     // streamed out (their first page unmapped) that nothing holds and nothing
     // asked for in `STREAMED_OUT_IDLE_MS`. The title cannot read them, and by
@@ -3543,7 +3579,16 @@ pub(crate) fn let_go_idle() {
             }
             let idle_ms = if wrote { HOST_WRITTEN_UNMAPPED_IDLE_MS } else { STREAMED_OUT_IDLE_MS };
             let gone = {
-                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let mut made = if waits {
+                    r.host.made.lock().unwrap_or_else(|e| e.into_inner())
+                } else {
+                    // Held: in use, not streamed out after all.
+                    let Some(made) = made_now(r) else {
+                        crate::host::SWEEP_GAVE_WAY[crate::host::GAVE_COPY].fetch_add(1, Relaxed);
+                        continue;
+                    };
+                    made
+                };
                 let free = made.as_ref().is_some_and(|(host, _)| {
                     crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                         && std::sync::Arc::strong_count(host) == 1
@@ -3580,6 +3625,7 @@ pub(crate) fn let_go_idle() {
         }
         FROM.store(if looked == PART { next } else { 0 }, Relaxed);
     }
+    crate::host::sweep_step("textures: the look at idle copies");
     let began = std::time::Instant::now();
     const PART: usize = 8192;
     const MAX_SWEEP_US: u128 = 4_000;
@@ -3708,8 +3754,12 @@ pub(crate) fn let_go_idle() {
             }
         }
         let gone = {
-            let mut made = if unmapped_only {
-                let Ok(made) = r.host.made.try_lock() else {
+            let mut made = if unmapped_only || !waits {
+                // Held: in use, not idle after all.
+                let Some(made) = made_now(r) else {
+                    if !unmapped_only {
+                        crate::host::SWEEP_GAVE_WAY[crate::host::GAVE_COPY].fetch_add(1, Relaxed);
+                    }
                     look.kept(Kept::Other, 0);
                     continue;
                 };
@@ -3809,6 +3859,7 @@ pub(crate) fn let_go_idle() {
         }
     }
     if let Some(sparse) = sparse {
+        crate::host::sweep_step("textures: compaction of sparse blocks");
         compact_sparse(&all, &sparse, walking);
     }
     // What the line says a look walks of.
@@ -3818,6 +3869,7 @@ pub(crate) fn let_go_idle() {
     // outside `textures()`, and `slot_evict` takes `textures()` itself (a lock
     // taken twice by one thread waits for ever).
     drop(all);
+    crate::host::sweep_step("textures: dead render targets");
     reclaim_dead_render_targets();
     if most != u64::MAX {
         SWEEP_LIMITED[0].fetch_add(1, Relaxed);
@@ -3833,6 +3885,7 @@ pub(crate) fn let_go_idle() {
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
     let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { card_rule.0 };
+    crate::host::sweep_step("textures: slot eviction");
     let (slot_went, slot_bytes) = slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush);
     if flush == FLUSH_HARD {
         let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
@@ -4626,7 +4679,7 @@ fn reclaim_dead_render_targets() {
     {
         return;
     }
-    reclaim_dead_render_targets_with(now_ms, SUPERSEDED_IDLE_MS, UNMAPPED_IDLE_MS, RT_IDLE_FRAMES);
+    reclaim_dead_render_targets_with(now_ms, SUPERSEDED_IDLE_MS, UNMAPPED_IDLE_MS, RT_IDLE_FRAMES, crate::host::sweep_waits());
 }
 
 #[cfg(windows)]
@@ -4635,6 +4688,7 @@ fn reclaim_dead_render_targets_with(
     superseded_idle_ms: u64,
     unmapped_idle_ms: u64,
     idle_frames: u64,
+    waits: bool,
 ) -> (u64, u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     // Copy `TARGETS_AT` before taking `textures()` so the two locks are never
@@ -4653,8 +4707,14 @@ fn reclaim_dead_render_targets_with(
     // (`crate::host::target_priorities`), set once `TEXTURES` is let go.
     let priorities = crate::host::residency_priority_on();
     let mut turns: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> = Vec::new();
+    // Unless it `waits`, the sweep passes over a table or a host copy another
+    // thread holds (`crate::host::sweep_waits`): five seconds later it looks
+    // again.
     {
-        let all = textures();
+        let Some(all) = (if waits { Some(textures()) } else { textures_now() }) else {
+            crate::host::SWEEP_GAVE_WAY[crate::host::GAVE_TEXTURES].fetch_add(1, Relaxed);
+            return (0, 0, 0, 0);
+        };
         for &at in all.iter() {
             // SAFETY: table lock `all` is held.
             let r = unsafe { &*(at as *const Resource) };
@@ -4674,8 +4734,13 @@ fn reclaim_dead_render_targets_with(
             }
             let lowered = r.host.lowered.load(Relaxed);
             if priorities && (idle_long || lowered != 0) {
-                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((host, _)) = made.as_ref() {
+                let made = if waits { Some(r.host.made.lock().unwrap_or_else(|e| e.into_inner())) } else { made_now(r) };
+                if made.is_none() {
+                    // Held: in use; its priority turns at a later look.
+                    crate::host::SWEEP_GAVE_WAY[crate::host::GAVE_COPY].fetch_add(1, Relaxed);
+                } else if let Some(made) = made
+                    && let Some((host, _)) = made.as_ref()
+                {
                     let raw = windows::core::Interface::as_raw(&host.texture) as usize;
                     // Lowered now: this very copy (a copy made since has its
                     // own priority again).
@@ -4700,7 +4765,16 @@ fn reclaim_dead_render_targets_with(
             }
             let min_idle_ms = if is_superseded { superseded_idle_ms } else { unmapped_idle_ms };
             let (gone, slot_raw) = {
-                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let mut made = if waits {
+                    r.host.made.lock().unwrap_or_else(|e| e.into_inner())
+                } else {
+                    // Held: in use, not dead after all.
+                    let Some(made) = made_now(r) else {
+                        crate::host::SWEEP_GAVE_WAY[crate::host::GAVE_COPY].fetch_add(1, Relaxed);
+                        continue;
+                    };
+                    made
+                };
                 let mut pinned_raw = None;
                 let idle = made.as_ref().is_some_and(|(host, twin)| {
                     let basic = crate::host::long_ago(r.host.used.load(Relaxed), min_idle_ms, idle_frames)
@@ -6692,6 +6766,164 @@ pub(crate) fn host_target<'a>(this: This, sub: u32) -> Option<(&'a windows::Win3
     (host_sub / host_levels < slices * planes
         && same_extent((r.desc.width, r.desc.height), sub % levels, (d.Width, d.Height), host_sub % host_levels))
     .then_some((texture, host_sub))
+}
+
+/// The title's levels of `desc` a slice (0, a full chain, counted).
+#[cfg(windows)]
+fn title_levels(desc: &ResourceDesc) -> u32 {
+    match desc.mip_levels {
+        0 => {
+            let depth = if desc.dimension == TEXTURE_3D { u64::from(desc.depth_or_array_size) } else { 1 };
+            64 - desc.width.max(u64::from(desc.height)).max(depth).max(1).leading_zeros()
+        }
+        n => u32::from(n),
+    }
+}
+
+/// Title subresource `sub` of title texture `this` in `texture`, a host copy
+/// of it: the host's subresource, when the copy holds that level. A copy
+/// holds the title's levels from one on (all of them, or from a later one:
+/// held levels, or made small, [`ResourceDesc::levels_from`]): the first
+/// title level as large as the copy's first, or by the count of levels when
+/// none is ([`host_subresource`]). Unlike [`host_target`] it asks the copy
+/// itself, not the book of the copy made, which may name a newer one by
+/// now. `None`: a copy into or out of that subresource is one D3D12 refuses
+/// (the list does not close, 0x80070057: run 81 lost the game to one after
+/// 71 minutes, as runs on 11-26 and 12-06 did). Whether a region fits the
+/// subresource is [`region_fits`]'s to say.
+#[cfg(windows)]
+pub(crate) fn host_sub_in(this: This, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, sub: u32) -> Option<u32> {
+    let r = resource(this);
+    let levels = title_levels(&r.desc).max(1);
+    // SAFETY: a live texture.
+    let d = unsafe { texture.GetDesc() };
+    let host_levels = u32::from(d.MipLevels).max(1);
+    let base = (0..levels)
+        .find(|&level| same_extent((r.desc.width, r.desc.height), level, (d.Width, d.Height), 0))
+        .unwrap_or_else(|| levels.saturating_sub(host_levels));
+    let slices = if d.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize).max(1)
+    };
+    let planes = crate::device::planes(d.Format.0 as u32)?;
+    let host_sub = host_subresource(sub, levels, base, host_levels)?;
+    (host_sub / host_levels < slices * planes).then_some(host_sub)
+}
+
+/// Width, height and depth of subresource `sub` of host texture `texture`,
+/// block-compressed sides in whole blocks, as D3D12 counts them for a copy
+/// (a 2x2 level of a BC7 texture takes 4x4). `None`: no such subresource.
+#[cfg(windows)]
+pub(crate) fn host_sub_extent(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, sub: u32) -> Option<[u32; 3]> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    // SAFETY: a live texture.
+    let d = unsafe { texture.GetDesc() };
+    let levels = u32::from(d.MipLevels).max(1);
+    let deep = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let slices = if deep { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
+    let planes = crate::device::planes(d.Format.0 as u32)?;
+    if sub >= levels * slices * planes {
+        return None;
+    }
+    let level = sub % levels;
+    let (_, block_width, block_height) = texel_block(d.Format.0 as u32).unwrap_or((0, 1, 1));
+    let width = (d.Width >> level).max(1).next_multiple_of(block_width);
+    let height = u64::from((d.Height >> level).max(1)).next_multiple_of(block_height);
+    let depth = if deep { (u32::from(d.DepthOrArraySize) >> level).max(1) } else { 1 };
+    Some([u32::try_from(width).ok()?, u32::try_from(height).ok()?, depth])
+}
+
+/// Width and height of one block of `format`, a host's (1 by 1 for one
+/// that is not block-compressed).
+#[cfg(windows)]
+pub(crate) fn block_of(format: u32) -> [u32; 2] {
+    texel_block(format).map_or([1, 1], |(_, w, h)| [w as u32, h as u32])
+}
+
+/// Whether a copy of `extent` texels of a source of `source_format` lands
+/// at `at` within subresource `sub` of host texture `texture`. A source of
+/// another block size copies block for texel (an uncompressed source into a
+/// block-compressed texture, as the title's bakes do): `extent` counts in
+/// the source's blocks, each a block of the destination. D3D12 refuses a
+/// copy that reaches past the subresource: the list does not close.
+#[cfg(windows)]
+pub(crate) fn region_fits(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    sub: u32,
+    at: [u32; 3],
+    extent: [u32; 3],
+    source_format: u32,
+) -> bool {
+    let Some(room) = host_sub_extent(texture, sub) else {
+        return false;
+    };
+    // SAFETY: a live texture.
+    let format = unsafe { texture.GetDesc() }.Format.0 as u32;
+    let (from, to) = (block_of(source_format), block_of(format));
+    let reach = [
+        u64::from(extent[0].div_ceil(from[0])) * u64::from(to[0]),
+        u64::from(extent[1].div_ceil(from[1])) * u64::from(to[1]),
+        u64::from(extent[2]),
+    ];
+    (0..3).all(|i| u64::from(at[i]) + reach[i] <= u64::from(room[i]))
+}
+
+/// Copies of the title's into or out of a texture left out since the start
+/// (`crate::list`): the host copy does not hold that level, or the region
+/// does not fit it ([`host_sub_in`], [`region_fits`]).
+pub(crate) static COPIES_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notes one [`COPIES_LEFT_OUT`], said for the first few.
+#[cfg(windows)]
+pub(crate) fn copy_left_out(dst: This, src: This, why: &str, what: impl FnOnce() -> String) {
+    let n = COPIES_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 32 || n.is_multiple_of(1024) {
+        tracing::warn!(
+            ?dst,
+            ?src,
+            left_out = n,
+            why,
+            what = %what(),
+            "a texture copy D3D12 would refuse is left out (a list with it would not close and the game would end)"
+        );
+    }
+}
+
+/// Whether D3D12 copies all of `from` into `to` (`CopyResource`): the same
+/// kind, size, levels and samples.
+#[cfg(windows)]
+pub(crate) fn alike(to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, from: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    // SAFETY: live resources.
+    let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+    (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.SampleDesc.Count)
+        == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.SampleDesc.Count)
+}
+
+/// A whole copy of title texture `src` into `dst` whose host copies `from`
+/// and `to` are not [`alike`] (one begins at a later level): the
+/// subresources both hold as large as the title's, as (destination, source)
+/// pairs of the host's, and how many of the title's are left out.
+#[cfg(windows)]
+pub(crate) fn whole_copy_pairs(
+    dst: This,
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    src: This,
+    from: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> (Vec<(u32, u32)>, u32) {
+    let r = resource(dst);
+    let levels = title_levels(&r.desc).max(1);
+    let slices = if r.desc.dimension == TEXTURE_3D { 1 } else { u32::from(r.desc.depth_or_array_size).max(1) };
+    // SAFETY: a live texture.
+    let planes = crate::device::planes(unsafe { to.GetDesc() }.Format.0 as u32).unwrap_or(1);
+    let (mut pairs, mut left) = (Vec::new(), 0);
+    for sub in 0..levels * slices * planes {
+        match (host_sub_in(dst, to, sub), host_sub_in(src, from, sub)) {
+            (Some(a), Some(b)) => pairs.push((a, b)),
+            _ => left += 1,
+        }
+    }
+    (pairs, left)
 }
 
 /// Copies into views placed over a texture the host copied into
@@ -9827,7 +10059,7 @@ float4 lit() : SV_Target { return 1.0; }
         resource(older_recent).host.used.store(fresh_stamp, Relaxed);
 
         let (_, superseded_count, _, freed_bytes) =
-            reclaim_dead_render_targets_with(crate::host::now_ms(), 100, UNMAPPED_IDLE_MS, 0);
+            reclaim_dead_render_targets_with(crate::host::now_ms(), 100, UNMAPPED_IDLE_MS, 0, true);
         assert!(superseded_count >= 1, "idle superseded RT should be reclaimed");
         assert!(freed_bytes > 0);
         assert!(
@@ -10109,5 +10341,79 @@ float4 lit() : SV_Target { return 1.0; }
             assert_eq!((footprint.Footprint.Width, footprint.Footprint.Height), (16, 16));
         }
         assert!(host_target(texture.0, 4).is_none(), "beyond both planes");
+    }
+
+    /// A texture copy into or out of a host copy that begins at a later
+    /// level (held levels, or made small) takes that copy's own level, or
+    /// none, and a region is measured against that level, block-compressed
+    /// sides in whole blocks. Run 81 lost the game after 71 minutes to a
+    /// copy recorded with the title's index: the list did not close
+    /// (0x80070057).
+    #[cfg(windows)]
+    #[test]
+    fn copies_take_the_levels_a_host_copy_holds() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, ID3D12Resource,
+        };
+        let host = crate::host::host().expect("D3D12 test device");
+        struct Texture(This);
+        impl Drop for Texture {
+            fn drop(&mut self) {
+                resource_release(self.0);
+            }
+        }
+
+        let null = std::ptr::null();
+        // A 1024x1024 BC7 texture of 11 levels.
+        let desc = texture(1024, 1024, 98, 11);
+        let mut out = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut out), S_OK);
+        let title = Texture(out);
+        let whole = host_resource(title.0).expect("a host copy");
+        // A copy of all its levels: the title's index.
+        assert_eq!(host_sub_in(title.0, whole, 0), Some(0));
+        assert_eq!(host_sub_in(title.0, whole, 10), Some(10));
+        assert_eq!(host_sub_in(title.0, whole, 11), None, "past the last level");
+        // One made from level 3 on: 128x128, 8 levels.
+        // SAFETY: a live texture.
+        let mut small_desc = unsafe { whole.GetDesc() };
+        (small_desc.Width, small_desc.Height, small_desc.MipLevels) = (128, 128, 8);
+        let mut small: Option<ID3D12Resource> = None;
+        // SAFETY: a texture description the device takes, and room for the texture.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &small_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut small,
+            )
+        }
+        .unwrap();
+        let small = small.unwrap();
+        assert_eq!(host_sub_in(title.0, &small, 0), None, "level 0 is not held");
+        assert_eq!(host_sub_in(title.0, &small, 2), None);
+        assert_eq!(host_sub_in(title.0, &small, 3), Some(0));
+        assert_eq!(host_sub_in(title.0, &small, 10), Some(7));
+        assert!(alike(whole, whole));
+        assert!(!alike(whole, &small));
+        // A whole copy between them: title levels 3 to 10, held by both.
+        let (pairs, left) = whole_copy_pairs(title.0, whole, title.0, &small);
+        assert_eq!((pairs.len(), left), (8, 3));
+        assert_eq!(pairs.first(), Some(&(3, 0)));
+        assert_eq!(pairs.last(), Some(&(10, 7)));
+        // Regions: the copy's first level is 128 wide; 2x2 takes a block.
+        assert_eq!(host_sub_extent(&small, 0), Some([128, 128, 1]));
+        assert_eq!(host_sub_extent(&small, 6), Some([4, 4, 1]), "2x2 in a whole block");
+        assert_eq!(host_sub_extent(&small, 8), None);
+        assert!(region_fits(&small, 0, [0; 3], [128, 128, 1], 98));
+        assert!(!region_fits(&small, 0, [0; 3], [1024, 1024, 1], 98), "the refused copy");
+        assert!(!region_fits(&small, 0, [64, 0, 0], [128, 128, 1], 98));
+        assert!(region_fits(&small, 6, [0; 3], [2, 2, 1], 98));
+        // An uncompressed source copies a texel to a block (the title's
+        // bakes): 32x32 texels of 16 bytes fill the 128x128 level, no more.
+        assert!(region_fits(&small, 0, [0; 3], [32, 32, 1], 2));
+        assert!(!region_fits(&small, 0, [0; 3], [33, 32, 1], 2));
     }
 }
