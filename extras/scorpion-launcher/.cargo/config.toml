@@ -1,0 +1,13 @@
+# The release exe carries no symbols and needs no Visual C++ runtime (it installs
+# that for the emulator). It is built for any x86-64 CPU: the repository's own
+# config asks for x86-64-v3, and the later target-cpu below wins, so the launcher
+# starts on any 64-bit PC. The path
+# prefixes keep the folders of the PC that built it out of the exe.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "target-cpu=x86-64",
+    '--remap-path-prefix=E:\dev\scorpion-nvidia\extras\scorpion-launcher=launcher',
+    '--remap-path-prefix=E:\rust\cargo=cargo',
+    '--remap-path-prefix=E:\rust\rustup=rustup',
+]

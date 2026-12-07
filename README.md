@@ -33,8 +33,9 @@ It is a **work in progress**: the settings are a first guess from one PC, and
 every report makes them better. Windows SmartScreen or an antivirus may warn
 about it (new, not code-signed, and an emulator rewrites program memory): that
 is a false positive, and the release page gives the SHA-256 to check. If you are
-not sure, don't use it. The launcher is closed source; the emulator inside is
-this repository.
+not sure, don't use it. The launcher is open source too: its code is in
+[extras/scorpion-launcher](extras/scorpion-launcher), with how to build it, and
+the emulator inside is this repository.
 
 ## Where it stands (2026-12-06)
 
@@ -487,6 +488,7 @@ Modified in November and December 2026:
 | `apps/victory` | Play defaults (among them no texture keep-free reserve, narrowed barriers, small textures, no address-space walk), the preload keyed by the translator, `VICTORY_PRELOAD_QUICK` |
 | `.cargo/config.toml` | New: x86-64-v3 for Windows builds |
 | `extras/scorpion-menu` | New: the F4 mod menu DLL |
+| `extras/scorpion-launcher` | New: the Scorpion AIO Launcher and its setup |
 | `PLAY_SCORPION.cmd` | New: starts the title with this fork's settings |
 | `README.md` | Rewritten for this fork |
 
