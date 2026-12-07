@@ -29,9 +29,9 @@ static MOD_MENU: &[u8] = include_bytes!("../emulator/scorpion-menu.dll");
 const MENU_DLL: &str = "scorpion-menu.dll";
 /// What this version brings, shown under "What's new" (open the first time it starts).
 const NEWS: [&str; 3] = [
-    "Long sessions hold up better: memory the graphics card may still use is freed later (a 91-minute city drive ran through; an earlier test lost the card at 37 minutes).",
-    "Faster and smoother in the city: narrower GPU barriers (10.7 fps against 8.4 on a city drive), small textures packed tighter, fewer 1-3 s stalls, sound on its own threads.",
-    "Mod menu (F4): clothing changer, population sliders, teleport steps and saved positions, many new player, vehicle and world rows (most not yet tried in game).",
+    "Fixed: the game could close by itself after about an hour (a texture copy the graphics card refuses). Such a copy is now left out; a 114-minute city drive ran through.",
+    "Fixed: freezes of up to a few seconds from the emulator's memory sweep, one of which ended a session. The longest since then: under half a second.",
+    "The shaders are the same as in 0.1.2: what you preloaded still serves.",
 ];
 
 /// Puts the carried emulator where it runs from (again if it changed). Returns its path.
