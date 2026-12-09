@@ -1586,7 +1586,18 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             ensure_state(list, src, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
+            let whole = |what, dst: &windows::Win32::Graphics::Direct3D12::ID3D12Resource| crate::host::crumbs::Crumb {
+                what,
+                dst: crate::host::crumbs::Shape::of(dst),
+                dst_sub: 0,
+                src: crate::host::crumbs::Shape::of(from),
+                src_sub: 0,
+                at: [0; 3],
+                extent: [0; 3],
+                format: 0,
+            };
             if crate::resource::alike(to, from) {
+                list.crumb(whole("whole copy", to));
                 // SAFETY: an open list and live textures laid out alike.
                 unsafe { list.list.CopyResource(to, from) };
             } else {
@@ -1600,12 +1611,19 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 let source_format = unsafe { from.GetDesc() }.Format.0 as u32;
                 let mut skipped = left;
                 for (a, b) in pairs {
-                    let fits = crate::resource::host_sub_extent(from, b)
-                        .is_some_and(|extent| crate::resource::region_fits(to, a, [0; 3], extent, source_format));
+                    let extent = crate::resource::host_sub_extent(from, b);
+                    let fits = extent.is_some_and(|extent| crate::resource::region_fits(to, a, [0; 3], extent, source_format));
                     if !fits {
                         skipped += 1;
                         continue;
                     }
+                    list.crumb(crate::host::crumbs::Crumb {
+                        dst_sub: a,
+                        src_sub: b,
+                        extent: extent.unwrap_or_default(),
+                        format: source_format,
+                        ..whole("whole copy, level by level", to)
+                    });
                     let to_location = CopyLocation { resource: windows::core::Interface::as_raw(to).cast_const().cast(), kind: 0, footprint: crate::resource::PlacedFootprint::subresource(a) };
                     let from_location = CopyLocation { resource: windows::core::Interface::as_raw(from).cast_const().cast(), kind: 0, footprint: crate::resource::PlacedFootprint::subresource(b) };
                     // SAFETY: an open list; both locations in the host's
@@ -1649,16 +1667,20 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 // A whole copy only between host textures laid out alike: a
                 // twin's copy that begins at a later level (held levels) is
                 // smaller, and D3D12 refuses the copy (the list does not
-                // close). Left out.
-                // SAFETY: live textures.
-                let (a, b) = unsafe { (to.GetDesc(), other.GetDesc()) };
-                if (a.Width, a.Height, a.DepthOrArraySize, a.MipLevels) != (b.Width, b.Height, b.DepthOrArraySize, b.MipLevels) {
+                // close). Left out. The twin's copy is of the source, so it
+                // is the source it must be laid out as: it was checked
+                // against the destination, which the source may not be laid
+                // out as (one begins at a later level: the copy above is
+                // then made level by level), and a whole copy of the source
+                // was recorded into a twin laid out as the destination.
+                if !crate::resource::alike(other, from) {
                     crate::resource::twin_copy_left_out(twin, u32::MAX, "whole copy, other layout");
                     continue;
                 }
                 crate::texture::host_written(twin);
                 crate::texture::host_write_listed(list, twin);
                 ensure_state(list, twin, COPY_DEST);
+                list.crumb(whole("whole copy into a placed twin", other));
                 // SAFETY: an open list; live textures laid out alike.
                 unsafe { list.list.CopyResource(other, from) };
             }
@@ -1908,8 +1930,15 @@ extern "system" fn copy_texture_region(
             Some((texture, sub)) => (crate::resource::host_sub_extent(texture, sub), unsafe { texture.GetDesc() }.Format.0 as u32),
             None => (Some(src.footprint.extent()), src.footprint.format()),
         };
+        // SAFETY: a live texture.
+        let dst_format = unsafe { to.GetDesc() }.Format.0 as u32;
         let extent = copy_extent(title_box, whole)
-            .and_then(|e| crate::resource::region_fits(to, dst_sub, [x, y, z], e, source_format).then_some(e).ok_or("past the destination's edge"));
+            .and_then(|e| crate::resource::region_fits(to, dst_sub, [x, y, z], e, source_format).then_some(e).ok_or("past the destination's edge"))
+            .and_then(|e| {
+                (source.is_none() || crate::resource::formats_copy(dst_format, source_format))
+                    .then_some(e)
+                    .ok_or("formats of two families D3D12 copies nothing between")
+            });
         let extent = match extent {
             Ok(e) => e,
             Err(why) if !same => {
@@ -1963,6 +1992,20 @@ extern "system" fn copy_texture_region(
         }
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        let source_shape = match source {
+            Some((texture, _)) => crate::host::crumbs::Shape::of(texture),
+            None => crate::host::crumbs::Shape::footprint(src.footprint.extent(), src.footprint.format()),
+        };
+        list.crumb(crate::host::crumbs::Crumb {
+            what: "copy",
+            dst: crate::host::crumbs::Shape::of(to),
+            dst_sub,
+            src: source_shape,
+            src_sub: from.footprint.offset as u32,
+            at: [x, y, z],
+            extent,
+            format: source_format,
+        });
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
@@ -2009,12 +2052,31 @@ extern "system" fn copy_texture_region(
                 crate::resource::twin_copy_left_out(twin, twin_sub, "region does not fit");
                 continue;
             }
+            // A twin of another family of compressed blocks (a BC5 view over
+            // a BC7 texture): D3D12 copies nothing between them, and the list
+            // would not close (run 91 ended so). Left out: the twin keeps
+            // what it was filled with from title memory.
+            // SAFETY: a live texture.
+            if !crate::resource::formats_copy(unsafe { other.GetDesc() }.Format.0 as u32, source_format) {
+                crate::resource::twin_copy_left_out(twin, twin_sub, "formats of two families");
+                continue;
+            }
             crate::texture::host_written(twin);
             crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
             let mut location = dst;
             location.resource = other.as_raw().cast_const().cast();
             location.footprint.offset = u64::from(host_sub);
+            list.crumb(crate::host::crumbs::Crumb {
+                what: "copy into a placed twin",
+                dst: crate::host::crumbs::Shape::of(other),
+                dst_sub: host_sub,
+                src: source_shape,
+                src_sub: from.footprint.offset as u32,
+                at: [x, y, z],
+                extent,
+                format: source_format,
+            });
             // SAFETY: as above; the twin's subresource is as large as the
             // destination's (`crate::resource::host_target`).
             unsafe {
@@ -2130,6 +2192,17 @@ fn read_back(
             src.resource, src.footprint.offset as u32, dst.resource, offset, shape.depth, shape.rows, shape.row
         )
     });
+    list.crumb(crate::host::crumbs::Crumb {
+        what: "read back",
+        dst: crate::host::crumbs::Shape::footprint(footprint.extent(), footprint.format()),
+        dst_sub: 0,
+        src: crate::host::crumbs::Shape::of(texture),
+        src_sub: sub,
+        at: [0; 3],
+        extent,
+        // SAFETY: a live texture.
+        format: unsafe { texture.GetDesc() }.Format.0 as u32,
+    });
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
@@ -2172,9 +2245,10 @@ extern "system" fn resolve(
             crate::resource::host_resource(src),
         )
     {
+        use crate::host::crumbs::{Crumb, Shape};
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
+            D3D12_BOX, D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
         };
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         use windows::core::Interface;
@@ -2183,48 +2257,189 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        // The title's subresources in our copies, which may begin at a
+        // later level (held levels, or made small), as for a copy
+        // (`copy_texture_region`). With the title's indices the resolve
+        // went into another level or past the copy's last, and was not
+        // checked to be one D3D12 allows at all: a list with one it refuses
+        // does not close (0x80070057) and the game ends (run 84, after 81
+        // minutes, with no copy left out before it).
+        let (to_sub, from_sub) = (
+            crate::resource::host_sub_in(dst, to, dst_sub),
+            crate::resource::host_sub_in(src, from, src_sub),
+        );
+        let (a, b) = (Shape::of(to), Shape::of(from));
+        let left_out = |why: &str| {
+            crate::resource::copy_left_out(dst, src, why, || {
+                format!("a resolve of title subresource {src_sub} of {b} into {dst_sub} of {a}, format {format}")
+            })
+        };
+        let (Some(to_sub), Some(from_sub)) = (to_sub, from_sub) else {
+            for (resource, held) in [(dst, to_sub), (src, from_sub)] {
+                if held.is_none() && !crate::texture::host_wrote(resource as usize) {
+                    crate::resource::want_level(resource, 0);
+                }
+            }
+            left_out("resolve, level not held");
+            return;
+        };
+        let (Some(room), Some(whole)) = (
+            crate::resource::host_sub_extent(to, to_sub),
+            crate::resource::host_sub_extent(from, from_sub),
+        ) else {
+            left_out("resolve, no such subresource");
+            return;
+        };
+        if to.as_raw() == from.as_raw() && to_sub == from_sub {
+            SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let asked = if crate::resource::stands_in(dst) { a.format } else { crate::resource::pc_format(format) };
+        let how = resolve_as((a.format, a.samples), (b.format, b.samples), asked, resolvable);
+        if let ResolveAs::LeftOut(why) = how {
+            left_out(why);
+            return;
+        }
+        // The console clips a larger source to the destination.
+        let extent = [room[0].min(whole[0]), room[1].min(whole[1]), room[2].min(whole[2])];
         // Depth textures shaders also write: what they wrote, first.
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
         // As for a copy (`crate::tiles`).
-        crate::texture::card_writes(list, dst, to, Some(dst_sub));
-        ensure_state(list, dst, RESOLVE_DEST);
-        ensure_state(list, src, RESOLVE_SOURCE);
+        crate::texture::card_writes(list, dst, to, Some(to_sub));
+        let (into, out_of) = if how == ResolveAs::Copy { (COPY_DEST, COPY_SOURCE) } else { (RESOLVE_DEST, RESOLVE_SOURCE) };
+        ensure_state(list, dst, into);
+        ensure_state(list, src, out_of);
         crate::texture::host_written(dst);
         crate::texture::host_write_listed(list, dst);
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list and live textures; the region is inside both.
-        unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
-                // The console clips a larger source to the destination.
-                let rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
-                };
-                list1.ResolveSubresourceRegion(
-                    to,
-                    dst_sub,
-                    0,
-                    0,
-                    from,
-                    src_sub,
-                    Some(&rect),
-                    format,
-                    D3D12_RESOLVE_MODE_AVERAGE,
-                );
+        list.note_op(|| format!("resolve {src:?} to {dst:?} format {format} as {how:?}"));
+        list.crumb(Crumb {
+            what: if how == ResolveAs::Copy { "resolve, as a copy" } else { "resolve" },
+            dst: a,
+            dst_sub: to_sub,
+            src: b,
+            src_sub: from_sub,
+            at: [0; 3],
+            extent,
+            format: match how {
+                ResolveAs::Resolve(f) => f,
+                _ => b.format,
+            },
+        });
+        match how {
+            ResolveAs::Resolve(format) if room == whole => {
+                // SAFETY: an open list and live textures; subresources of
+                // one size, formats D3D12 resolves (`resolve_as`).
+                unsafe { list.list.ResolveSubresource(to, to_sub, from, from_sub, DXGI_FORMAT(format as i32)) };
             }
+            ResolveAs::Resolve(format) => {
+                if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+                    let rect = RECT { left: 0, top: 0, right: extent[0] as i32, bottom: extent[1] as i32 };
+                    // SAFETY: as above; the rectangle is inside both.
+                    unsafe {
+                        list1.ResolveSubresourceRegion(
+                            to,
+                            to_sub,
+                            0,
+                            0,
+                            from,
+                            from_sub,
+                            Some(&rect),
+                            DXGI_FORMAT(format as i32),
+                            D3D12_RESOLVE_MODE_AVERAGE,
+                        )
+                    };
+                }
+            }
+            ResolveAs::Copy => {
+                let to_location = CopyLocation { resource: to.as_raw().cast_const().cast(), kind: 0, footprint: crate::resource::PlacedFootprint::subresource(to_sub) };
+                let from_location = CopyLocation { resource: from.as_raw().cast_const().cast(), kind: 0, footprint: crate::resource::PlacedFootprint::subresource(from_sub) };
+                let region = D3D12_BOX { left: 0, top: 0, front: 0, right: extent[0], bottom: extent[1], back: extent[2] };
+                // SAFETY: an open list; both locations in the host's layout
+                // (asserted in `copy_texture_region`), naming subresources
+                // of live textures of one format family; the box is inside
+                // both.
+                unsafe {
+                    list.list.CopyTextureRegion((&raw const to_location).cast(), 0, 0, 0, (&raw const from_location).cast(), Some(&region))
+                };
+            }
+            ResolveAs::LeftOut(_) => {}
         }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
+}
+
+/// How a title resolve is recorded on the host ([`resolve_as`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum ResolveAs {
+    /// A resolve in this format.
+    Resolve(u32),
+    /// A copy: the source's host copy has one sample, and D3D12 resolves
+    /// only a multisampled one (resolving one sample is a copy).
+    Copy,
+    /// Left out: D3D12 refuses it, and a list with it would not close.
+    LeftOut(&'static str),
+}
+
+/// What D3D12 allows of a resolve from a host texture of (format, samples)
+/// `src` into one of `dst`: a single-sampled destination; formats of one
+/// family; each typed side's own format, else one of the family the card
+/// resolves (`resolvable`). Tried in turn: `asked` (the title's, or the
+/// stand-in's), the destination's, the source's.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_as(dst: (u32, u32), src: (u32, u32), asked: u32, resolvable: impl Fn(u32) -> bool) -> ResolveAs {
+    use crate::resource::family;
+    let ((dst_format, dst_samples), (src_format, src_samples)) = (dst, src);
+    if dst_samples > 1 {
+        return ResolveAs::LeftOut("resolve into a multisampled texture");
+    }
+    if family(dst_format) != family(src_format) {
+        return ResolveAs::LeftOut("resolve between formats of two families");
+    }
+    if src_samples <= 1 {
+        return ResolveAs::Copy;
+    }
+    // The first of a family is its typeless format, and every family has
+    // more than one.
+    let typeless = |f: u32| family(f) == f && family(f + 1) == f;
+    [asked, dst_format, src_format]
+        .into_iter()
+        .find(|&f| {
+            family(f) == family(dst_format)
+                && !typeless(f)
+                && (typeless(dst_format) || f == dst_format)
+                && (typeless(src_format) || f == src_format)
+                && resolvable(f)
+        })
+        .map_or(ResolveAs::LeftOut("resolve in no format the card resolves both in"), ResolveAs::Resolve)
+}
+
+/// Whether the host card resolves multisampled textures of `format`
+/// (asked once for each).
+#[cfg(windows)]
+fn resolvable(format: u32) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    const MULTISAMPLE_RESOLVE: u32 = 0x4_0000;
+    // 0 not asked yet, 1 no, 2 yes.
+    static KNOWN: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+    let Some(known) = KNOWN.get(format as usize) else {
+        return false;
+    };
+    match known.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let Some(answer) = crate::device::host_format_support(format) else {
+                return false;
+            };
+            let yes = answer.is_some_and(|(one, _)| one & MULTISAMPLE_RESOLVE != 0);
+            known.store(if yes { 2 } else { 1 }, Relaxed);
+            yes
+        }
+    }
 }
 
 #[repr(C)]
@@ -4450,6 +4665,29 @@ const _: () = assert!(object::slots(&NEWER_THIN_FUNCTIONS) >= object::console_sl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A resolve D3D12 refuses is left out or made a copy, never recorded:
+    /// a list with it does not close and the game ends (run 84).
+    #[test]
+    fn resolves_only_what_the_host_allows() {
+        // R8G8B8A8: typeless 27, UNORM 28, UNORM_SRGB 29; R32_UINT 42.
+        let all = |_: u32| true;
+        assert_eq!(resolve_as((28, 1), (28, 4), 28, all), ResolveAs::Resolve(28));
+        // Typed sides each take their own format, whatever was asked.
+        assert_eq!(resolve_as((28, 1), (28, 4), 29, all), ResolveAs::Resolve(28));
+        assert_eq!(resolve_as((27, 1), (29, 4), 28, all), ResolveAs::Resolve(29));
+        // Both typeless: the asked format of the family.
+        assert_eq!(resolve_as((27, 1), (27, 4), 29, all), ResolveAs::Resolve(29));
+        assert_eq!(resolve_as((27, 1), (27, 4), 27, all), ResolveAs::LeftOut("resolve in no format the card resolves both in"));
+        // Two typed formats of one family that differ.
+        assert!(matches!(resolve_as((28, 1), (29, 4), 28, all), ResolveAs::LeftOut(_)));
+        // One the card does not resolve (integers).
+        assert!(matches!(resolve_as((42, 1), (42, 4), 42, |f| f != 42), ResolveAs::LeftOut(_)));
+        assert!(matches!(resolve_as((28, 4), (28, 4), 28, all), ResolveAs::LeftOut(_)), "a multisampled destination");
+        assert!(matches!(resolve_as((28, 1), (42, 4), 28, all), ResolveAs::LeftOut(_)), "another family");
+        // A single-sampled source is copied.
+        assert_eq!(resolve_as((28, 1), (29, 1), 28, all), ResolveAs::Copy);
+    }
 
     /// The texels a texture copy takes: its box, or all of its source; an
     /// empty box or one past the source's edge is a copy D3D12 refuses.

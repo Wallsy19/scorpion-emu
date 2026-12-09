@@ -13,6 +13,8 @@ pub mod apu;
 pub mod audio;
 pub mod bink;
 pub mod d3d12x;
+#[cfg(windows)]
+pub mod dbghelp;
 pub mod display;
 pub mod dsp;
 #[cfg(windows)]
@@ -85,6 +87,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.push(net::module());
     all.push(rpcrt4::module());
+    #[cfg(windows)]
+    all.push(dbghelp::module());
     #[cfg(windows)]
     all.push(xmem::module());
     #[cfg(windows)]

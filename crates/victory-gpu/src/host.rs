@@ -2733,6 +2733,9 @@ pub(crate) struct HostList {
     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
     /// last, open until the next one is bound or the list closes.
     pipeline_meter: AtomicU32,
+    /// The title's last texture copies and resolves since the last reset,
+    /// for the report of a list that does not close ([`crumbs`]).
+    crumbs: Mutex<crumbs::Crumbs>,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -7777,6 +7780,7 @@ pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
 mod card_steps;
+pub(crate) mod crumbs;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
 #[cfg(feature = "diagnostics")]
@@ -8331,6 +8335,7 @@ impl Host {
                 _alive: Counted::new(),
                 meter: AtomicU32::new(meter),
                 pipeline_meter: AtomicU32::new(u32::MAX),
+                crumbs: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -9447,7 +9452,7 @@ impl Host {
                 })
                 .collect();
         }
-        land::spent(land::stat::GATHER, gathering);
+        let gathered = land::spent(land::stat::GATHER, gathering);
         // Captured pieces go in first, with no fetch; what is fetched below is
         // what the card holds now, as new as any of them or newer.
         if !taken.is_empty() {
@@ -9481,6 +9486,7 @@ impl Host {
             #[cfg(test)]
             membench::RELAY_FETCH.store(f.buffer.as_ref().map_or(0, |b| b.2), Ordering::Relaxed);
         }
+        land::spent(land::stat::PRE_FETCH, gathered);
         if pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
@@ -9631,7 +9637,7 @@ impl Host {
                 written += merged as u64;
             }
         }
-        land::spent(land::stat::CARD, merging);
+        let merged = land::spent(land::stat::CARD, merging);
         COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
         if let Some(f) = fetch.as_mut() {
             if let Some(check) = &check {
@@ -9644,6 +9650,7 @@ impl Host {
         }
         // Sends up to `after` are of no use to any later merge.
         crate::shadow::relay_fetched(noted(after));
+        land::spent(land::stat::AFTER, merged);
     }
 
     /// [`relay`], on the thread that lands flights: `items` are the first
@@ -9700,6 +9707,7 @@ impl Host {
                     }
                 }
                 let mut hand_back = relay_hand_back(&back);
+                crate::land::spent(crate::land::stat::PREP, landing);
                 stage.next("landing: copies in the card's memory");
                 self.relay_card_back(
                     &plans,
@@ -11589,10 +11597,17 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            let crumbs = self.crumbs.lock().unwrap_or_else(|e| e.into_inner()).report();
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({e}): a command recorded into it was invalid; {crumbs}\n"
             ));
         }
+    }
+
+    /// Notes a texture copy or resolve of the title's about to be recorded
+    /// ([`crumbs`]).
+    pub(crate) fn crumb(&self, crumb: crumbs::Crumb) {
+        self.crumbs.lock().unwrap_or_else(|e| e.into_inner()).push(crumb);
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -11755,6 +11770,7 @@ impl HostList {
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.has_twins.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.crumbs.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -13782,6 +13798,7 @@ fn split_line(frames: f64) {
         s[2] / 1048576.0,
         s[3],
     );
+    crate::watch::protect_line(frames);
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
          first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close (or submission)",
@@ -16612,6 +16629,7 @@ impl Meter {
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);
         crate::heapfeed::line(frames);
+        crate::watch::open_line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {

@@ -3858,9 +3858,9 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
-    if let Some(sparse) = sparse {
+    if let Some(mut sparse) = sparse {
         crate::host::sweep_step("textures: compaction of sparse blocks");
-        compact_sparse(&all, &sparse, walking);
+        compact_sparse(&all, &mut sparse, walking);
     }
     // What the line says a look walks of.
     let table = if walking { copies().len() } else { all.len() };
@@ -4452,6 +4452,107 @@ const UNMAPPED_IDLE_MS: u64 = 30_000;
 #[cfg(windows)]
 const RT_IDLE_FRAMES: u64 = 60;
 
+/// `VICTORY_OVERDRAWN_TARGETS=1`: the dead targets' sweep also lets go of a
+/// target's host copy once another target lies over a good part of its title
+/// memory and was used after it ([`overdrawn`]), as it does of one a newer
+/// target replaced at the same address (off: as before).
+///
+/// The console puts many targets in the same memory; the host gives each
+/// its own copy, kept until the title releases the target. Run 85: 1,088
+/// title targets with a host copy, 634 of them unused a minute and more
+/// (715 MB of their console layouts), the card 1.8 GB over its budget; the
+/// sweep took none (0 unmapped, 0 replaced at their address). Idle alone is
+/// no reason: idle copies' priority was put back up 11,383 times when they
+/// were used again.
+#[cfg(windows)]
+fn overdrawn_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OVERDRAWN_TARGETS").is_some_and(|v| v == "1"))
+}
+
+/// A title target with a host copy, for [`overdrawn`]: its title memory
+/// (from, past the end), the frame it was last used in, and the target.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct TargetMemory {
+    from: u64,
+    to: u64,
+    frame: u64,
+    at: usize,
+}
+
+/// Of `targets`, those another of them lies over and was used after: the
+/// other was used in a later frame, and they share a good part of the
+/// first's memory (a quarter of it and 64 KiB at least, so that a layout's
+/// rounding at the edges of two neighbours does not count). The console's
+/// memory there holds what the other drew, so the first's copy holds
+/// nothing the title can still read: a title reads a target again only
+/// after drawing it again, or it would read the other's texels. Two over
+/// the same memory, from the same address to the same end, are one memory
+/// seen in two formats (one written, the other read): not counted.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn overdrawn(mut targets: Vec<TargetMemory>) -> std::collections::HashSet<usize> {
+    const LEAST: u64 = 64 << 10;
+    targets.retain(|t| t.to > t.from);
+    targets.sort_unstable_by_key(|t| t.from);
+    let mut over = std::collections::HashSet::new();
+    for (i, a) in targets.iter().enumerate() {
+        for b in targets[i + 1..].iter().take_while(|b| b.from < a.to) {
+            if (a.from, a.to) == (b.from, b.to) {
+                continue;
+            }
+            // Sorted: b begins within a.
+            let shared = a.to.min(b.to) - b.from;
+            let much = |t: &TargetMemory| shared >= LEAST.max((t.to - t.from) / 4);
+            if b.frame > a.frame && much(a) {
+                over.insert(a.at);
+            }
+            if a.frame > b.frame && much(b) {
+                over.insert(b.at);
+            }
+        }
+    }
+    over
+}
+
+/// `VICTORY_IDLE_TARGETS_MS=<ms>`: while the card is over its budget, the dead
+/// targets' sweep also lets go of a title target's host copy unused that long
+/// (at least [`SUPERSEDED_IDLE_MS`]), up to the bytes the card is over at
+/// that look; one a descriptor slot still shows stays. Off (0) unless set.
+///
+/// A copy holds what the host drew, which title memory does not: one used
+/// again is made again from title memory, so a target drawn once and read
+/// minutes later without being drawn again shows stale or empty texels. Run
+/// 85: 292 targets unused a minute and more (405 MB of their console
+/// layouts), the card 1.8 GB over; logs since 12-06 show card time per draw
+/// some 20-25 % higher at 1.5 GB and more over than near the budget.
+#[cfg(windows)]
+fn idle_targets_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_IDLE_TARGETS_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |ms| if ms == 0 { 0 } else { ms.max(SUPERSEDED_IDLE_MS) });
+        if ms != 0 {
+            tracing::info!(
+                idle_s = ms / 1000,
+                "title targets' host copies unused this long are let go while the card is over its budget \
+                 (VICTORY_IDLE_TARGETS_MS)"
+            );
+        }
+        ms
+    })
+}
+
+/// Whether an idle target goes ([`idle_targets_ms`]): the switch on, the
+/// copy idle that long, and the bytes let go so far at this look under what
+/// the card is over its budget.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn idle_target_goes(idle_ms: u64, idle_long_enough: bool, over_bytes: u64, freed_bytes: u64) -> bool {
+    idle_ms != 0 && idle_long_enough && freed_bytes < over_bytes
+}
+
 #[cfg(windows)]
 fn dead_rt_reclaimable(
     is_unmapped: bool,
@@ -4546,14 +4647,67 @@ fn compact_on() -> bool {
     crate::asked_for!("VICTORY_COMPACT_SPARSE")
 }
 
-/// The sparse blocks to empty now, or `None`: compaction off, too little free
-/// in texture blocks, or neither the PC short of commit nor the card over its
-/// budget. Over the budget the blocks under half full are compacted, a look
-/// in five seconds at most.
+/// `VICTORY_COMPACT_MOVE=1` (with `VICTORY_COMPACT_SPARSE=1`; off unless set):
+/// while the card is over its budget, the textures still in use in the
+/// emptiest texture blocks are moved into the holes of fuller ones, so that
+/// their blocks empty and the pool gives them back
+/// (`crate::pool::move_plan`); and no empty texture block is kept then.
+///
+/// Why: letting go of idle textures alone never emptied a block. Run 92
+/// (2026-12-09): 30-32 blocks with 340-680 MB free in 600-3,300 ranges, the
+/// card 380 MB over its budget at the median, 0.5-1 GB over in two frames of
+/// five, and card time per 1,000 draws 7-15 % higher there than under the
+/// budget; every sparse block kept a few live textures (most of them in slots
+/// shaders pick by index), so none emptied.
+///
+/// A move is a host copy made again (as [`want_level`] and [`grow_small`] do
+/// it): the old copy goes on being shown until the new one's upload has run
+/// (`grown`: its slots are made again then), and the new one is cut from a
+/// hole the plan found for it in a fuller block (the texture pass cuts the
+/// fullest block with room first). Not moved: a copy the host wrote (title
+/// memory does not hold it), one made small, tiled or aliased, one with a
+/// twin, one still waiting for the slots to flip from an earlier remake.
 #[cfg(windows)]
-fn compact_plan(memory: Option<[u64; 4]>) -> Option<std::collections::HashSet<(usize, usize)>> {
+pub(crate) fn compact_move_on() -> bool {
+    compact_on() && crate::asked_for!("VICTORY_COMPACT_MOVE")
+}
+
+/// Blocks under this many thousandths full have their textures moved
+/// ([`compact_move_on`]), at most this many blocks of each pool a look, and
+/// at most this many bytes of host copies a look.
+#[cfg(windows)]
+const MOVE_PER_MILLE: u64 = 400;
+#[cfg(windows)]
+const MOVE_BLOCKS: usize = 2;
+#[cfg(windows)]
+const MOVE_MOST: u64 = 96 << 20;
+
+/// Since the start: looks that moved, textures moved, their bytes; and
+/// textures of a block to empty that could not be (no place, or not movable).
+#[cfg(windows)]
+static MOVED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// What a look of the sweep compacts: the sparse blocks whose idle textures
+/// go, and the moves out of the emptiest ones ([`compact_move_on`]).
+#[cfg(windows)]
+struct Compaction {
+    sparse: std::collections::HashSet<(usize, usize)>,
+    moves: Option<crate::pool::MovePlan>,
+}
+
+/// The compaction to do now, or `None`: compaction off, nothing to compact,
+/// or neither the PC short of commit nor the card over its budget. Over the
+/// budget the blocks under half full are compacted (with too little free in
+/// texture blocks, only by moves), a look in five seconds at most.
+#[cfg(windows)]
+fn compact_plan(memory: Option<[u64; 4]>) -> Option<Compaction> {
     use std::sync::atomic::Ordering::Relaxed;
-    if !compact_on() || !crate::pool::on() || crate::pool::texture_room() < COMPACT_HOLES {
+    if !compact_on() || !crate::pool::on() {
+        return None;
+    }
+    let holes = crate::pool::texture_room() >= COMPACT_HOLES;
+    let moving = compact_move_on();
+    if !holes && !moving {
         return None;
     }
     let floor = compact_commit_floor();
@@ -4570,24 +4724,28 @@ fn compact_plan(memory: Option<[u64; 4]>) -> Option<std::collections::HashSet<(u
     }
     LAST.store(now, Relaxed);
     let per_mille = if card_over { COMPACT_SPARSE_PER_MILLE_CARD } else { COMPACT_SPARSE_PER_MILLE };
-    let sparse = crate::pool::sparse_texture_blocks(per_mille);
-    (!sparse.is_empty()).then_some(sparse)
+    let mut sparse = if holes { crate::pool::sparse_texture_blocks(per_mille) } else { Default::default() };
+    let moves = if moving && card_over { crate::pool::move_plan(MOVE_PER_MILLE, MOVE_BLOCKS) } else { None };
+    // The idle textures of the blocks to empty go as well.
+    if let Some(plan) = &moves {
+        sparse.extend(plan.from.iter().copied());
+    }
+    (!sparse.is_empty()).then_some(Compaction { sparse, moves })
 }
 
-/// Lets the idle textures of `sparse` blocks go ([`compact_plan`]), as the
+/// Lets the idle textures of the sparse blocks go ([`compact_plan`]), as the
 /// sweep lets an idle texture go: held by its title texture alone, no list
-/// and no slot on it. `walking`: the sweep walks the copies
+/// and no slot on it; and moves the others of the blocks to empty
+/// ([`compact_move_on`]). `walking`: the sweep walks the copies
 /// (`VICTORY_SWEEP_COPIES=1`), so one let go leaves that set too.
 #[cfg(windows)]
-fn compact_sparse(
-    all: &std::collections::BTreeSet<usize>,
-    sparse: &std::collections::HashSet<(usize, usize)>,
-    walking: bool,
-) {
+fn compact_sparse(all: &std::collections::BTreeSet<usize>, c: &mut Compaction, walking: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    let sparse = &c.sparse;
     let began = std::time::Instant::now();
     let (mut went, mut bytes, mut looked) = (0u64, 0u64, 0usize);
+    let (mut moved, mut moved_bytes, mut stayed) = (0u64, 0u64, 0u64);
     // Where the last look stopped: a look bounded in time goes on from there,
     // so the whole table is reached over a few looks (as the sweep's `FROM`).
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -4603,21 +4761,58 @@ fn compact_sparse(
         // table's lock, which the caller holds (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         let used = r.host.used.load(Relaxed);
-        if used == 0
-            || !fills(&r.desc)
-            || !crate::host::long_ago(used, COMPACT_IDLE_MS, IDLE_FRAMES)
-            || crate::texture::host_wrote(at)
-        {
+        if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let idle = crate::host::long_ago(used, COMPACT_IDLE_MS, IDLE_FRAMES);
+        if !idle && c.moves.is_none() {
             continue;
         }
         let Ok(mut made) = r.host.made.try_lock() else { continue };
-        let take = made.as_ref().is_some_and(|(host, _)| {
-            crate::host::long_ago(r.host.used.load(Relaxed), COMPACT_IDLE_MS, IDLE_FRAMES)
-                && std::sync::Arc::strong_count(host) == 1
-                && crate::host::references(&host.texture) == 1
-                && crate::pool::block_of(&host.texture).is_some_and(|b| sparse.contains(&b))
-        });
+        let take = idle
+            && made.as_ref().is_some_and(|(host, _)| {
+                crate::host::long_ago(r.host.used.load(Relaxed), COMPACT_IDLE_MS, IDLE_FRAMES)
+                    && std::sync::Arc::strong_count(host) == 1
+                    && crate::host::references(&host.texture) == 1
+                    && crate::pool::block_of(&host.texture).is_some_and(|b| sparse.contains(&b))
+            });
         if !take {
+            // Still in use: moved, if it lies in a block to empty.
+            let Some(plan) = c.moves.as_mut() else { continue };
+            let Some((host, twin)) = made.as_ref() else { continue };
+            if !crate::pool::block_of(&host.texture).is_some_and(|b| plan.from.contains(&b)) {
+                continue;
+            }
+            let movable = moved_bytes < MOVE_MOST
+                && twin.is_none()
+                && host.tiled.is_none()
+                && !host.grown.load(Relaxed)
+                && r.host.small.load(Relaxed) == 0
+                && !r.host.grown.load(Relaxed)
+                && r.host.placed.load(Relaxed)
+                && r.desc.dimension != BUFFER
+                && !is_aliased(at as This)
+                && plan.take(&host.texture);
+            if !movable {
+                stayed += 1;
+                continue;
+            }
+            // As in `want_level`: under the lock, the copy out, its slots due
+            // at the next texture pass, which makes it again (cut from the
+            // fullest block with room) and shows it once its upload has run.
+            crate::texture::unstage(at as This);
+            r.host.grown.store(true, Relaxed);
+            let old = made.take();
+            if walking {
+                copies().remove(&at);
+            }
+            drop(made);
+            if let Some(old) = old {
+                moved += 1;
+                moved_bytes += old.0.bytes;
+                REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+            }
+            remade_due(r);
             continue;
         }
         // As in `let_go_idle`: under the lock, the next use must not find the
@@ -4642,6 +4837,26 @@ fn compact_sparse(
         }
     }
     FROM.store(stopped_at.unwrap_or(0), Relaxed);
+    if c.moves.is_some() {
+        MOVED[3].fetch_add(stayed, Relaxed);
+        if moved > 0 {
+            let looks = MOVED[0].fetch_add(1, Relaxed) + 1;
+            MOVED[1].fetch_add(moved, Relaxed);
+            MOVED[2].fetch_add(moved_bytes, Relaxed);
+            if looks.is_power_of_two() || looks.is_multiple_of(30) {
+                tracing::info!(
+                    "texture moves (VICTORY_COMPACT_MOVE=1; the card over its budget): {moved} textures in use ({} MB) moved \
+                     out of {} blocks to empty, {stayed} of theirs stayed; since the start {looks} looks, {} textures, {} MB, \
+                     {} stayed",
+                    moved_bytes >> 20,
+                    c.moves.as_ref().map_or(0, |p| p.from.len()),
+                    MOVED[1].load(Relaxed),
+                    MOVED[2].load(Relaxed) >> 20,
+                    MOVED[3].load(Relaxed),
+                );
+            }
+        }
+    }
     if went == 0 {
         return;
     }
@@ -4696,9 +4911,23 @@ fn reclaim_dead_render_targets_with(
     let newest = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut unmapped_rts = 0u64;
     let mut superseded_rts = 0u64;
+    let mut overdrawn_rts = 0u64;
     let mut slot_rts = 0u64;
     let mut dead_bytes = 0u64;
-    let mut slot_candidates: Vec<(usize, usize, u64, bool)> = Vec::new();
+    // Idle targets let go while the card is over its budget
+    // ([`idle_targets_ms`]), up to the bytes it is over.
+    let idle_ms = idle_targets_ms();
+    let over_bytes = if idle_ms == 0 {
+        0
+    } else {
+        crate::host::host()
+            .and_then(|h| h.video_memory())
+            .map_or(0, |[budget, used, ..]| used.saturating_sub(budget))
+    };
+    let mut idle_rts = 0u64;
+    let mut idle_bytes = 0u64;
+    // (target, its host copy, idle time asked, superseded, of them overdrawn)
+    let mut slot_candidates: Vec<(usize, usize, u64, bool, bool)> = Vec::new();
     // For the line every minute ([`idle_targets_line`]): the title's targets
     // with a host copy, those idle a minute and more, and the bytes of their
     // console layouts.
@@ -4714,6 +4943,31 @@ fn reclaim_dead_render_targets_with(
         let Some(all) = (if waits { Some(textures()) } else { textures_now() }) else {
             crate::host::SWEEP_GAVE_WAY[crate::host::GAVE_TEXTURES].fetch_add(1, Relaxed);
             return (0, 0, 0, 0);
+        };
+        // Targets another lies over and was used after ([`overdrawn`]), and
+        // how many there are with their console layouts' bytes, for the line.
+        let over = if overdrawn_on() {
+            let memory: Vec<TargetMemory> = all
+                .iter()
+                .filter_map(|&at| {
+                    // SAFETY: table lock `all` is held.
+                    let r = unsafe { &*(at as *const Resource) };
+                    let used = r.host.used.load(Relaxed);
+                    let from = r.data() as u64;
+                    if used == 0 || fills(&r.desc) || from == 0 {
+                        return None;
+                    }
+                    let to = from.saturating_add(footprint(&r.desc)?.size);
+                    Some(TargetMemory { from, to, frame: used >> 32, at })
+                })
+                .collect();
+            let over = overdrawn(memory.clone());
+            let bytes = memory.iter().filter(|t| over.contains(&t.at)).map(|t| t.to - t.from).sum::<u64>();
+            OVERDRAWN_NOW[0].store(over.len() as u64, Relaxed);
+            OVERDRAWN_NOW[1].store(bytes, Relaxed);
+            over
+        } else {
+            std::collections::HashSet::new()
         };
         for &at in all.iter() {
             // SAFETY: table lock `all` is held.
@@ -4757,13 +5011,31 @@ fn reclaim_dead_render_targets_with(
             if !idle_superseded {
                 continue;
             }
-            let is_superseded = superseded(&newest, at, data);
+            // One another target lies over goes as one a newer target replaced.
+            let is_overdrawn = over.contains(&at) && !superseded(&newest, at, data);
+            let is_superseded = superseded(&newest, at, data) || is_overdrawn;
             let idle_unmapped = crate::host::long_ago(used, unmapped_idle_ms, idle_frames);
             let is_unmapped = idle_unmapped && !crate::texture::committed(r.data().cast_const(), 1);
-            if !dead_rt_reclaimable(is_unmapped, is_superseded, idle_unmapped, idle_superseded) {
+            let dead = dead_rt_reclaimable(is_unmapped, is_superseded, idle_unmapped, idle_superseded);
+            // Only idle, and not dead by the other rules: let go while the
+            // card is over its budget.
+            let is_idle = !dead
+                && idle_target_goes(
+                    idle_ms,
+                    crate::host::long_ago(used, idle_ms, idle_frames),
+                    over_bytes,
+                    idle_bytes,
+                );
+            if !dead && !is_idle {
                 continue;
             }
-            let min_idle_ms = if is_superseded { superseded_idle_ms } else { unmapped_idle_ms };
+            let min_idle_ms = if is_superseded {
+                superseded_idle_ms
+            } else if is_idle {
+                idle_ms
+            } else {
+                unmapped_idle_ms
+            };
             let (gone, slot_raw) = {
                 let mut made = if waits {
                     r.host.made.lock().unwrap_or_else(|e| e.into_inner())
@@ -4796,7 +5068,8 @@ fn reclaim_dead_render_targets_with(
                 if idle {
                     // Not superseded: only once the whole backing is unmapped,
                     // not its first page alone.
-                    let copy = if is_superseded { made.take() } else { r.take_unmapped_host(&mut made) };
+                    let copy =
+                        if is_superseded || is_idle { made.take() } else { r.take_unmapped_host(&mut made) };
                     if copy.is_some() {
                         r.host.used.store(0, Relaxed);
                         r.host.twin_tried.store(false, Relaxed);
@@ -4807,18 +5080,27 @@ fn reclaim_dead_render_targets_with(
                 }
             };
             if let Some((host, twin)) = gone {
-                if is_superseded {
+                let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
+                if is_idle {
+                    idle_rts += 1;
+                    idle_bytes += bytes;
+                } else if is_overdrawn {
+                    overdrawn_rts += 1;
+                } else if is_superseded {
                     superseded_rts += 1;
                 } else {
                     unmapped_rts += 1;
                 }
-                dead_bytes += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
+                dead_bytes += bytes;
                 crate::host::retire(host);
                 if let Some(twin) = twin {
                     crate::host::retire(twin);
                 }
-            } else if let Some(raw) = slot_raw {
-                slot_candidates.push((at, raw, min_idle_ms, is_superseded));
+            } else if let Some(raw) = slot_raw
+                // One a slot still shows is only idle, maybe sampled yet: it stays.
+                && !is_idle
+            {
+                slot_candidates.push((at, raw, min_idle_ms, is_superseded, is_overdrawn));
             }
         }
     }
@@ -4839,7 +5121,7 @@ fn reclaim_dead_render_targets_with(
                 raws.insert(raw, at);
             }
             let slots = crate::descriptor::evictable_dead_rt_slots(&raws, frame, cutoff);
-            for (at, raw, min_idle_ms, is_superseded) in slot_candidates {
+            for (at, raw, min_idle_ms, is_superseded, is_overdrawn) in slot_candidates {
                 let Some(evict) = slots.get(&at) else {
                     continue;
                 };
@@ -4879,7 +5161,9 @@ fn reclaim_dead_render_targets_with(
                 };
                 match gone {
                     Some((host, twin)) => {
-                        if is_superseded {
+                        if is_overdrawn {
+                            overdrawn_rts += 1;
+                        } else if is_superseded {
                             superseded_rts += 1;
                         } else {
                             unmapped_rts += 1;
@@ -4899,10 +5183,12 @@ fn reclaim_dead_render_targets_with(
             }
         }
     }
-    if unmapped_rts + superseded_rts > 0 {
+    if unmapped_rts + superseded_rts + overdrawn_rts + idle_rts > 0 {
         tracing::info!(
             unmapped_rts,
             superseded_rts,
+            overdrawn_rts,
+            idle_rts,
             slot_rts,
             freed_mb = dead_bytes >> 20,
             "reclaimed dead idle render targets"
@@ -4910,8 +5196,11 @@ fn reclaim_dead_render_targets_with(
     }
     DEAD_TARGETS[0].fetch_add(unmapped_rts, Relaxed);
     DEAD_TARGETS[1].fetch_add(superseded_rts, Relaxed);
+    DEAD_TARGETS[2].fetch_add(overdrawn_rts, Relaxed);
+    DEAD_TARGETS[3].fetch_add(idle_rts, Relaxed);
+    DEAD_TARGETS[4].fetch_add(idle_bytes, Relaxed);
     idle_targets_line(now_ms, census);
-    (unmapped_rts, superseded_rts, slot_rts, dead_bytes)
+    (unmapped_rts, superseded_rts + overdrawn_rts, slot_rts, dead_bytes)
 }
 
 /// How long a title target's host copy must have been unused to count as
@@ -4938,12 +5227,19 @@ fn idle_targets_line(now_ms: u64, [targets, idle, bytes]: [u64; 3]) {
     }
     tracing::info!(
         "title targets with a host copy: {targets}, of them unused {} s and more {idle} ({} MB of their console layouts); \
-         those let go since the start: {} unmapped, {} replaced by a newer one at their address; \
+         those let go since the start: {} unmapped, {} replaced by a newer one at their address, {} with another over them \
+         used after them (VICTORY_OVERDRAWN_TARGETS=1; at the last look {} such, held or not, {} MB of their console layouts), \
+         {} idle while the card was over its budget ({} MB, VICTORY_IDLE_TARGETS_MS); \
          idle ones' copies put to a low residency priority since the start (VICTORY_RESIDENCY_PRIORITY=1): {}, back up when used again: {}",
         IDLE_TARGET_MS / 1000,
         bytes >> 20,
         DEAD_TARGETS[0].load(Relaxed),
         DEAD_TARGETS[1].load(Relaxed),
+        DEAD_TARGETS[2].load(Relaxed),
+        OVERDRAWN_NOW[0].load(Relaxed),
+        OVERDRAWN_NOW[1].load(Relaxed) >> 20,
+        DEAD_TARGETS[3].load(Relaxed),
+        DEAD_TARGETS[4].load(Relaxed) >> 20,
         TARGETS_LOW[0].load(Relaxed),
         TARGETS_LOW[1].load(Relaxed),
     );
@@ -4956,10 +5252,19 @@ fn idle_targets_line(now_ms: u64, [targets, idle, bytes]: [u64; 3]) {
 static TARGETS_LOW: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Since the start: title targets' host copies the dead ones' sweep let go
-/// because their title memory went, and because a newer target replaced
-/// them ([`reclaim_dead_render_targets_with`]).
+/// because their title memory went, because a newer target replaced them,
+/// and because another lies over them and was used after them
+/// ([`reclaim_dead_render_targets_with`], [`overdrawn`]); then those let go
+/// as idle while the card was over its budget, and their bytes
+/// ([`idle_targets_ms`]).
 #[cfg(windows)]
-static DEAD_TARGETS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static DEAD_TARGETS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// At the sweep's last look, with `VICTORY_OVERDRAWN_TARGETS=1`: title
+/// targets with a host copy that another lies over and was used after
+/// ([`overdrawn`]), held or not, and the bytes of their console layouts.
+#[cfg(windows)]
+static OVERDRAWN_NOW: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
@@ -6867,6 +7172,21 @@ pub(crate) fn region_fits(
         u64::from(extent[2]),
     ];
     (0..3).all(|i| u64::from(at[i]) + reach[i] <= u64::from(room[i]))
+}
+
+/// Whether D3D12 copies texels between host textures of formats `a` and
+/// `b`: one family, or a block-compressed format and an uncompressed one of
+/// as many bytes an element as a block (the title's bakes). Two families of
+/// compressed blocks (BC7 into a BC5 twin, BC3 into BC7) it refuses, and
+/// the list does not close (run 91's end; `crate::copyprobe` on the card).
+pub(crate) fn formats_copy(a: u32, b: u32) -> bool {
+    if family(a) == family(b) {
+        return true;
+    }
+    match (element(a), element(b)) {
+        (Some((x, 4)), Some((y, 1))) | (Some((x, 1)), Some((y, 4))) => x == y,
+        _ => false,
+    }
 }
 
 /// Copies of the title's into or out of a texture left out since the start
@@ -10000,6 +10320,38 @@ float4 lit() : SV_Target { return 1.0; }
 
     #[cfg(windows)]
     #[test]
+    /// A target another lies over and was used after holds nothing the
+    /// title can read: its copy may go. Not one used after the other, one
+    /// barely touched at its edge, nor one memory seen in two formats.
+    #[test]
+    fn a_target_drawn_over_since_its_last_use() {
+        const MIB: u64 = 1 << 20;
+        let t = |at: usize, from: u64, len: u64, frame: u64| TargetMemory { from, to: from + len, frame, at };
+        let over = |all: Vec<TargetMemory>| {
+            let mut v: Vec<usize> = overdrawn(all).into_iter().collect();
+            v.sort_unstable();
+            v
+        };
+        // B lies over the second half of A and was used later: A is dead.
+        assert_eq!(over(vec![t(1, 0, 8 * MIB, 10), t(2, 4 * MIB, 8 * MIB, 20)]), vec![1]);
+        // Used the other way round: B is dead (A begins first either way).
+        assert_eq!(over(vec![t(1, 0, 8 * MIB, 30), t(2, 4 * MIB, 8 * MIB, 20)]), vec![2]);
+        // In the same frame: both alive (a pass that uses both).
+        assert_eq!(over(vec![t(1, 0, 8 * MIB, 20), t(2, 4 * MIB, 8 * MIB, 20)]), Vec::<usize>::new());
+        // One inside the other, the inner used later: the outer is dead only if
+        // a quarter of it is covered.
+        assert_eq!(over(vec![t(1, 0, 16 * MIB, 10), t(2, 2 * MIB, 4 * MIB, 20)]), vec![1]);
+        assert_eq!(over(vec![t(1, 0, 16 * MIB, 10), t(2, 2 * MIB, 2 * MIB, 20)]), Vec::<usize>::new());
+        // Neighbours sharing 32 KiB at the edge: not counted.
+        assert_eq!(over(vec![t(1, 0, 4 * MIB, 10), t(2, 4 * MIB - (32 << 10), 4 * MIB, 20)]), Vec::<usize>::new());
+        // The same memory in two formats: not counted.
+        assert_eq!(over(vec![t(1, 0, 4 * MIB, 10), t(2, 0, 4 * MIB, 20)]), Vec::<usize>::new());
+        // Apart: not counted; empty ones are ignored.
+        assert_eq!(over(vec![t(1, 0, 4 * MIB, 10), t(2, 8 * MIB, 4 * MIB, 20), t(3, 2 * MIB, 0, 30)]), Vec::<usize>::new());
+        // Three in a row over one another: each but the last used is dead.
+        assert_eq!(over(vec![t(3, 2 * MIB, 4 * MIB, 30), t(1, 0, 4 * MIB, 10), t(2, MIB, 4 * MIB, 20)]), vec![1, 2]);
+    }
+
     fn dead_rt_reclaimable_policy_matrix() {
         assert!(!dead_rt_reclaimable(false, false, false, false));
         assert!(!dead_rt_reclaimable(false, false, true, true));
@@ -10010,6 +10362,35 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!dead_rt_reclaimable(true, false, false, true));
         assert!(dead_rt_reclaimable(true, false, true, true));
         assert!(dead_rt_reclaimable(true, true, false, true));
+    }
+
+    #[test]
+    fn copies_between_two_families_of_compressed_blocks_are_refused() {
+        // BC7 sRGB into BC7, BC3 sRGB into BC3: one family each.
+        assert!(formats_copy(98, 99));
+        assert!(formats_copy(77, 78));
+        // BC7 into a BC5 twin, BC3 into BC7 (run 91's end, the card refuses).
+        assert!(!formats_copy(83, 99));
+        assert!(!formats_copy(98, 77));
+        // A bake: 16-byte texels into 16-byte blocks, 8 into 8.
+        assert!(formats_copy(98, 3));
+        assert!(formats_copy(71, 12));
+        // Not as many bytes, or two uncompressed families.
+        assert!(!formats_copy(98, 35));
+        assert!(!formats_copy(41, 28));
+    }
+
+    #[test]
+    fn an_idle_target_goes_only_with_the_switch_and_while_the_card_is_over() {
+        // Off: never.
+        assert!(!idle_target_goes(0, true, 1 << 30, 0));
+        // Not idle long enough.
+        assert!(!idle_target_goes(60_000, false, 1 << 30, 0));
+        // The card not over its budget, or what was let go covers it.
+        assert!(!idle_target_goes(60_000, true, 0, 0));
+        assert!(!idle_target_goes(60_000, true, 100 << 20, 100 << 20));
+        // Idle, the card over, room still to give back.
+        assert!(idle_target_goes(60_000, true, 100 << 20, 99 << 20));
     }
 
     #[cfg(windows)]

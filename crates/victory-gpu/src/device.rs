@@ -548,7 +548,7 @@ fn format_support(q: &mut [u32; 3], host: HostFormatSupport) -> HRESULT {
 }
 
 #[cfg(windows)]
-fn host_format_support(format: u32) -> Option<Option<(u32, u32)>> {
+pub(crate) fn host_format_support(format: u32) -> Option<Option<(u32, u32)>> {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
     };

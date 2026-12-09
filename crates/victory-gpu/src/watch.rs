@@ -2215,9 +2215,40 @@ fn open_unlocked(block: usize) -> bool {
     PUBLISHED.clear(block);
     put_count(block).store(0, Relaxed);
     let at = std::time::Instant::now();
+    // A buffer filled from its start: this thread's fault before opened the
+    // block before, last of what it opened.
+    let (last, when) = LAST_FAULT.get();
+    let follows = last + 1 == block && when.is_some_and(|w| at.saturating_duration_since(w) < std::time::Duration::from_millis(2));
+    if follows {
+        open_stat(1, 1);
+    }
+    // The blocks after it opened with it (`VICTORY_FAULT_AHEAD`), told as
+    // written before they can be: only in such a fill, as a fault anywhere
+    // else would have them copied for nothing.
+    let ahead = if follows && others.is_empty() { claim_ahead(block) } else { 0 };
     let mut old = 0;
-    // SAFETY: a block we made read-only.
-    let mut done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0;
+    let mut done = false;
+    let mut opened_ahead = 0;
+    if ahead != 0 {
+        #[cfg(feature = "diagnostics")]
+        protects(4, 1);
+        // SAFETY: the block, and blocks after it we made read-only and
+        // hold ([`claim_ahead`]).
+        done = unsafe { VirtualProtect((block * BLOCK) as *const _, (1 + ahead) * BLOCK, PAGE_READWRITE, &mut old) } != 0;
+        if done {
+            opened_ahead = ahead;
+        } else {
+            // Two allocations (or a placeholder among them): the block
+            // alone, as before.
+            open_stat(7, 1);
+        }
+    }
+    if !done {
+        #[cfg(feature = "diagnostics")]
+        protects(4, 1);
+        // SAFETY: a block we made read-only.
+        done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0;
+    }
     // `old == PAGE_READWRITE`: another fault had already made it writable,
     // and this one found it so; a guard taken since must be kept.
     let took = !(done && old == PAGE_READWRITE);
@@ -2226,17 +2257,44 @@ fn open_unlocked(block: usize) -> bool {
         // keeps its protection.
         // SAFETY: as above.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
+        if opened_ahead != 0 {
+            // Those after it were read-only by our hand: so again.
+            // SAFETY: as above.
+            unsafe { VirtualProtect(((block + 1) * BLOCK) as *const _, opened_ahead * BLOCK, PAGE_READONLY, &mut old) };
+            opened_ahead = 0;
+        }
         done = false;
     }
     if done {
         OPEN_DONE.set(block);
+        open_stat(0, 1);
     }
+    // Claimed and not opened: let go, as if never claimed. (Told as written
+    // once more, which costs a copy and misses nothing.)
+    for b in block + 1 + opened_ahead..block + 1 + ahead {
+        OPENING.clear(b);
+    }
+    for b in block + 1..block + 1 + opened_ahead {
+        OPEN_DONE.set(b);
+    }
+    if opened_ahead != 0 {
+        open_stat(5, opened_ahead as u64);
+        open_stat(6, 1);
+    }
+    // The fill goes on past the last block opened here.
+    LAST_FAULT.set((block + opened_ahead, Some(at)));
     #[cfg(feature = "diagnostics")]
     let told = others.len();
     // After the protection: who settles it may let the block be guarded again.
     {
+        let hot = hot();
         let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
-        opened.push(Opened { block, at, others, hot: hot(), took });
+        opened.push(Opened { block, at, others, hot, took });
+        // Read-only by our hand and clean until opened here: theirs to
+        // settle as this fault's.
+        for b in block + 1..block + 1 + opened_ahead {
+            opened.push(Opened { block: b, at, others: Vec::new(), hot, took: true });
+        }
         TO_SETTLE.store(opened.len(), SeqCst);
     }
     #[cfg(feature = "diagnostics")]
@@ -2250,6 +2308,68 @@ fn open_unlocked(block: usize) -> bool {
         }
     }
     done
+}
+
+/// For [`open_unlocked`] of `block`: the blocks after it to open with it
+/// ([`fault_ahead`]), from `block + 1` on, how many. Each is read-only by our
+/// hand and clean ([`PROTECTED`], [`PUBLISHED`]), shows its page nowhere
+/// else ([`ALIASED`]), and is held by its [`OPENING`] bit as a fault holds
+/// its own block; told as written ([`BESIDE`]) and published no more, before
+/// it can be written.
+fn claim_ahead(block: usize) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let most = fault_ahead();
+    let fits = |b: usize| PROTECTED.any(b, b + 1) && PUBLISHED.any(b, b + 1) && !ALIASED.any(b, b + 1);
+    let mut n = 0;
+    while n < most {
+        let b = block + 1 + n;
+        // (Set by another: its to open, and to let go.)
+        if !fits(b) || OPENING.any(b, b + 1) || OPENING.swap_on(b) {
+            break;
+        }
+        // Looked at again after the bit is set, as for the faulting block
+        // (see `ALIASED`): a guard of another view of its page, or an
+        // asking that took it, since.
+        if !fits(b) {
+            OPENING.clear(b);
+            break;
+        }
+        n += 1;
+    }
+    for b in block + 1..block + 1 + n {
+        BESIDE.set(b);
+        PUBLISHED.clear(b);
+        put_count(b).store(0, Relaxed);
+    }
+    n
+}
+
+/// Diagnostics, since the last line: calls to `VirtualProtect` by what made
+/// them: making blocks read-only (a run each, [`protect_here`]), the blocks
+/// those took; making another view of a page read-only ([`protect_alias`]);
+/// opening guarded blocks ([`unguard`]); opening for a write fault without
+/// the lock ([`open_unlocked`]).
+#[cfg(feature = "diagnostics")]
+static PROTECTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+#[cfg(feature = "diagnostics")]
+fn protects(which: usize, n: u64) {
+    PROTECTS[which].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`PROTECTS`] per frame, for the frame-rate line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn protect_line(frames: f64) {
+    let p: Vec<f64> = PROTECTS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "changes of protection per frame, all threads: {:.0} calls made {:.0} blocks read-only, {:.0} other views of their pages \
+         read-only one call each; {:.0} calls opened guarded blocks, {:.0} opened blocks for write faults",
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        p[4],
+    );
 }
 
 /// Brings into the guards' notes the blocks faults opened without their lock
@@ -2912,10 +3032,138 @@ fn hot() -> Option<std::time::Duration> {
             (std::time::Duration::from_secs_f64(ms.min(1e6) / 1000.0), bit)
         });
         #[cfg(any(feature = "diagnostics", feature = "ab"))]
-        if _bit.is_some_and(|bit| !crate::ab::on(bit)) {
-            return None;
-        }
+        let keep = if _bit.is_some_and(|bit| !crate::ab::on(bit)) { std::time::Duration::ZERO } else { keep };
+        // At least so many frames (`VICTORY_GUARD_HOT_FRAMES`).
+        let keep = keep.max(hot_frames_keep());
         (!keep.is_zero()).then_some(keep)
+    }
+}
+
+/// `VICTORY_GUARD_HOT_FRAMES=<frames>` (off unless given): [`hot`]'s time is
+/// at least that many frames at the frame rate of the last frame-rate line
+/// (10 a second before the first).
+///
+/// `VICTORY_GUARD_HOT=50` did nothing at 10 fps: a block the title writes
+/// once a frame faults again 100 ms after it was opened, past the 3 ms of
+/// [`rest`] and the 50 of [`hot`], so it was never hot, and each frame made
+/// it read-only and opened it again (log play-20261202-212406: 677 blocks
+/// made read-only and 641 guard faults a frame, 21 ms of protection changes
+/// and 21 ms waiting for the guards' lock, all threads). Counted in frames
+/// the time follows the frame rate: such a block is hot from its second
+/// fault on, and is guarded and faults once in that many frames.
+#[cfg(not(test))]
+fn hot_frames() -> Option<f64> {
+    static FRAMES: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_GUARD_HOT_FRAMES").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|f| *f > 0.0)
+    })
+}
+
+#[cfg(test)]
+fn hot_frames() -> Option<f64> {
+    None
+}
+
+/// [`hot_frames`] as a time now (zero when off); two seconds at most.
+#[cfg(not(test))]
+fn hot_frames_keep() -> std::time::Duration {
+    let Some(frames) = hot_frames() else {
+        return std::time::Duration::ZERO;
+    };
+    let fps = f64::from(crate::host::METER_FPS_TENTHS.load(std::sync::atomic::Ordering::Relaxed)) / 10.0;
+    let frame = if fps >= 1.0 { 1.0 / fps } else { 0.1 };
+    std::time::Duration::from_secs_f64((frames * frame).min(2.0))
+}
+
+/// `VICTORY_FAULT_AHEAD=<blocks>` (off unless given; 64 at most): a write
+/// fault that opens its block without the guards' lock ([`open_unlocked`]),
+/// on the block right after the last one its thread's fault before opened
+/// (2 ms at most before), opens up to that many guarded blocks after it in
+/// the same change of protection, as if the title had written them too.
+///
+/// The idea is Xenia's (a trap widened to the pages around it, as uploading
+/// a little more costs less than a trap): a title that fills a buffer from
+/// its start faults once for each 64 KiB, each fault a change of protection
+/// on its thread and an exception to dispatch, and each block is made
+/// read-only again by the next refresh. Opened together they fault once in
+/// that many blocks, and the next refresh guards them again in one run.
+/// What is opened and was not written is copied once more, 64 KiB a block;
+/// a fault that follows none opens nothing more. Only blocks that are
+/// read-only by our hand and clean ([`PUBLISHED`]), that show their page
+/// nowhere else ([`ALIASED`]) and that no one is opening are taken; a change
+/// the kernel refuses (the blocks lie in two allocations) opens the block
+/// alone, as before.
+fn fault_ahead() -> usize {
+    #[cfg(test)]
+    {
+        AHEAD_IN_TEST.get()
+    }
+    #[cfg(not(test))]
+    {
+        static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *AHEAD.get_or_init(|| {
+            std::env::var("VICTORY_FAULT_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(64)
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`fault_ahead`], for this thread's faults.
+    static AHEAD_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Since the last frame-rate line, for the lines of `VICTORY_GUARD_HOT_FRAMES`
+/// and `VICTORY_FAULT_AHEAD` (every build): write faults opened without the
+/// guards' lock; of them, those on the block after the last one the same
+/// thread's fault before opened (2 ms at most: a buffer filled from its
+/// start); faults that made their block hot ([`hot`]); blocks told as
+/// written because they rested when asked about (each copied again, up to
+/// 64 KiB); of them, hot ones; blocks opened ahead of a fault
+/// ([`fault_ahead`]); the faults that opened some; the changes the kernel
+/// refused.
+static OPEN_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+fn open_stat(which: usize, n: u64) {
+    OPEN_STATS[which].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+thread_local! {
+    /// This thread's last write fault opened without the lock: the last
+    /// block it opened, and when.
+    static LAST_FAULT: std::cell::Cell<(usize, Option<std::time::Instant>)> = const { std::cell::Cell::new((0, None)) };
+}
+
+/// The lines of `VICTORY_GUARD_HOT_FRAMES` and `VICTORY_FAULT_AHEAD`, per
+/// frame: when either is on (every build), or with diagnostics.
+pub(crate) fn open_line(frames: f64) {
+    let s: Vec<f64> = OPEN_STATS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    let (hot_on, ahead) = (hot_frames(), fault_ahead());
+    if hot_on.is_none() && ahead == 0 && !cfg!(feature = "diagnostics") {
+        return;
+    }
+    tracing::info!(
+        "guards left open, per frame (VICTORY_GUARD_HOT_FRAMES={}: hot for {:.0} ms now): {:.0} write faults without the lock, {:.0} of them on \
+         the block after what their thread's fault before opened (a buffer filled from its start); {:.0} faults made their \
+         block hot; {:.0} blocks told as written as they rested ({:.1} MB copied again at most), {:.0} of them hot",
+        hot_on.map_or_else(|| "off".to_string(), |f| f.to_string()),
+        hot().unwrap_or_default().as_secs_f64() * 1e3,
+        s[0],
+        s[1],
+        s[2],
+        s[3],
+        s[3] * BLOCK as f64 / 1048576.0,
+        s[4],
+    );
+    if ahead != 0 {
+        tracing::info!(
+            "write faults that opened the blocks after them, per frame (VICTORY_FAULT_AHEAD={ahead}): {:.0} faults opened {:.0} \
+             blocks ahead ({:.1} MB copied again at most); {:.0} changes refused by the kernel, the block opened alone",
+            s[6],
+            s[5],
+            s[5] * BLOCK as f64 / 1048576.0,
+            s[7],
+        );
     }
 }
 
@@ -2984,6 +3232,9 @@ impl Guards {
                 self.opened.get(&block).is_some_and(|&(before, rested)| at.saturating_duration_since(before) < rested.max(rest()) + keep)
             })
             .unwrap_or_default();
+        if !hot.is_zero() {
+            open_stat(2, 1);
+        }
         self.opened.insert(block, (at, hot));
     }
 
@@ -3390,9 +3641,21 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
-        } else if let Some((from, to)) = run.take() {
-            let soft = get_soft(&mut soft_cache, first, last);
-            protect(&mut g, from, to, soft);
+        } else {
+            // Left open as it rests: told as written, and copied again
+            // (the cost of `VICTORY_GUARD_HOT_FRAMES`, counted for its line).
+            if let Some(&(_, hot)) = g.opened.get(&block)
+                && g.rests(block, rest)
+            {
+                open_stat(3, 1);
+                if !hot.is_zero() {
+                    open_stat(4, 1);
+                }
+            }
+            if let Some((from, to)) = run.take() {
+                let soft = get_soft(&mut soft_cache, first, last);
+                protect(&mut g, from, to, soft);
+            }
         }
     }
     if let Some((from, to)) = run {
@@ -3554,6 +3817,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     {
         tally(5, 1);
         tally(8, started.elapsed().as_nanos() as u64);
+        protects(2, 1);
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
@@ -3597,6 +3861,8 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
         {
             tally(5, (to - from) as u64);
             tally(8, started.elapsed().as_nanos() as u64);
+            protects(0, 1);
+            protects(1, (to - from) as u64);
         }
         done
     };
@@ -3731,6 +3997,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     let runs = unguard_runs();
     let one = |block: usize| {
         let mut old = 0;
+        #[cfg(feature = "diagnostics")]
+        protects(3, 1);
         // SAFETY: a block we made read-only.
         unsafe {
             if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
@@ -3761,6 +4029,10 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
                 && info.BaseAddress as usize + info.RegionSize >= (first + n) * BLOCK
         };
         let mut old = 0;
+        #[cfg(feature = "diagnostics")]
+        if alike {
+            protects(3, 1);
+        }
         // SAFETY: blocks we made read-only, all of one protection (above).
         if !alike || unsafe { VirtualProtect((first * BLOCK) as *const _, n * BLOCK, PAGE_READWRITE, &mut old) } == 0 {
             need_vp[i..j].iter().for_each(|&block| one(block));
@@ -6531,6 +6803,55 @@ mod tests {
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         assert_eq!(guard(two, two + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// With [`fault_ahead`] a write fault on the block after the one its
+    /// thread's fault before opened (a fill from the start) opens the clean
+    /// guarded blocks after its own in the same change of protection: their
+    /// writes do not fault, they are told as written at the next asking with
+    /// the faulting blocks, and are guarded again with them; the first fault
+    /// opens its block alone, and blocks past those asked for stay guarded
+    /// and clean. (One view: the pages of two would show elsewhere, and be
+    /// left out.)
+    #[test]
+    fn a_fault_in_a_fill_opens_the_blocks_ahead_of_it() {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        let _one = crate::watch::one_view_test();
+        const BLOCKS: usize = 6;
+        let bytes = BLOCKS * BLOCK;
+        // SAFETY: a fresh pagefile section, mapped once; the view keeps it
+        // alive and `drop_views` closes the handle.
+        let (section, view) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, bytes as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
+            assert_ne!(view, 0);
+            crate::inplace::title_memory_view(view, bytes, section as usize, 0);
+            (section as usize, view)
+        };
+        let first = view / BLOCK;
+        for _ in 0..2 {
+            assert!(writes(view, view + bytes, true).is_some());
+        }
+        assert!(published(view, view + bytes));
+        LAST_FAULT.set((0, None));
+        UNLOCKED_IN_TEST.set(true);
+        AHEAD_IN_TEST.set(2);
+        // SAFETY (all): the view, opened by the handler.
+        unsafe { ((view + 8) as *mut u8).write(1) };
+        assert!(writable(view) && !writable(view + BLOCK), "the first fault opens its block alone");
+        unsafe { ((view + BLOCK + 8) as *mut u8).write(2) };
+        AHEAD_IN_TEST.set(0);
+        UNLOCKED_IN_TEST.set(false);
+        assert!((0..4).all(|n| writable(view + n * BLOCK)), "opened together");
+        assert!(!writable(view + 4 * BLOCK) && !writable(view + 5 * BLOCK), "past those asked for");
+        assert!(!published(view, view + 4 * BLOCK) && published(view + 4 * BLOCK, view + bytes));
+        unsafe { ((view + 2 * BLOCK + 8) as *mut u8).write(3) };
+        assert_eq!(guard(view, view + bytes), Some(vec![first, first + 1, first + 2, first + 3]));
+        assert!((0..BLOCKS).all(|n| !writable(view + n * BLOCK)), "guarded again");
+        assert_eq!(guard(view, view + bytes), Some(Vec::new()));
+        drop_views(section, &[view], bytes);
     }
 
     /// A late entry of a fault that found the block already writable must not

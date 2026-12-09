@@ -2566,6 +2566,10 @@ struct Workers {
     scoped_rem: std::sync::atomic::AtomicIsize,
     /// Helpers currently executing the active scoped task.
     scoped_running: AtomicUsize,
+    /// Threads inside a chunk of the active scoped task (helpers and the
+    /// thread that began it): while any is, a split of its own may come for
+    /// the others to help with ([`help_nested`]).
+    scoped_active: AtomicUsize,
     /// How many [`Hot`] stand: while one does, an idle helper waits awake
     /// ([`passes_hot_us`]).
     hot: AtomicUsize,
@@ -2729,12 +2733,17 @@ fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usi
         let chunk_idx = chunks - prev as usize;
         let lo = chunk_idx * grain;
         let hi = (lo + grain).min(len);
+        workers.scoped_active.fetch_add(1, Ordering::AcqRel);
         // SAFETY: counted in `scoped_running`, so `wide_each_scoped` has not returned.
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(lo, hi) }));
+        workers.scoped_active.fetch_sub(1, Ordering::AcqRel);
         if ran.is_err() {
             panicked = true;
             break;
         }
+    }
+    if !panicked {
+        help_nested_while_active(workers);
     }
     workers.busy_at.store(now_us(), Ordering::Relaxed);
     if panicked {
@@ -2765,6 +2774,7 @@ fn workers() -> &'static Workers {
         there: std::sync::atomic::AtomicUsize::new(0),
         scoped_rem: std::sync::atomic::AtomicIsize::new(0),
         scoped_running: AtomicUsize::new(0),
+        scoped_active: AtomicUsize::new(0),
         hot: AtomicUsize::new(0),
         busy_at: AtomicU64::new(0),
     });
@@ -2980,6 +2990,175 @@ pub(crate) fn nothing_new_all<'a>(spans: impl Iterator<Item = (&'a Shadow, usize
     same
 }
 
+/// `VICTORY_WIDE_NESTED=1` (off unless set): work spread over the kept
+/// threads from inside work already spread over them ([`wide_each_scoped`]
+/// within a chunk of it) is not done on the one thread alone: the threads
+/// whose chunks are done take its pieces too ([`help_nested`]), until no
+/// chunk of the outer work is still running.
+///
+/// Why: the copies refreshed in front of a submission are spread over the
+/// threads a copy each, and a copy with 1 MiB or more to take spreads that
+/// over the threads in 256 KiB pieces (`Shadow::take_all`), which inside the
+/// outer spreading was done on one thread while the others waited. Run 92's
+/// profile (2026-12-09): the submitting thread 9,442 samples waiting at the
+/// end of the refreshes for the other threads against 9,860 refreshing, the
+/// helpers 12,326 of their 30,784 in such long copies one thread each;
+/// refreshes 43 ms a frame in the heaviest stretches.
+pub(crate) fn wide_nested() -> bool {
+    #[cfg(test)]
+    if NESTED_IN_TESTS.load(Ordering::Relaxed) {
+        return true;
+    }
+    crate::asked_for!("VICTORY_WIDE_NESTED")
+}
+
+#[cfg(test)]
+static NESTED_IN_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A piece of work spread from inside spread work ([`wide_nested`]): the
+/// thread that made it waits until every piece is done and no helper still
+/// holds it.
+struct Nested {
+    work: ScopedWork,
+    len: usize,
+    grain: usize,
+    chunks: usize,
+    /// Pieces not yet claimed (> 0 while there are).
+    rem: std::sync::atomic::AtomicIsize,
+    /// Pieces done.
+    done: AtomicUsize,
+    /// Helpers that took it from [`NESTED`] and have not let go.
+    helpers: AtomicUsize,
+    panicked: std::sync::atomic::AtomicBool,
+}
+
+/// The [`Nested`] work open now (addresses of the makers' own).
+struct NestedAt(*const Nested);
+// SAFETY: the maker keeps it alive until it has left the list and no helper
+// holds it (`run_nested`).
+unsafe impl Send for NestedAt {}
+static NESTED: Mutex<Vec<NestedAt>> = Mutex::new(Vec::new());
+
+/// Since the start: pieces of nested work done by the thread that made it
+/// and by others ([`wide_nested`]).
+static NESTED_BY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn nested_pieces() -> [u64; 2] {
+    [NESTED_BY[0].load(Ordering::Relaxed), NESTED_BY[1].load(Ordering::Relaxed)]
+}
+
+/// Claims and runs pieces of `task` until none is left; how many.
+fn run_pieces(task: &Nested) -> u64 {
+    let mut ran = 0;
+    loop {
+        let prev = task.rem.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 0 {
+            return ran;
+        }
+        let lo = (task.chunks - prev as usize) * task.grain;
+        let hi = (lo + task.grain).min(task.len);
+        // SAFETY: the maker waits for `done` to reach `chunks` before it
+        // returns, so the closure is alive.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*task.work.0)(lo, hi) }));
+        if r.is_err() {
+            task.panicked.store(true, Ordering::Relaxed);
+        }
+        task.done.fetch_add(1, Ordering::AcqRel);
+        ran += 1;
+    }
+}
+
+/// Does `work` over `0..len` in `grain` pieces here, and with any thread
+/// that comes to [`help_nested`] meanwhile.
+fn run_nested(work: ScopedWork, len: usize, grain: usize, chunks: usize) {
+    let task = Nested {
+        work,
+        len,
+        grain,
+        chunks,
+        rem: std::sync::atomic::AtomicIsize::new(chunks as isize),
+        done: AtomicUsize::new(0),
+        helpers: AtomicUsize::new(0),
+        panicked: std::sync::atomic::AtomicBool::new(false),
+    };
+    let at = &raw const task;
+    NESTED.lock().unwrap_or_else(|e| e.into_inner()).push(NestedAt(at));
+    let mine = run_pieces(&task);
+    NESTED_BY[0].fetch_add(mine, Ordering::Relaxed);
+    let mut turns = 0u32;
+    while task.done.load(Ordering::Acquire) < chunks {
+        wait_turn(&mut turns);
+    }
+    NESTED.lock().unwrap_or_else(|e| e.into_inner()).retain(|n| n.0 != at);
+    // Out of the list: no helper takes it now; those that took it let go.
+    while task.helpers.load(Ordering::Acquire) != 0 {
+        wait_turn(&mut turns);
+    }
+    assert!(!task.panicked.load(Ordering::Relaxed), "a nested wide job panicked");
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+    if made.is_power_of_two() && made >= 16 {
+        let [own, others] = nested_pieces();
+        tracing::info!(
+            "work spread from inside spread work (VICTORY_WIDE_NESTED=1): {made} times since the start, {own} pieces done \
+             by the thread that spread it, {others} by threads whose own chunks were done"
+        );
+    }
+}
+
+/// Runs pieces of the open [`Nested`] work; whether there were any.
+fn help_nested() -> bool {
+    let mut any = false;
+    loop {
+        let task = {
+            let open = NESTED.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: listed, so alive (`run_nested`), and held below
+            // through `helpers` before the lock is let go.
+            let Some(n) = open.iter().find(|n| unsafe { (*n.0).rem.load(Ordering::Acquire) } > 0) else {
+                return any;
+            };
+            let task = unsafe { &*n.0 };
+            task.helpers.fetch_add(1, Ordering::AcqRel);
+            task
+        };
+        let ran = run_pieces(task);
+        task.helpers.fetch_sub(1, Ordering::AcqRel);
+        if ran > 0 {
+            NESTED_BY[1].fetch_add(ran, Ordering::Relaxed);
+            any = true;
+        }
+    }
+}
+
+/// With its own chunks of spread work done: helps with nested work
+/// ([`help_nested`]) while another thread is still in a chunk, which may
+/// spread some (`VICTORY_WIDE_NESTED=1`; otherwise at once back).
+fn help_nested_while_active(workers: &Workers) {
+    if !wide_nested() {
+        return;
+    }
+    let mut turns = 0u32;
+    while workers.scoped_active.load(Ordering::Acquire) > 0 {
+        if help_nested() {
+            turns = 0;
+        } else {
+            wait_turn(&mut turns);
+        }
+    }
+}
+
+/// A turn of waiting awake: a few spins, then the core to others.
+fn wait_turn(turns: &mut u32) {
+    *turns += 1;
+    if *turns < 64 {
+        for _ in 0..16 {
+            std::hint::spin_loop();
+        }
+    } else {
+        std::thread::yield_now();
+    }
+}
+
 /// Zero-allocation scoped parallel chunked iteration over `0..len` in steps
 /// of `grain`, running on the persistent `victory-wide` helpers and this thread.
 /// Shares `workers.queue` directly (1 lock on entry, 0 locks on exit for
@@ -3019,6 +3198,10 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
         }
     };
     if !claimed {
+        if wide_nested() {
+            run_nested(work, len, grain, chunks);
+            return;
+        }
         let mut lo = 0;
         while lo < len {
             let hi = (lo + grain).min(len);
@@ -3041,8 +3224,18 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
             }
             let chunk_idx = chunks - prev as usize;
             let lo = chunk_idx * grain;
+            workers.scoped_active.fetch_add(1, Ordering::AcqRel);
+            // (Counted down on a panic too: the helpers wait on it.)
+            struct Done<'a>(&'a AtomicUsize);
+            impl Drop for Done<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _done = Done(&workers.scoped_active);
             f(lo, (lo + grain).min(len));
         }
+        help_nested_while_active(workers);
     }));
     workers.scoped_rem.store(0, Ordering::Release);
     workers.busy_at.store(now_us(), Ordering::Relaxed);
@@ -3560,6 +3753,37 @@ mod wide_tests {
             });
         });
         assert_eq!(total.load(Ordering::Relaxed), 32);
+    }
+
+    /// With `VICTORY_WIDE_NESTED`: a long split inside one chunk of spread
+    /// work is done once piece by piece, and threads whose own chunks are
+    /// done take pieces of it.
+    #[test]
+    fn nested_work_is_helped_by_threads_whose_chunks_are_done() {
+        super::NESTED_IN_TESTS.store(true, Ordering::Relaxed);
+        let before = super::nested_pieces()[1];
+        const PIECES: usize = 256;
+        let hits: Vec<AtomicUsize> = (0..PIECES).map(|_| AtomicUsize::new(0)).collect();
+        let others = AtomicUsize::new(0);
+        super::wide_each_scoped(4, 1, &|lo, _| {
+            if lo != 0 {
+                others.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            super::wide_each_scoped(PIECES, 1, &|a, b| {
+                for slot in &hits[a..b] {
+                    slot.fetch_add(1, Ordering::Relaxed);
+                }
+                busy(20);
+            });
+        });
+        super::NESTED_IN_TESTS.store(false, Ordering::Relaxed);
+        assert_eq!(others.load(Ordering::Relaxed), 3);
+        for (i, slot) in hits.iter().enumerate() {
+            assert_eq!(slot.load(Ordering::Relaxed), 1, "piece {i}");
+        }
+        assert!(super::nested_pieces()[1] > before, "no other thread took a piece");
+        assert!(super::NESTED.lock().unwrap().is_empty());
     }
 
     /// What a pass costs beyond its work (`VICTORY_PASSES_HOT`): passes of

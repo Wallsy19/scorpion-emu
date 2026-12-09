@@ -348,6 +348,10 @@ struct Live {
     bars: super::fg_rect::Bars,
     /// Presents in a row without a prepare dispatch (for [`prepare_grace`]).
     missed: u32,
+    /// With [`async_workloads`]: copies of the colour without the interface,
+    /// in turn, each left in the common state ([`for_compute`]).
+    hudless_copies: Vec<ID3D12Resource>,
+    hudless_next: usize,
 }
 
 // SAFETY: FidelityFX contexts, used under the lock by one thread at a time.
@@ -628,7 +632,7 @@ fn make_swap_chain(
         swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None,
         frame_id: 0, refused: None, ml, missing_camera: Default::default(), reset_history: true,
         first_present_count: None, generated_start: 0, prepare_start: 0, reported_presents: false,
-        bars: super::fg_rect::Bars::new(), missed: 0,
+        bars: super::fg_rect::Bars::new(), missed: 0, hudless_copies: Vec::new(), hudless_next: 0,
     });
     ML_ACTIVE.store(ml.is_some(), Release);
     SWAP_CHAIN.store(true, Release);
@@ -950,6 +954,10 @@ pub(crate) fn before_present(
         frame_generation_enabled: on,
         allow_async_workloads: async_workloads(),
         hudless_color: match (&hudless, on) {
+            (Some((texture, state)), true) if async_workloads() => match for_compute(device, list, (&mut live.hudless_copies, &mut live.hudless_next), texture, *state) {
+                Some(copy) => Resource::texture(&copy, D3D12_RESOURCE_STATE_COMMON.0 as u32),
+                None => Resource::NONE,
+            },
             (Some((texture, state)), true) => Resource::texture(texture, *state),
             _ => Resource::NONE,
         },
@@ -1112,7 +1120,9 @@ fn prepare_grace() -> u32 {
 /// `VICTORY_FSR_ASYNC=1`: FidelityFX may run the generated frame's work on
 /// its own compute queue beside the title's next frame instead of in line on
 /// the presenting queue (AMD's allowAsyncWorkloads). Off: on an RTX 2060 the game
-/// closed without a word the moment generation turned on at load-in (run 60, 2026-12-03).
+/// closed without a word the moment generation turned on at load-in (run 60, 2026-12-03),
+/// with the colour without the interface handed over in a state a compute list may not
+/// name; it now goes as a copy in the common state ([`for_compute`]).
 fn async_workloads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1120,6 +1130,79 @@ fn async_workloads() -> bool {
         tracing::info!(on, "FSR 3 frame generation: work on its own compute queue (VICTORY_FSR_ASYNC)");
         on
     })
+}
+
+/// With [`async_workloads`]: a copy of `texture` (in `state`, which it is in
+/// again after `list`), taken in `list` and left in the common state, which
+/// the compute queue FidelityFX generates on may read it in.
+///
+/// Why: on its own queue FidelityFX reads the colour without the interface
+/// there, from the state it is told, with barriers recorded on that queue.
+/// On Series S that colour is the title's scene plane, in the pixel and
+/// non-pixel shader read state (0xc0), and a compute list may not name pixel
+/// shader states: run 60 (2026-12-03, RTX 2060) closed at the first present
+/// with generation on, and the driver reported a GPU engine fault
+/// (nvlddmkm event 153) that morning. The copy is also the frame's own:
+/// the generated frame is made after the title may have drawn the next
+/// frame into its plane.
+fn for_compute(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    (copies, next): (&mut Vec<ID3D12Resource>, &mut usize),
+    texture: &ID3D12Resource,
+    state: u32,
+) -> Option<ID3D12Resource> {
+    const KEPT: usize = 3;
+    // SAFETY: a live texture.
+    let mut desc = unsafe { texture.GetDesc() };
+    desc.Flags &= !D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    let fits = |copy: &ID3D12Resource| {
+        // SAFETY: a live texture.
+        let have = unsafe { copy.GetDesc() };
+        [have.Width, u64::from(have.Height), u64::from(have.DepthOrArraySize), u64::from(have.MipLevels)]
+            == [desc.Width, u64::from(desc.Height), u64::from(desc.DepthOrArraySize), u64::from(desc.MipLevels)]
+            && have.Format == desc.Format
+    };
+    if copies.first().is_some_and(|c| !fits(c)) {
+        // (Another size: those still read by queued presents stay alive
+        // through FidelityFX's own references until they have run.)
+        copies.clear();
+    }
+    if copies.len() < KEPT {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions; the out pointer is ours.
+        let ok = unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+        };
+        match (ok, made) {
+            (Ok(()), Some(made)) => copies.push(made),
+            (error, _) => {
+                once!(warn, ?error, "FSR 3 frame generation: no copy of the colour without the interface for its own queue; generation goes without it");
+                return None;
+            }
+        }
+    }
+    let at = *next % copies.len();
+    *next = next.wrapping_add(1);
+    let copy = copies[at].clone();
+    let state = D3D12_RESOURCE_STATES(state as i32);
+    let mut before = vec![crate::host::transition(&copy, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)];
+    if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+        before.push(crate::host::transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+    }
+    let mut after = vec![crate::host::transition(&copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)];
+    if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+        after.push(crate::host::transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state));
+    }
+    // SAFETY: both live; the states are those `list` has them in.
+    unsafe {
+        list.ResourceBarrier(&before);
+        list.CopyResource(&copy, texture);
+        list.ResourceBarrier(&after);
+    }
+    once!(info, format = desc.Format.0, state = format_args!("{:#x}", state.0), "FSR 3 frame generation on its own queue: the colour without the interface goes as a copy in the common state");
+    Some(copy)
 }
 
 /// `VICTORY_FSR_FRAMEGEN_DEBUG=1`: tear and pacing lines drawn.

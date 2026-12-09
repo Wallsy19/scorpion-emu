@@ -115,7 +115,17 @@ pub(crate) mod stat {
     pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
     pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    /// The parts of the frame line's "copying back" not timed above: from
+    /// the landing's start to the copies in the card's memory (slots given
+    /// back, the flights' ranges joined, the copies in the PC's memory to
+    /// look through made); from which pieces to fetch to the fetch (the
+    /// fetch's buffer made room in; with `VICTORY_LAND_CAPTURE` the captured
+    /// pieces' merge too, which [`CARD`] counts as well); after the merge
+    /// (the fetch's notes, the sends it ran behind told).
+    pub(crate) const PREP: usize = 26;
+    pub(crate) const PRE_FETCH: usize = 27;
+    pub(crate) const AFTER: usize = 28;
+    pub(crate) const COUNT: usize = 29;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -156,7 +166,8 @@ pub(crate) fn log(frames: f64) {
          looking through copies in the PC's memory {:.2} ms beside them and {:.2} ms more; merging what was fetched {:.2} ms \
          ({:.2} ms on all threads, {:.0} jobs), merging the others {:.2} ms ({:.2} on all threads); of the threads' time \
          {:.2} ms waiting for the title's bytes going in, {:.2} ms opening or noting guards; then ranges done with {:.2} ms, \
-         read-backs and lists {:.2}, the title told {:.2}, the rest {:.2}",
+         read-backs and lists {:.2}, the title told {:.2}, the rest {:.2}; untimed before: {:.2} ms ahead of the copies in the \
+         card's memory, {:.2} between which pieces and the fetch, {:.2} after the merge",
         u8::from(on()),
         threads(),
         ms(stat::GATHER),
@@ -173,6 +184,9 @@ pub(crate) fn log(frames: f64) {
         ms(stat::READ_BACKS),
         ms(stat::TOLD),
         ms(stat::REST),
+        ms(stat::PREP),
+        ms(stat::PRE_FETCH),
+        ms(stat::AFTER),
     );
     tracing::info!(
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \

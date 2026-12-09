@@ -413,7 +413,7 @@ pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
 
 extern "system" fn report_unhandled(info: *const c_void) -> i32 {
     host::report_unhandled(info);
-    match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
+    let verdict = match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {
             type Filter = extern "system" fn(*const c_void) -> i32;
@@ -421,7 +421,13 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
             let filter: Filter = unsafe { std::mem::transmute(filter) };
             filter(info)
         }
+    };
+    // Searching on means the system's error reporting, which can copy the
+    // whole process to disk: the title's handler is done, so end here.
+    if verdict == 0 {
+        host::end_unhandled(info);
     }
+    verdict
 }
 
 /// See [`exit`]; only the current process is logged.
@@ -1430,6 +1436,11 @@ mod host {
         unsafe { victory_loader::report_unhandled(info.cast()) };
     }
 
+    pub(super) fn end_unhandled(info: *const c_void) {
+        // SAFETY: as above.
+        unsafe { victory_loader::end_unhandled(info.cast()) };
+    }
+
     pub(super) fn note_title_output(line: &str) {
         victory_loader::note_title_output(line);
     }
@@ -1555,6 +1566,8 @@ mod host {
     pub(super) fn set_unhandled_exception_filter(_: extern "system" fn(*const c_void) -> i32) {}
 
     pub(super) fn report_unhandled(_: *const c_void) {}
+
+    pub(super) fn end_unhandled(_: *const c_void) {}
 
     pub(super) fn note_title_output(_: &str) {}
 

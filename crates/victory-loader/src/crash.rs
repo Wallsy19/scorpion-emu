@@ -120,13 +120,66 @@ fn title_output() -> String {
     said.iter().map(|l| format!("  title said: {l}\n")).collect()
 }
 
+/// `VICTORY_SYSTEM_CRASH_REPORT=1`: an exception nobody handled goes on to
+/// the system's error reporting, as it did before [`end_unhandled`].
+static SYSTEM_REPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long [`end_unhandled`] gives the log's writer thread to put out
+/// what is queued: the last lines before the crash.
+const LOG_DRAIN: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Ends the process after an exception nobody handled (the filters said
+/// `EXCEPTION_CONTINUE_SEARCH`), with its code as the exit code, as the
+/// system would. Done here so the system's error reporting never runs:
+/// where a PC keeps full crash dumps (`LocalDumps`, `DumpType` 2), it
+/// copies all of the process's memory, tens of GB, and the PC all but
+/// froze (run 83, 12-07). The crash log has the record by then, and the
+/// title's own handler has written its report and dump.
+/// `VICTORY_SYSTEM_CRASH_REPORT=1` returns instead, to let the system go on.
+///
+/// # Safety
+/// `info` comes from the system, for an exception being dispatched.
+pub unsafe fn end_unhandled(info: *const EXCEPTION_POINTERS) {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+    if SYSTEM_REPORT.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: forwarded from the caller.
+    let code = unsafe { exit_code(info) };
+    std::thread::sleep(LOG_DRAIN);
+    // SAFETY: ends this process.
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
+}
+
+/// The exit code the system gives a process an exception ended: the
+/// exception's code (1 when there is no record).
+///
+/// # Safety
+/// `info` is null or valid exception pointers.
+unsafe fn exit_code(info: *const EXCEPTION_POINTERS) -> u32 {
+    // SAFETY: as the caller promises.
+    match unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) } {
+        Some(record) => record.ExceptionCode as u32,
+        None => 1,
+    }
+}
+
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
-        unsafe { report_unhandled(info) };
+        unsafe {
+            report_unhandled(info);
+            end_unhandled(info);
+        }
         EXCEPTION_CONTINUE_SEARCH
     }
+    // Read now: the environment's lock may be held when a crash comes.
+    SYSTEM_REPORT.store(
+        std::env::var_os("VICTORY_SYSTEM_CRASH_REPORT").is_some_and(|v| v == "1"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -960,6 +1013,25 @@ mod tests {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
+
+    /// A process an exception ended exits with the exception's code.
+    #[test]
+    fn an_unhandled_exception_ends_with_its_code() {
+        // SAFETY: plain data, all zeroes valid.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        let info = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: null_mut(),
+        };
+        // SAFETY: valid pointers, or null.
+        unsafe {
+            assert_eq!(exit_code(&info), 0xC000_0005);
+            assert_eq!(exit_code(std::ptr::null()), 1);
+            let empty = EXCEPTION_POINTERS { ExceptionRecord: null_mut(), ContextRecord: null_mut() };
+            assert_eq!(exit_code(&empty), 1);
+        }
+    }
 
     #[test]
     fn concurrent_crash_records_stay_together() {

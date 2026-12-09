@@ -52,6 +52,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
     let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
+    // Moving textures out of the emptiest blocks to give them back
+    // (`crate::resource::compact_move_on`), no empty one is kept while the
+    // card is over its budget: two kept were 128 MB of it in run 92.
+    let over = memory.is_some_and(|[budget, used, ..]| used > budget);
+    let texture_limit = if over && crate::resource::compact_move_on() { 0 } else { texture_limit };
     SPARES.store(texture_limit, Ordering::Relaxed);
     let critical = crate::residency::critical_commit();
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
@@ -1333,6 +1338,114 @@ pub(crate) fn sparse_texture_blocks(per_mille: u64) -> std::collections::HashSet
     sparse
 }
 
+/// The pool `texture`'s piece goes back to (its address) and the piece;
+/// `None` when it was not cut from a block. As [`block_of`].
+fn piece_of(texture: &ID3D12Resource) -> Option<(usize, Piece)> {
+    let mut size = std::mem::size_of::<*mut c_void>() as u32;
+    let mut unknown: *mut c_void = std::ptr::null_mut();
+    // SAFETY: as in `block_of`.
+    unsafe {
+        texture.GetPrivateData(&KEY, &mut size, Some((&raw mut unknown).cast())).ok()?;
+        if unknown.is_null() {
+            return None;
+        }
+        let reclaim = &*unknown.cast::<Reclaim>();
+        let at = (std::ptr::from_ref(reclaim.to) as usize, reclaim.piece);
+        release(unknown);
+        Some(at)
+    }
+}
+
+/// Textures moved out of the emptiest blocks (`crate::resource`'s compaction
+/// with `VICTORY_COMPACT_MOVE=1`): the blocks to empty, and a copy of the free
+/// ranges of the other blocks that hold something, fullest first, from which
+/// each planned move takes its piece as the texture pass will cut it then
+/// ([`fullest_first`]): a move is planned only where it has a place, and two
+/// moves never count on the same hole.
+pub(crate) struct MovePlan {
+    pub(crate) from: std::collections::HashSet<(usize, usize)>,
+    into: Vec<(usize, u64, Ranges)>,
+}
+
+/// The texture blocks under `per_mille` thousandths full to empty, at most
+/// `most` of each pool, the emptiest first, as long as what they hold is at
+/// most half of what lies free in the pool's other blocks that hold
+/// something (an empty block is no place to move to: moved there, nothing
+/// would be given back); `None` if there are none.
+pub(crate) fn move_plan(per_mille: u64, most: usize) -> Option<MovePlan> {
+    let mut plan = MovePlan { from: std::collections::HashSet::new(), into: Vec::new() };
+    for pool in [&TEXTURES, &SMALL] {
+        let at = std::ptr::from_ref(pool) as usize;
+        let pool = lock(pool);
+        let blocks: Vec<Option<(u64, u64, u64)>> =
+            pool.blocks.iter().map(|b| b.as_ref().map(|b| (b.held, b.size, b.free.0.values().sum::<u64>()))).collect();
+        let chosen = to_empty(&blocks, per_mille, most);
+        for (i, b) in pool.blocks.iter().enumerate() {
+            if let Some(b) = b
+                && b.held > 0
+                && !chosen.contains(&i)
+            {
+                plan.into.push((at, b.held, Ranges(b.free.0.clone())));
+            }
+        }
+        plan.from.extend(chosen.into_iter().map(|i| (at, i)));
+    }
+    plan.into.sort_by_key(|e| std::cmp::Reverse(e.1));
+    (!plan.from.is_empty()).then_some(plan)
+}
+
+/// The blocks [`move_plan`] empties, from each block's held bytes, size and
+/// free bytes (`None`: no block there).
+fn to_empty(blocks: &[Option<(u64, u64, u64)>], per_mille: u64, most: usize) -> std::collections::HashSet<usize> {
+    let mut sparse: Vec<(u64, usize)> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let (held, size, _) = (*b)?;
+            (held > 0 && held.saturating_mul(1000) < size.saturating_mul(per_mille)).then_some((held, i))
+        })
+        .collect();
+    sparse.sort_unstable();
+    let mut chosen = std::collections::HashSet::new();
+    let mut moving = 0u64;
+    for (held, i) in sparse {
+        if chosen.len() >= most {
+            break;
+        }
+        chosen.insert(i);
+        let room: u64 = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(j, b)| b.filter(|&(held, ..)| held > 0 && !chosen.contains(&j)).map(|(.., free)| free))
+            .sum();
+        if moving + held > room / 2 {
+            chosen.remove(&i);
+            break;
+        }
+        moving += held;
+    }
+    chosen
+}
+
+impl MovePlan {
+    /// Whether host texture `texture` lies in a block to empty and a piece
+    /// like its own has a place in another block of its pool, which this
+    /// takes for it.
+    pub(crate) fn take(&mut self, texture: &ID3D12Resource) -> bool {
+        let Some((at, piece)) = piece_of(texture) else {
+            return false;
+        };
+        if !self.from.contains(&(at, piece.block)) {
+            return false;
+        }
+        // Its new piece lies at the alignment its old one does (64 KiB, or
+        // 4 KiB for a small texture placed so).
+        let align = if piece.start.is_multiple_of(64 << 10) { 64 << 10 } else { 4 << 10 };
+        let best = best_fit();
+        self.into.iter_mut().any(|(pool, _, free)| *pool == at && free.take_with(piece.len, align, best).is_some())
+    }
+}
+
 /// Makes `texture` (a texture or a buffer) give `piece` back to `to` when
 /// the last reference to it goes.
 fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static Mutex<Pool<ID3D12Heap>>) {
@@ -1604,6 +1717,26 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The texture move empties the emptiest blocks first, only those that
+    /// hold something, while what they hold fits half the free part of the
+    /// other blocks that hold something (an empty block is no place to go).
+    #[test]
+    fn the_move_empties_the_emptiest_blocks_that_fit_the_others_holes() {
+        const MB: u64 = 1 << 20;
+        let b = |held: u64| Some((held * MB, 64 * MB, (64 - held) * MB));
+        // 5 MB and 10 MB held; 40 and 50 MB held elsewhere (24 + 14 MB free);
+        // an empty block and a let-go one.
+        let blocks = [b(40), b(5), None, b(10), b(0), b(50)];
+        assert_eq!(to_empty(&blocks, 400, 2), [1, 3].into_iter().collect());
+        assert_eq!(to_empty(&blocks, 400, 1), [1].into_iter().collect());
+        // Under 10 % full: the 5 MB one alone.
+        assert_eq!(to_empty(&blocks, 100, 2), [1].into_iter().collect());
+        // Too little room in the others: 20 MB held, 14 MB free elsewhere.
+        assert!(to_empty(&[b(20), b(50)], 400, 2).is_empty());
+        // The free part of empty blocks does not count.
+        assert!(to_empty(&[b(20), b(0), b(0)], 400, 2).is_empty());
+    }
 
     /// What size of buffer is cut from a block, and the piece it takes.
     #[test]
