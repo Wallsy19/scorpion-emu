@@ -4930,8 +4930,9 @@ fn reclaim_dead_render_targets_with(
     let mut slot_candidates: Vec<(usize, usize, u64, bool, bool)> = Vec::new();
     // For the line every minute ([`idle_targets_line`]): the title's targets
     // with a host copy, those idle a minute and more, and the bytes of their
-    // console layouts.
+    // console layouts; then the host copies' own ([`TargetCensus`]).
     let mut census = [0u64; 3];
+    let mut held = TargetCensus::default();
     // Host copies whose residency priority turns: idle (low) or used again
     // (`crate::host::target_priorities`), set once `TEXTURES` is let go.
     let priorities = crate::host::residency_priority_on();
@@ -4986,6 +4987,7 @@ fn reclaim_dead_render_targets_with(
                 census[1] += 1;
                 census[2] += footprint(&r.desc).map_or(0, |f| f.size);
             }
+            held.count(r, used, idle_long, idle_frames);
             let lowered = r.host.lowered.load(Relaxed);
             if priorities && (idle_long || lowered != 0) {
                 let made = if waits { Some(r.host.made.lock().unwrap_or_else(|e| e.into_inner())) } else { made_now(r) };
@@ -5199,8 +5201,77 @@ fn reclaim_dead_render_targets_with(
     DEAD_TARGETS[2].fetch_add(overdrawn_rts, Relaxed);
     DEAD_TARGETS[3].fetch_add(idle_rts, Relaxed);
     DEAD_TARGETS[4].fetch_add(idle_bytes, Relaxed);
-    idle_targets_line(now_ms, census);
+    idle_targets_line(now_ms, census, &held);
     (unmapped_rts, superseded_rts + overdrawn_rts, slot_rts, dead_bytes)
+}
+
+/// What the title targets' host copies hold of the card, for
+/// [`idle_targets_line`]: the card's bytes of all of them and of those idle a
+/// minute and more; of the idle ones, by what holds them besides their title
+/// target (another holder of the copy, such as a list or the copy queue; a
+/// descriptor slot or another reference to the texture; nothing: they could
+/// go now), and those whose lock was held (in use) at the look; and the idle
+/// ones' bytes by how long they have been idle (5 and 20 minutes and more).
+///
+/// Why: run 94 (2026-12-09) ended with 1,064 targets, 574 of them unused a
+/// minute and more (754 MB of their console layouts), the card 0.4-0.7 GB
+/// over its budget, and `VICTORY_IDLE_TARGETS_MS=60000` let go of none: one a
+/// slot still shows stays. Whether the idle ones are dead (drawn once, never
+/// read again) or kept for later (a shadow map, a probe) decides whether any
+/// can go without changing the picture.
+#[cfg(windows)]
+#[derive(Default)]
+struct TargetCensus {
+    bytes: u64,
+    idle_bytes: u64,
+    /// Idle ones: (how many, their bytes) held by another holder of the copy,
+    /// by a slot or reference to the texture, by nothing, and in use.
+    by_copy: [u64; 2],
+    by_slot: [u64; 2],
+    free: [u64; 2],
+    busy: u64,
+    /// Idle ones' (how many, bytes) idle 5 minutes and more, and 20.
+    five: [u64; 2],
+    twenty: [u64; 2],
+}
+
+#[cfg(windows)]
+impl TargetCensus {
+    fn count(&mut self, r: &Resource, used: u64, idle_long: bool, idle_frames: u64) {
+        let Some(made) = made_now(r) else {
+            if idle_long {
+                self.busy += 1;
+            }
+            return;
+        };
+        let Some((host, twin)) = made.as_ref() else { return };
+        let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
+        self.bytes += bytes;
+        if !idle_long {
+            return;
+        }
+        self.idle_bytes += bytes;
+        let add = |to: &mut [u64; 2]| {
+            to[0] += 1;
+            to[1] += bytes;
+        };
+        let twin_held = twin.as_ref().is_some_and(|t| {
+            std::sync::Arc::strong_count(&t.colour) > 1 || crate::host::references(&t.colour.texture) > 1
+        });
+        if std::sync::Arc::strong_count(host) > 1 {
+            add(&mut self.by_copy);
+        } else if crate::host::references(&host.texture) > 1 || twin_held {
+            add(&mut self.by_slot);
+        } else {
+            add(&mut self.free);
+        }
+        if crate::host::long_ago(used, 5 * 60_000, idle_frames) {
+            add(&mut self.five);
+        }
+        if crate::host::long_ago(used, 20 * 60_000, idle_frames) {
+            add(&mut self.twenty);
+        }
+    }
 }
 
 /// How long a title target's host copy must have been unused to count as
@@ -5218,7 +5289,7 @@ const IDLE_TARGET_MS: u64 = 60_000;
 /// idle one cannot simply go: this says how much a way to let them go
 /// (written back first) would give.
 #[cfg(windows)]
-fn idle_targets_line(now_ms: u64, [targets, idle, bytes]: [u64; 3]) {
+fn idle_targets_line(now_ms: u64, [targets, idle, bytes]: [u64; 3], held: &TargetCensus) {
     use std::sync::atomic::Ordering::Relaxed;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let next = NEXT.load(Relaxed);
@@ -5242,6 +5313,26 @@ fn idle_targets_line(now_ms: u64, [targets, idle, bytes]: [u64; 3]) {
         DEAD_TARGETS[4].load(Relaxed) >> 20,
         TARGETS_LOW[0].load(Relaxed),
         TARGETS_LOW[1].load(Relaxed),
+    );
+    let mb = |b: u64| b >> 20;
+    tracing::info!(
+        "title targets' host copies on the card: {} MB, {} MB of them unused {} s and more; of those idle ones held besides \
+         their title target by another holder of the copy {} ({} MB), by a descriptor slot or another reference {} ({} MB), \
+         by nothing {} ({} MB), in use at the look {}; idle 5 minutes and more {} ({} MB), 20 minutes and more {} ({} MB)",
+        mb(held.bytes),
+        mb(held.idle_bytes),
+        IDLE_TARGET_MS / 1000,
+        held.by_copy[0],
+        mb(held.by_copy[1]),
+        held.by_slot[0],
+        mb(held.by_slot[1]),
+        held.free[0],
+        mb(held.free[1]),
+        held.busy,
+        held.five[0],
+        mb(held.five[1]),
+        held.twenty[0],
+        mb(held.twenty[1]),
     );
 }
 
