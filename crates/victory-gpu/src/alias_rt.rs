@@ -13,7 +13,14 @@
 //! mapped 1:1 onto lazy 16 MiB Tier-2 `ID3D12Heap` chunks indexed by the title's
 //! physical `(section, page_index)`, matching console VRAM usage while emitting
 //! D3D12 aliasing barriers on write transitions.
-
+//!
+//! A texture that takes its memory over must also say that what lay there is
+//! gone (`HostList::renew`): its compression data lies in the same memory, and
+//! drawn over another texture's it shows as blocks of old picture, which is
+//! what kept this off. The title's barrier out of no layout says when
+//! (`crate::list::renewals`). That, and the pair of formats kept apart
+//! ([`apart`]), are from VODKA's `poolheap.rs` and `barriers.rs`
+//! (GPL-3.0-or-later), written anew for this tree.
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +43,46 @@ const MAX_SECTION_BYTES: u64 = 2 << 30;
 /// Stats: aliased textures created, virtual bytes saved (sum of their nominal sizes),
 /// physical heap bytes allocated, overflow tiles used, fallback count.
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Take-overs the title asked for, those of first uses, title barriers passed
+/// over because they name some subresources only, and textures kept apart.
+pub(crate) static TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The state a list's books give a texture it takes over before any other use:
+/// the prelude does not move it.
+pub(crate) const RENEWED: u32 = u32::MAX;
+
+/// Counts a take-over.
+pub(crate) fn count_renewal(asked: bool) {
+    TAKEN[usize::from(!asked)].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn count_partial() {
+    TAKEN[2].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The host state for the layout a title's barrier takes a texture to, of
+/// those it can be renewed in (0: another).
+pub(crate) fn state_of(layout: u32) -> u32 {
+    match layout {
+        2 => 0x4,
+        3 => 0x8,
+        4 => 0x10,
+        _ => 0,
+    }
+}
+
+/// The state a texture of `flags` is renewed in (`wanted` if it can be
+/// written in it, else what its kind is drawn in), with its layout and access.
+pub(crate) fn renewed(flags: u32, wanted: u32) -> Option<(u32, D3D12_BARRIER_LAYOUT, D3D12_BARRIER_ACCESS)> {
+    // (flag of the texture, state, layout, access)
+    let kinds = [
+        (0x1, 0x4, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET),
+        (0x2, 0x10, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE),
+        (0x4, 0x8, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+    ];
+    let mut may = kinds.into_iter().filter(|k| flags & k.0 != 0);
+    may.clone().find(|k| k.1 == wanted).or_else(|| may.next()).map(|k| (k.1, k.2, k.3))
+}
 const ST_COUNT: usize = 0;
 const ST_VIRTUAL: usize = 1;
 const ST_PHYSICAL: usize = 2;
@@ -47,6 +94,23 @@ const ST_FALLBACK: usize = 4;
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_TARGETS").is_some_and(|v| v == "1"))
+}
+
+/// With the frame-rate line: what was taken over since the last one.
+pub(crate) fn log(frames: f64) {
+    if !on() {
+        return;
+    }
+    let per = |n: usize| TAKEN[n].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
+    tracing::info!(
+        "shared targets (VICTORY_ALIAS_TARGETS): {} made in {} MB of memory; taken over per frame: {:.1} as the title says, {:.1} on first use, {:.1} left out (some subresources only); {} kept apart by format",
+        STATS[ST_COUNT].load(Ordering::Relaxed),
+        allocated_bytes() >> 20,
+        per(0),
+        per(1),
+        per(2),
+        TAKEN[3].load(Ordering::Relaxed),
+    );
 }
 
 /// Physical local VRAM bytes currently held by aliased RT heap chunks.
@@ -75,7 +139,7 @@ fn tiers(device: &ID3D12Device) -> (bool, i32) {
             heap_tier = opts.ResourceHeapTier.0,
             tiled_tier = tiled,
             supported = heap2 && tiled >= D3D12_TILED_RESOURCES_TIER_2.0,
-            "physical-page transient RT aliasing (VICTORY_ALIAS_TARGETS=0: off)"
+            "physical-page transient RT aliasing (VICTORY_ALIAS_TARGETS=1: on)"
         );
         (heap2, tiled)
     })
@@ -134,12 +198,33 @@ unsafe impl Send for OverflowPool {}
 /// RAII lease of overflow tiles from [`OverflowPool`]. Returned to the pool's
 /// free list when the owning `HostTexture` drops (after GPU fence retirement)
 /// or if [`try_create`] fails before constructing a `HostTexture`.
-pub(crate) struct OverflowLease(Vec<(usize, u32)>);
+pub(crate) struct OverflowLease {
+    tiles: Vec<(usize, u32)>,
+    /// The heaps the texture's tiles lie in: the title may free its pages
+    /// (`section_gone`) while a flight still uses the texture.
+    _heaps: Vec<ID3D12Heap>,
+    /// Its entry in `State::textures` (0: none).
+    entry: u64,
+}
+
+// SAFETY: `ID3D12Heap` is free-threaded in D3D12.
+unsafe impl Send for OverflowLease {}
+// SAFETY: as above; nothing is reached through a shared reference.
+unsafe impl Sync for OverflowLease {}
+
+impl OverflowLease {
+    fn new(tiles: Vec<(usize, u32)>) -> Self {
+        Self { tiles, _heaps: Vec::new(), entry: 0 }
+    }
+}
 
 impl Drop for OverflowLease {
     fn drop(&mut self) {
-        if !self.0.is_empty() {
-            release_overflow_tiles(&mut self.0);
+        if !self.tiles.is_empty() {
+            release_overflow_tiles(&mut self.tiles);
+        }
+        if self.entry != 0 {
+            STATE.lock().unwrap_or_else(|e| e.into_inner()).textures.retain(|t| t.entry != self.entry);
         }
     }
 }
@@ -329,6 +414,17 @@ impl<T: Clone> ListAliasTracker<T> {
         false
     }
 
+    /// Resource `serial` takes the pages of `fp` over here, with the barriers
+    /// for it recorded by the caller.
+    pub(crate) fn take_over(&mut self, serial: u64, fp: &AliasFootprint) {
+        for &(start, count) in &fp.ranges {
+            insert_range(&mut self.touched, fp.section, start, start.saturating_add(count), serial);
+        }
+        if self.writes.last().is_none_or(|w| w.serial != serial) {
+            self.writes.push(FinalWrite { serial, footprint: fp.clone() });
+        }
+    }
+
     /// Resolves which `prelude_candidates` need a prelude aliasing barrier against
     /// `owners`, then updates `owners` with every write recorded in this list.
     pub(crate) fn resolve_prelude(&self, owners: &mut OwnerTable) -> Vec<T> {
@@ -426,6 +522,35 @@ struct State {
     sections: HashMap<usize, HashMap<u32, HeapChunk>>,
     overflow: Option<OverflowPool>,
     owners: OwnerTable,
+    /// The float targets that share pages now, for [`apart`].
+    textures: Vec<Sharing>,
+}
+
+/// A live texture on shared pages.
+struct Sharing {
+    entry: u64,
+    format: i32,
+    footprint: AliasFootprint,
+}
+
+/// The float colour formats the title draws its lit scene in.
+fn lit(d: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Flags.0 & 5 != 0
+        && matches!(d.Format, DXGI_FORMAT_R11G11B10_FLOAT | DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT)
+}
+
+/// Whether two lit float targets must not share pages: of different formats,
+/// on some of the same pages but not on all. The title has both in use at once
+/// where their used texels do not meet on the console; here a tile holds other
+/// texels, and the one's show in the other as bright fringes.
+fn apart(a: (i32, &AliasFootprint), b: (i32, &AliasFootprint)) -> bool {
+    let ((format_a, a), (format_b, b)) = (a, b);
+    format_a != format_b
+        && a.section == b.section
+        && a.ranges != b.ranges
+        && a.ranges.iter().any(|&(x, n)| b.ranges.iter().any(|&(y, m)| x < y + m && y < x + n))
 }
 
 static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(Default::default);
@@ -537,7 +662,7 @@ fn release_overflow_tiles(tiles: &mut Vec<(usize, u32)>) {
 /// reusing freed tiles from dropped aliased RTs before growing a new 4 MiB Tier-2 heap.
 fn take_overflow_tiles(device: &ID3D12Device, count: usize) -> Option<(Vec<(usize, ID3D12Heap, u32)>, OverflowLease)> {
     if count == 0 {
-        return Some((Vec::new(), OverflowLease(Vec::new())));
+        return Some((Vec::new(), OverflowLease::new(Vec::new())));
     }
     let mut out = Vec::with_capacity(count);
     let mut leased = Vec::with_capacity(count);
@@ -568,7 +693,7 @@ fn take_overflow_tiles(device: &ID3D12Device, count: usize) -> Option<(Vec<(usiz
         }
     }
     STATS[ST_OVERFLOW].fetch_add(count as u64, Ordering::Relaxed);
-    Some((out, OverflowLease(leased)))
+    Some((out, OverflowLease::new(leased)))
 }
 
 #[derive(Clone)]
@@ -617,6 +742,18 @@ pub(crate) fn try_create(
     if section_bytes == 0 || section_bytes > MAX_SECTION_BYTES || pages.is_empty() {
         return None;
     }
+    create_on(host, desc, state, clear, section, &pages)
+}
+
+/// As [`try_create`], on `pages` of the title's section `section`.
+fn create_on(
+    host: &Host,
+    desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+    section: usize,
+    pages: &[u32],
+) -> Option<(ID3D12Resource, AliasFootprint, OverflowLease)> {
     let mut d = *desc;
     d.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
     d.Alignment = 0;
@@ -674,8 +811,28 @@ pub(crate) fn try_create(
         );
         return None;
     }
+    let footprint = AliasFootprint::new(section, &pages[..total.min(pages.len())]);
+    let shared = lit(&d).then(|| {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if st.textures.iter().any(|t| apart((t.format, &t.footprint), (d.Format.0, &footprint))) {
+            return None;
+        }
+        let entry = NEXT.fetch_add(1, Ordering::Relaxed);
+        st.textures.push(Sharing { entry, format: d.Format.0, footprint: footprint.clone() });
+        Some(entry)
+    });
+    if shared == Some(None) {
+        TAKEN[3].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    // (Dropped on any way out from here, which takes the entry away again.)
+    let mut registered = OverflowLease::new(Vec::new());
+    registered.entry = shared.flatten().unwrap_or(0);
     let chunks = ensure_chunks(&host.device, section, &pages[..total.min(pages.len())])?;
-    let (overflow, overflow_lease) = take_overflow_tiles(&host.device, overflow_needed)?;
+    let (overflow, mut overflow_lease) = take_overflow_tiles(&host.device, overflow_needed)?;
+    overflow_lease.entry = std::mem::take(&mut registered.entry);
+    overflow_lease._heaps = chunks.values().cloned().collect();
     let mut targets: Vec<TileTarget> = Vec::with_capacity(total);
     for &p in &pages[..total.min(pages.len())] {
         let c = p / CHUNK_TILES;
@@ -824,7 +981,6 @@ pub(crate) fn try_create(
             "physical-page transient RT aliasing active"
         );
     }
-    let footprint = AliasFootprint::new(section, &pages[..total.min(pages.len())]);
     Some((texture, footprint, overflow_lease))
 }
 
@@ -971,6 +1127,154 @@ mod tests {
         list2.clear();
         assert!(!list2.has_writes());
         assert!(!list2.record_touch(200, &200, &fp, SRV));
+    }
+
+    #[test]
+    fn lit_targets_of_two_formats_share_all_their_pages_or_none() {
+        let whole = AliasFootprint::new(1, &[0, 1, 2, 3]);
+        let part = AliasFootprint::new(1, &[3, 4]);
+        let past = AliasFootprint::new(1, &[4, 5]);
+        let elsewhere = AliasFootprint::new(2, &[3, 4]);
+        assert!(apart((26, &whole), (10, &part)));
+        assert!(!apart((26, &whole), (10, &whole)));
+        assert!(!apart((26, &whole), (26, &part)));
+        assert!(!apart((26, &whole), (10, &past)));
+        assert!(!apart((26, &whole), (10, &elsewhere)));
+    }
+
+    #[test]
+    fn a_texture_is_renewed_in_the_state_asked_for_or_the_one_it_is_drawn_in() {
+        let state = |flags, wanted| renewed(flags, wanted).map(|r| r.0);
+        assert_eq!(state(5, 0x4), Some(0x4));
+        assert_eq!(state(5, 0x8), Some(0x8));
+        assert_eq!(state(5, 0x80), Some(0x4));
+        assert_eq!(state(2, 0x8), Some(0x10));
+        assert_eq!(state(4, 0), Some(0x8));
+        assert_eq!(state(0, 0x80), None);
+    }
+
+    #[test]
+    fn a_take_over_needs_no_barrier_at_submission() {
+        let mut owners = OwnerTable::default();
+        let fp = AliasFootprint::new(1, &[0, 1]);
+        let mut list = ListAliasTracker::<u64>::default();
+        list.take_over(10, &fp);
+        assert!(!list.record_touch(10, &10, &fp, RTV));
+        // Another takes the pages and the first writes again, unannounced.
+        list.take_over(20, &fp);
+        assert!(list.record_touch(10, &10, &fp, RTV));
+        assert!(list.resolve_prelude(&mut owners).is_empty());
+        assert!(owners.needs_barrier(&fp, 20) && !owners.needs_barrier(&fp, 10));
+    }
+
+    /// Two targets of other formats in turn on the same memory, each drawn in
+    /// parts after it takes the memory over: every texel is the one drawn,
+    /// also where one is read at the start of the list that renews the other.
+    #[test]
+    fn targets_in_turn_on_the_same_memory_hold_only_what_was_drawn() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
+        use std::sync::Arc;
+        const SIDE: u32 = 1024;
+        const ROW: u32 = SIDE * 4;
+        let Some(host) = crate::host::host() else { return };
+        let (heap2, tiled) = tiers(&host.device);
+        if !heap2 || tiled < D3D12_TILED_RESOURCES_TIER_2.0 {
+            return;
+        }
+        let pages: Vec<u32> = (0..64).collect();
+        let make = |format: DXGI_FORMAT| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(SIDE),
+                Height: SIDE,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let (texture, fp, lease) =
+                create_on(host, &desc, D3D12_RESOURCE_STATE_COMMON, None, 0x5EC7, &pages).expect("a texture on shared pages");
+            Arc::new(crate::resource::HostTexture::new_aliased_rt(texture, 0, fp, lease))
+        };
+        // A row of 256 x 1024 rectangles a colour each, in red.
+        let shade = |turn: u32, k: u32| (turn * 4 + k + 1) as f32 / 64.0;
+        let a = make(DXGI_FORMAT_R8G8B8A8_UNORM);
+        let b = make(DXGI_FORMAT_R32_FLOAT);
+        let draw = |list: &crate::host::HostList, copy: &Arc<crate::resource::HostTexture>, turn: u32| {
+            list.renew(copy, 0x4, true);
+            let rtv = host.rtv(Some(&copy.texture), None);
+            for k in 0..4 {
+                let rect = RECT { left: (k * 256) as i32, top: 0, right: (k * 256 + 256) as i32, bottom: SIDE as i32 };
+                // SAFETY: an open list, a live target in the target state.
+                unsafe { list.list.ClearRenderTargetView(rtv, &[shade(turn, k), 0.0, 0.0, 1.0], Some(&[rect])) };
+            }
+        };
+        let copy_out = |list: &crate::host::HostList, copy: &Arc<crate::resource::HostTexture>, format: DXGI_FORMAT| {
+            list.settle(copy, 0x800);
+            let back = host.read_back_buffer(u64::from(ROW * SIDE)).expect("a read-back buffer");
+            let mut to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed pointers the copy never releases.
+                pResource: unsafe { std::mem::transmute_copy(&back) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                ..Default::default()
+            };
+            to.Anonymous.PlacedFootprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: SIDE, Height: SIDE, Depth: 1, RowPitch: ROW },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                ..Default::default()
+            };
+            // SAFETY: an open list, live resources in the copy states.
+            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            back
+        };
+        let check = |back: &ID3D12Resource, turn: u32, float: bool| {
+            let mut at = std::ptr::null_mut();
+            // SAFETY: a read-back buffer of `ROW * SIDE` bytes the card is done with.
+            let texels = unsafe {
+                back.Map(0, None, Some(&mut at)).expect("map");
+                std::slice::from_raw_parts(at.cast::<u32>(), (SIDE * SIDE) as usize)
+            };
+            let wrong = texels
+                .iter()
+                .enumerate()
+                .filter(|&(n, &t)| {
+                    let want = shade(turn, n as u32 % SIDE / 256);
+                    let got = if float { f32::from_bits(t) } else { (t & 0xFF) as f32 / 255.0 };
+                    (got - want).abs() > 0.003
+                })
+                .count();
+            assert_eq!(wrong, 0, "turn {turn}: texels of another picture");
+        };
+        for turn in (0..12).step_by(2) {
+            let first = host.new_list().expect("host list");
+            draw(&first, &a, turn);
+            first.close();
+            let second = host.new_list().expect("host list");
+            // `a` is read here first, then `b` takes its memory.
+            let of_a = copy_out(&second, &a, DXGI_FORMAT_R8G8B8A8_UNORM);
+            draw(&second, &b, turn + 1);
+            let of_b = copy_out(&second, &b, DXGI_FORMAT_R32_FLOAT);
+            second.close();
+            host.execute(&[&first, &second]);
+            check(&of_a, turn, false);
+            check(&of_b, turn + 1, true);
+        }
+        // The section goes while the textures stand: their memory stays.
+        section_gone(0x5EC7);
+        let last = host.new_list().expect("host list");
+        draw(&last, &a, 13);
+        let back = copy_out(&last, &a, DXGI_FORMAT_R8G8B8A8_UNORM);
+        last.close();
+        host.execute(&[&last]);
+        check(&back, 13, false);
     }
 
     #[test]

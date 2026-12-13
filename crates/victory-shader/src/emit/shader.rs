@@ -155,6 +155,14 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host sets to 0. The
+/// programs of a graphics pipeline add it to the row of every other user-data
+/// read (`lower.rs` `user_at`), so the driver compiles a row it cannot know:
+/// NVIDIA's gives old values for some root constants read at a row the code
+/// names, in the pixel programs of mesh pipelines (objects black or flashing).
+/// Off with `VICTORY_USER_ZERO=0`. From VODKA's port of the larp project's
+/// 2811 (GPL-3.0-or-later).
+pub const USER_ZERO: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

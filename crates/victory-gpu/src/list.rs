@@ -2503,6 +2503,8 @@ extern "system" fn clear_rtv(
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
+        let half = rects.filter(|_| crate::resource::ui_halved(record.resource)).map(crate::ui_half::rects);
+        let rects = half.as_deref().or(rects);
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
@@ -2729,6 +2731,8 @@ fn clear_uav_on_host(
     if state != UNORDERED {
         return false;
     }
+    let half = crate::resource::ui_halved(resource).then(|| crate::ui_half::rects(rects));
+    let rects = half.as_deref().unwrap_or(rects);
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     if views.is_none() {
         let heap = |flags| {
@@ -3868,7 +3872,8 @@ const _: () = {
 };
 
 /// Compact narrowed barrier record carried across the thin recording tape.
-/// `kind`: 0 = global, 1 = texture UAV, 2 = buffer.
+/// `kind`: 0 = global, 1 = texture UAV, 2 = buffer, 3 = a texture that
+/// takes over shared memory ([`renewals`]; `sync_after` is its new host state).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct CompactBarrier {
@@ -3877,6 +3882,49 @@ pub(crate) struct CompactBarrier {
     sync_after: u32,
     _pad: u32,
     resource: This,
+}
+
+/// The textures the title's `groups` bring into use with undefined contents
+/// (out of no layout, or with the discard flag), where targets share memory
+/// (`crate::alias_rt`): the title says so each time it puts one target where
+/// another was. Empty without `VICTORY_ALIAS_TARGETS`. A barrier on only some
+/// of a texture's subresources is passed over, and counted.
+pub(crate) fn renewals(count: u32, groups: *const u8) -> Vec<CompactBarrier> {
+    const UNDEFINED: u32 = u32::MAX;
+    const DISCARD: u32 = 1;
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    if crate::alias_rt::on() && !groups.is_null() && count <= 256 {
+        for g in 0..count as usize {
+            // SAFETY: the title passed `count` groups.
+            let group = unsafe { groups.cast::<TitleBarrierGroup>().add(g).read_unaligned() };
+            if group.kind != 1 || group.ptr.is_null() || group.num > 4096 {
+                continue;
+            }
+            for i in 0..group.num as usize {
+                // SAFETY: the group holds `num` texture barriers.
+                let b = unsafe { group.ptr.cast::<TitleTextureBarrier>().add(i).read_unaligned() };
+                let gone = b.layout_before == UNDEFINED || b.flags & DISCARD != 0;
+                if !gone || b.layout_after == UNDEFINED || b.resource.is_null() {
+                    continue;
+                }
+                if !crate::resource::whole_range(b.resource, b.subresources) {
+                    crate::alias_rt::count_partial();
+                    continue;
+                }
+                out.push(CompactBarrier {
+                    kind: 3,
+                    sync_before: 0,
+                    sync_after: crate::alias_rt::state_of(b.layout_after),
+                    _pad: 0,
+                    resource: b.resource,
+                });
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (count, groups, UNDEFINED, DISCARD);
+    out
 }
 
 pub(crate) enum PackedGroups {
@@ -4203,6 +4251,14 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     let mut need_global_uav = false;
     for &b in slice {
         match b.kind {
+            3 => {
+                // (Made here if it is not yet: the title is about to use it.)
+                if crate::resource::drawn_into(b.resource)
+                    && let Some(copy) = crate::resource::host_copy(b.resource)
+                {
+                    list.renew(&copy, b.sync_after, true);
+                }
+            }
             0 => {
                 if enhanced {
                     g.globals.push(D3D12_GLOBAL_BARRIER {
@@ -4396,6 +4452,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     }
     #[cfg(windows)]
     if count > 0 {
+        let renewed = renewals(count, groups);
+        if !renewed.is_empty() {
+            replay_narrow_barrier_groups(this, renewed.len(), renewed.as_ptr());
+        }
         if crate::host::place::narrow_groups() {
             if !groups.is_null() {
                 match pack_barrier_groups(count, groups) {

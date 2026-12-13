@@ -966,13 +966,16 @@ fn placement(parameters: *const Plane, index: usize, texture: This) -> crate::co
         let d = unsafe { t.GetDesc() };
         (d.Width, d.Height)
     });
+    // The title's rectangle is in pixels of its own texture.
+    let halved = crate::resource::ui_halved(texture);
+    let size = size.map(|(w, h)| if halved { (w * 2, h * 2) } else { (w, h) });
     if !plane.source_rects.is_null()
         && let Some((width, height)) = size
     {
         let mut rect = [0; 16];
         if crate::host::read_into(plane.source_rects.cast(), &mut rect) {
             let r: [i32; 4] = std::array::from_fn(|i| i32::from_ne_bytes(rect[i * 4..i * 4 + 4].try_into().unwrap()));
-            whole.source = source_rect(r, width, height);
+            whole.source = source_rect(r, width, height).map(|r| if halved { r.map(|v| v / 2) } else { r });
         }
     }
     if !plane.destination.is_null() {

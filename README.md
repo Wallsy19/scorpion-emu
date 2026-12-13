@@ -331,6 +331,7 @@ same place.
 | `VICTORY_THIN=0` (add `--set VICTORY_THIN=0` in `PLAY_SCORPION.cmd`) | **Strand hair renders, and no character heads go missing** (F1 warns of this as THIN LISTS (HEADS MAY BE MISSING)) | ~18% fewer fps in a public test on an RTX 4080 SUPER (28 -> 23 rendered). Left off here: the 2060 has no frames to spare |
 | DLSS Quality instead of Performance (F1) | A sharper picture | More GPU time |
 | DLSS frame generation (RTX 40 and 50; F1, FRAME GEN TYPE) | Smoother than FSR 3, more than 2x on RTX 50 | Not available on RTX 20 and 30 |
+| Intel's XeSS frame generation in place of FSR 3 (`VICTORY_XESS_FG=2` with `VICTORY_FSR_FRAMEGEN=1`; `VICTORY_XESS_DIR` names the folder with Intel's `libxess_fg.dll` and `libxell.dll`) | Another 2x frame generator to compare with FSR 3 (3x and 4x on Intel Arc only); FSR 3 runs if Intel's files do not load | Untested here yet. Intel's latency reduction must be on with it, and its wait before each present may cost some fps |
 | Series X profile (F1, CONSOLE) | Higher internal resolution | Needs more card memory; slower than Series S on 6 GB |
 | Ray tracing (F1, RAY TRACING) | Ray-traced light | Marked slow and unfinished in the menu |
 
@@ -469,12 +470,16 @@ the code is theirs.
   anew here). **The SandBar fork**: the x86-64-v3 build setting.
 - **The scripthook-vi project**, **the Z-ROX mod menu** and **the jaxe
   project**: the mod menu's rows, as the Scorpion menu section says.
+- **The VODKA project** (its XeSS code itself from **the jaxe project**):
+  XeSS frame generation (written anew here).
 
 **Other companies' parts and the tools used**
 
 - **NVIDIA**: DLSS, Streamline and Reflex, loaded at run time from NVIDIA's
   own files (not part of this repository).
 - **AMD**: FidelityFX FSR 3 frame generation, loaded at run time from AMD's
+  own files (not part of this repository).
+- **Intel**: XeSS frame generation and XeLL, loaded at run time from Intel's
   own files (not part of this repository).
 - **Microsoft**: the Direct3D 12 Agility SDK (fetched at run time, not part of
   this repository), PIX and the Windows Performance Toolkit.
@@ -490,7 +495,7 @@ Modified in November and December 2026:
 
 | Where | Change |
 | --- | --- |
-| `crates/victory-gpu` | The two reverted buffer ports, FSR 3 frame-generation grace (`streamline/fsr.rs`), the memory report by kind, optional PIX capture (`VICTORY_PIX`, F11), `VICTORY_EXACT_MERGE` (`shadow.rs`), the menu plugin loader (`host/plugin.rs`), the free delay and command-list delay (`host.rs`), windows in texture blocks' free ranges, the texture sweeps, eviction limits, residency priority, best fit and compaction (`resource.rs`, `resource/rendered.rs`, `pool.rs`, `sweeping.rs`), the heap-table lock skip (`draw.rs`), the queue looks (`queue.rs`), heap events (`heapfeed.rs`), the late-frame timeline (`timeline/`), texture copies by the level a texture holds (`list.rs`, `resource.rs`), the memory sweep's step timing and lock skips (`host.rs`, `shadow.rs`, `texture.rs`) |
+| `crates/victory-gpu` | The two reverted buffer ports, FSR 3 frame-generation grace (`streamline/fsr.rs`), XeSS frame generation (`streamline/xefg.rs`), the memory report by kind, optional PIX capture (`VICTORY_PIX`, F11), `VICTORY_EXACT_MERGE` (`shadow.rs`), the menu plugin loader (`host/plugin.rs`), the free delay and command-list delay (`host.rs`), windows in texture blocks' free ranges, the texture sweeps, eviction limits, residency priority, best fit and compaction (`resource.rs`, `resource/rendered.rs`, `pool.rs`, `sweeping.rs`), the heap-table lock skip (`draw.rs`), the queue looks (`queue.rs`), heap events (`heapfeed.rs`), the late-frame timeline (`timeline/`), texture copies by the level a texture holds (`list.rs`, `resource.rs`), the memory sweep's step timing and lock skips (`host.rs`, `shadow.rs`, `texture.rs`) |
 | `crates/victory-shader` | Cheaper legacy multiply and four-dword loads, the wave64 ballot loop, one descriptor handle per index, the shader census and tests |
 | `crates/victory-hle` | The audio decoder's priority (`modules/audio.rs`), audio on its own threads (`modules/dsp.rs`, `modules/apu.rs`), the mix's stream lock given back without an output (`audiomix.rs`), input (`modules/gameinput.rs`), the title's window kept in front (`modules/lifecycle.rs`), write-guard runs (`writewatch.rs`), script calls and natives (`scriptvm.rs`, `natives.rs`), the mod menu's actions (`trainer.rs`, `clothing.rs`), heap events (`heap_events.rs`), texel lookups of XOR textures refused (`modules/xg.rs`) |
 | `crates/victory-loader` | Groundwork for the script calls, the heap-event hooks (`detour.rs`), profiler phases (`profile.rs`) |

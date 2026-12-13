@@ -46,7 +46,32 @@ mod cube_array;
 use cube_array::cube_arrays;
 mod trips;
 
+mod mesh_exact;
+mod rcp;
+
 type Why = &'static str;
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`user_zero_wanted`] (off, so that the other
+    /// tests read the rows they name).
+    pub(super) static TEST_USER_ZERO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// For tests on this thread: [`mesh_exact::on`].
+    pub(super) static TEST_MESH_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a program of `stage` adds the host's zero to its user-data rows
+/// (`shader.rs` `USER_ZERO`): those of a graphics pipeline.
+fn user_zero_wanted(stage: HwStage) -> bool {
+    #[cfg(test)]
+    let on = TEST_USER_ZERO.get();
+    #[cfg(not(test))]
+    let on = {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_USER_ZERO").is_none_or(|v| v != "0"))
+    };
+    on && stage != HwStage::Cs
+}
 
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
@@ -453,6 +478,14 @@ struct Lower<'a> {
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// The host's zero added to user-data rows (`shader.rs` `USER_ZERO`), once
+    /// loaded, and whether it is being loaded now.
+    user_zero: Option<V>,
+    /// Mesh: where the program's own counts are made ([`mesh_exact::plan`]), and
+    /// the counts given to the host from there (vertices, primitives).
+    mesh_plan: Option<mesh_exact::Plan>,
+    mesh_counts: Option<(V, V)>,
+    user_zero_loading: bool,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -461,6 +494,8 @@ struct Lower<'a> {
     numbers: OnceCell<HashSet<Value>>,
     /// The instructions reading each value, made on first use ([`Self::computed_with`]).
     readers: OnceCell<HashMap<Value, Vec<&'a Inst>>>,
+    /// The reciprocals made to the nearest float ([`rcp`]), found on first use.
+    rounded_rcps: OnceCell<HashSet<Value>>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     /// Inputs declared at center that are also evaluated at centroid.
@@ -1720,7 +1755,12 @@ impl<'a> Lower<'a> {
             _ => UavOrder::default(),
         };
         let mut no_barrier = HashSet::new();
+        let mut mesh_plan = None;
         if let StageIo::Ms(ms) = &x.native.io {
+            if mesh_exact::on() {
+                let exports: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
+                mesh_plan = mesh_exact::plan(p, &exports).ok();
+            }
             s.prims = x.prims.clone();
             // The group in whole console waves: a wave64 program sets all
             // its lanes on (`s_mov_b64 exec, -1`) and newer compilers give
@@ -1800,6 +1840,10 @@ impl<'a> Lower<'a> {
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
+            user_zero: None,
+            mesh_plan,
+            mesh_counts: None,
+            user_zero_loading: false,
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -1810,6 +1854,7 @@ impl<'a> Lower<'a> {
             scalar: x.res.scalar.iter().copied().collect(),
             numbers: OnceCell::new(),
             readers: OnceCell::new(),
+            rounded_rcps: OnceCell::new(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -2723,6 +2768,9 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
+            if self.mesh_plan.is_some_and(|plan| plan.block == b) {
+                self.mesh_counts_at();
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
@@ -3293,6 +3341,21 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
+        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            row
+        } else {
+            let zero = match self.user_zero {
+                Some(zero) => zero,
+                None => {
+                    self.user_zero_loading = true;
+                    let zero = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                    self.user_zero_loading = false;
+                    self.user_zero = Some(zero);
+                    zero
+                }
+            };
+            self.s.m.bin(entry, Bin::Add, row, zero)
+        };
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -5710,11 +5773,11 @@ impl<'a> Lower<'a> {
     /// Mesh: the counts and the primitives no lane exports. The console's
     /// counts come from one lane's allocation request, which DXIL cannot
     /// express (one call, dominating every output write).
-    // shortcut: the counts are the declared maxima and each lane first culls
-    // its primitive (all indices 0, zero area), so primitives past the
-    // program's count are culled and vertices past it unused; this costs
-    // the host the unused vertex and primitive slots. Pass the program's own
-    // counts if that shows in frame time.
+    // Where the program's own counts can be had in time they are used
+    // ([`mesh_exact`]). Else the counts are the declared maxima and each lane
+    // first culls its primitive (all indices 0, zero area), so primitives
+    // past the program's count are culled and vertices past it unused; this
+    // costs the host the unused vertex and primitive slots.
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
@@ -5744,6 +5807,10 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        // With a plan the counts and the culls wait for its block's end.
+        if self.mesh_plan.is_some() {
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -5752,6 +5819,16 @@ impl<'a> Lower<'a> {
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.mesh_cull_all(mesh, p, false);
+        Ok(())
+    }
+
+    /// Mesh: culls every primitive of the host's count, before any lane
+    /// exports its own, in the current block. `own`: `p` is the program's own
+    /// count and not the declared maximum, so every lane looks at it.
+    fn mesh_cull_all(&mut self, mesh: super::shader::Mesh, p: V, own: bool) {
+        let threads = self.s.threads.expect("mesh")[0];
+        let void = self.s.t.void;
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -5767,7 +5844,7 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            let guard = (own || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
@@ -5780,7 +5857,6 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
-        Ok(())
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -10062,6 +10138,7 @@ impl<'a> Lower<'a> {
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if name == "v_rcp_f32" && self.rcp_rounds(inst) { self.rcp_nearest(a, r) } else { r };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -14382,6 +14459,7 @@ impl<'a> Lower<'a> {
             } else {
                 guard
             };
+            let mesh_guard = self.mesh_within(flat, primitive, mesh_guard);
             self.begin_guarded(mesh_guard)
         } else {
             None
@@ -14501,6 +14579,7 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        let guard = self.mesh_within(flat, true, guard);
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -14520,6 +14599,10 @@ impl<'a> Lower<'a> {
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            }
+            if let Some((vertices, _)) = self.mesh_counts {
+                let past = self.s.m.cmp(c, pred::IUGE, i, vertices);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;

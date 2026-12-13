@@ -144,7 +144,7 @@ pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, 
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK, USER_ZERO,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -3366,6 +3366,129 @@ mod tests {
         }
     }
 
+    /// A mesh program that asks for its output space as the console's do
+    /// draws with its own counts (`lower/mesh_exact.rs`): the one triangle of
+    /// three vertices and one primitive covers the target, and with two
+    /// vertices, or no primitive, nothing is drawn. The pixel program's colour
+    /// is a root constant at a row the host's zero is added to
+    /// (`USER_ZERO`).
+    #[test]
+    #[cfg(windows)]
+    fn a_mesh_program_gives_the_host_its_own_counts() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mesh = |vertices: u32, primitives: u32, exact: bool| {
+            let request = [
+                0xBE80_0380 | vertices,   // s_mov_b32 s0, vertices
+                0xBE81_0380 | primitives, // s_mov_b32 s1, primitives
+                0x7D84_0280,              // v_cmp_eq_u32 vcc_lo, 0, v1
+                0xBE84_3C6A,              // s_and_saveexec_b32 s4, vcc_lo
+                0xBF88_0003,              // s_cbranch_execz +3
+                0x8F02_8C01,              // s_lshl_b32 s2, s1, 12
+                0x887C_0200,              // s_or_b32 m0, s0, s2
+                0xBF90_0009,              // s_sendmsg gs_alloc_req
+                0xBEFE_0304,              // s_mov_b32 exec_lo, s4
+            ];
+            super::lower::TEST_MESH_EXACT.set(Some(exact));
+            let made = triangle_mesh_after(&request, TRIANGLE, 4.0);
+            super::lower::TEST_MESH_EXACT.set(None);
+            let made = made.unwrap();
+            if let Some(path) = super::validator::Validator::default_path() {
+                let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+                v.validate(&mut made.dxil.clone()).unwrap();
+            }
+            made
+        };
+        // With the switch off the counts are the maxima: another program.
+        assert_ne!(mesh(3, 1, true).dxil, mesh(3, 1, false).dxil);
+
+        // mrt0 = (s0, s0, s0, s0), a root constant.
+        let words = [
+            0x7E00_0200u32, // v_mov_b32 v0, s0
+            0xF800_180F,
+            0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
+            0xBF81_0000,
+        ];
+        let mut native = emit_native(&words, 1 << 1);
+        native.layout = vec![crate::native::RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }];
+        let out = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let osg1 = container::signature(&[out], false);
+        let isg1 = container::signature(&[], true);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        super::lower::TEST_USER_ZERO.set(true);
+        let ps = emit(&c, &native, &p, &st, &io, &res);
+        super::lower::TEST_USER_ZERO.set(false);
+        let ps = ps.unwrap();
+        let zero = ps.user_data.iter().find(|u| u.root == RootType::Other(USER_ZERO)).expect("the zero's dword");
+        assert_eq!((zero.index, ps.user_data.len()), (1, 2));
+
+        let mut ran = false;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                continue;
+            };
+            for (vertices, primitives, exact, drawn) in [(3, 1, true, true), (2, 1, true, false), (3, 0, true, false), (32, 32, true, true), (3, 1, false, true)] {
+                let ms = mesh(vertices, primitives, exact);
+                let Ok(root) = host.root_signature_for(&[
+                    (&ms, D3D12_SHADER_VISIBILITY_MESH),
+                    (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+                ]) else {
+                    continue;
+                };
+                let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
+                    eprintln!("no mesh pipeline on {label}; skipped");
+                    continue;
+                };
+                let texels = host
+                    .draw(
+                        &root,
+                        &pso,
+                        &Draw {
+                            roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0.75f32.to_bits(), 0]))],
+                            textures: &[],
+                            samplers: &[],
+                            vertices: &[],
+                            stride: 0,
+                            size: (16, 16),
+                            mesh_groups: 1,
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                let want = if drawn { 0.75 } else { 0.0 };
+                assert!(
+                    texels.iter().all(|t| t[0] == want),
+                    "{label}: {vertices} vertices, {primitives} primitives, exact {exact}: {:?}",
+                    texels[0]
+                );
+                ran = true;
+            }
+        }
+        if !ran {
+            eprintln!("no device with mesh shaders; skipped");
+        }
+    }
+
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.
     const TRIANGLE: u32 = 1 << 10 | 2 << 20;
     /// The edge flags of the three corners (bits 9, 19 and 29).
@@ -3383,12 +3506,20 @@ mod tests {
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
+        triangle_mesh_after(&[], prim, reach)
+    }
+
+    /// The same behind the instructions `request`, which leave v1 (the lane)
+    /// and EXEC as they were.
+    fn triangle_mesh_after(request: &[u32], prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
-        let words = [
+        let lane = [
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
             0x0001_00C1,
-            0x3604_0281, // v_and_b32 v2, 1, v1
+        ];
+        let draw = [
+            0x3604_0281u32, // v_and_b32 v2, 1, v1
             0x3606_0282, // v_and_b32 v3, 2, v1
             0x7E04_0D02, // v_cvt_f32_u32 v2, v2
             0x7E06_0D03, // v_cvt_f32_u32 v3, v3
@@ -3423,7 +3554,7 @@ mod tests {
                 topology: 2,
                 lds_bytes: 0,
             }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            code: lane.iter().chain(request).chain(&draw).flat_map(|w| w.to_le_bytes()).collect(),
         };
         let position = SigElement {
             name: "SV_Position".into(),

@@ -43,6 +43,8 @@ pub use victory_gpu::cpu_mirror_files;
 pub mod awake;
 #[cfg(windows)]
 pub mod audiomix;
+#[cfg(windows)]
+pub mod slotlock;
 pub mod modules;
 #[cfg(windows)]
 pub mod cheatunlock;

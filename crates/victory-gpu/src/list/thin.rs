@@ -841,6 +841,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let renewed = super::renewals(count, groups);
+    if !renewed.is_empty() {
+        front(this).put_with(
+            BARRIER_GROUPS,
+            &[renewed.len() as u64 | (1u64 << 63)],
+            &[bytes_of(renewed.as_ptr(), renewed.len())],
+        );
+    }
     if count > 0 && crate::host::place::narrow_groups() {
         match super::pack_barrier_groups(count, groups) {
             super::PackedGroups::Skip => {

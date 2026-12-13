@@ -217,6 +217,7 @@ macro_rules! once {
 
 pub(crate) mod fg_rect;
 pub(crate) mod fsr;
+pub(crate) mod xefg;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -2906,7 +2907,7 @@ fn framegen_wanted() -> u32 {
 /// Whether frame generation can be switched and changed while the title runs: it was planned
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
 pub(crate) fn framegen_live() -> bool {
-    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain()
+    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain() || xefg::presents()
 }
 
 /// Which frame generation provider is ready at the presenter.
@@ -2915,6 +2916,8 @@ pub(crate) fn framegen_kind() -> Option<&'static str> {
         Some("DLSS")
     } else if fsr::live_swap_chain() {
         Some(if fsr::ml_active() { "FSR 4" } else { "FSR 3" })
+    } else if xefg::presents() {
+        Some("XeSS")
     } else {
         None
     }
@@ -2929,6 +2932,9 @@ pub(crate) fn set_framegen(times: u32) {
 
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
 pub(crate) fn shown_per_frame() -> u32 {
+    if let Some(each) = xefg::shown_per_frame() {
+        return each;
+    }
     match framegen_reading() {
         FramegenReading::Dlss(Some(per)) => per.max(1),
         FramegenReading::Fsr => 2,

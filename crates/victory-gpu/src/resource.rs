@@ -1485,6 +1485,11 @@ pub(crate) struct HostTexture {
     _overflow_tiles: Option<crate::alias_rt::OverflowLease>,
     /// What it is, for the census of host textures by kind (`rendered`).
     census: std::sync::atomic::AtomicU8,
+    /// Made half the title's size (`crate::ui_half`).
+    pub(crate) halved: bool,
+    /// Shares memory and nothing has used it yet: its first use says that
+    /// what the memory held is gone (`HostList::renew`).
+    pub(crate) unused: std::sync::atomic::AtomicBool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2391,9 +2396,18 @@ fn hosted_with(
             base = base.max(r.host.small.load(Relaxed));
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
+        let mut halved = false;
         let created = match texture {
             Some(texture) => Ok(Some((texture, None))),
-            None => create(&r.desc.levels_from(base), r.host.state, clear, false, alias),
+            None => {
+                let mut desc = r.desc.levels_from(base);
+                if crate::ui_half::wanted(desc.width, desc.height, desc.format, desc.flags, desc.mip_levels.into(), desc.sample_count) {
+                    (desc.width, desc.height) = crate::ui_half::HALF;
+                    halved = true;
+                }
+                // (A half copy is not laid out as the title's pages are.)
+                create(&desc, r.host.state, clear, false, alias.filter(|_| !halved))
+            }
         };
         let (texture, aliased_rt) = match created {
             Ok(Some(texture)) => texture,
@@ -2418,6 +2432,10 @@ fn hosted_with(
             (None, None) => HostTexture::new(texture, state),
         };
         host.base = base;
+        host.halved = halved;
+        if halved {
+            crate::ui_half::made();
+        }
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
@@ -6195,13 +6213,15 @@ impl HostTexture {
             aliased_rt: None,
             _overflow_tiles: None,
             census: Default::default(),
+            halved: false,
+            unused: Default::default(),
         }
     }
 
     /// A physical-page aliased transient render target/depth/UAV texture
     /// (`crate::alias_rt`): physical heap bytes are tracked in `alias_rt`, so
     /// individual aliases are counted as 0 bytes in `HOST_TEXTURES[1]`.
-    fn new_aliased_rt(
+    pub(crate) fn new_aliased_rt(
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
         footprint: crate::alias_rt::AliasFootprint,
@@ -6226,6 +6246,8 @@ impl HostTexture {
             aliased_rt: Some(footprint),
             _overflow_tiles: Some(overflow),
             census: Default::default(),
+            halved: false,
+            unused: true.into(),
         }
     }
 
@@ -6255,6 +6277,8 @@ impl HostTexture {
             aliased_rt: None,
             _overflow_tiles: None,
             census: Default::default(),
+            halved: false,
+            unused: Default::default(),
         }
     }
 }
@@ -6357,6 +6381,41 @@ fn host_texture(
     clear: *const c_void,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
+}
+
+/// Whether the host copy of title texture `this` is made, at half the
+/// title's size (`crate::ui_half`).
+#[cfg(windows)]
+pub(crate) fn ui_halved(this: This) -> bool {
+    crate::ui_half::any() && !this.is_null() && hosted(this, false).is_some_and(|(host, _)| host.halved)
+}
+
+/// Whether title resource `this` is a texture shaders or draws write (not a
+/// buffer, not one the title fills).
+#[cfg(windows)]
+pub(crate) fn drawn_into(this: This) -> bool {
+    const BUFFER: u32 = 1;
+    !this.is_null() && {
+        let d = &resource(this).desc;
+        d.dimension != BUFFER && !fills(d)
+    }
+}
+
+/// Whether the subresources `[first mip or index, mips, first slice, slices,
+/// first plane, planes]` of a barrier are all of title texture `this`.
+#[cfg(windows)]
+pub(crate) fn whole_range(this: This, sub: [u32; 6]) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let d = &resource(this).desc;
+    let (mips, slices) = (u32::from(d.mip_levels.max(1)), if d.dimension == 4 { 1 } else { u32::from(d.depth_or_array_size.max(1)) });
+    match sub {
+        [u32::MAX, 0, ..] => true,
+        // An index with no count of levels: the only one there is.
+        [index, 0, ..] => index == 0 && mips * slices == 1,
+        [first, n, slice, count, ..] => first == 0 && n >= mips && slice == 0 && count >= slices,
+    }
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given

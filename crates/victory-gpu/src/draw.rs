@@ -648,6 +648,9 @@ pub(crate) struct State {
     /// Smallest effective `(width, height)` across the bound render target and
     /// depth views (`None` when none is bound), for clamping host scissors.
     target_bounds: Option<(i32, i32)>,
+    /// The bound colour target is an interface target made half the title's
+    /// size: viewports and scissors are halved for the host (`crate::ui_half`).
+    half_target: bool,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     /// Scissor rectangles last sent to the host list.
@@ -2093,6 +2096,7 @@ impl State {
         self.topology_set = false;
         self.host_targets = None;
         self.target_bounds = None;
+        self.half_target = false;
         self.viewports.clear();
         self.scissors.clear();
         self.host_scissors.clear();
@@ -2139,6 +2143,7 @@ impl State {
         self.topology_set = false;
         self.host_targets = None;
         self.target_bounds = None;
+        self.half_target = false;
         self.viewports.clear();
         self.scissors.clear();
         self.host_scissors.clear();
@@ -2389,7 +2394,9 @@ impl State {
         if let Some((texture, _, desc)) = &dsv {
             fold_bounds(dsv_bounds(texture, desc.as_ref()));
         }
-        let bounds_changed = self.target_bounds != bounds;
+        let half = self.targets.iter().any(|&t| crate::resource::ui_halved(t as This));
+        let bounds_changed = self.target_bounds != bounds || self.half_target != half;
+        let half_changed = std::mem::replace(&mut self.half_target, half) != half;
         self.target_bounds = bounds;
         let bound = BoundTargets {
             keys: (keys.to_vec(), depth_key),
@@ -2398,8 +2405,24 @@ impl State {
         };
         bound.restore(list, host);
         self.host_targets = Some(bound);
+        if half_changed {
+            self.send_viewports(list);
+        }
         if bounds_changed {
             self.sync_scissors(list, false);
+        }
+    }
+
+    /// Sends the title's viewports to `list`, halved on a half target.
+    fn send_viewports(&self, list: &HostList) {
+        if self.viewports.is_empty() {
+            return;
+        }
+        if self.half_target {
+            let half: Vec<D3D12_VIEWPORT> = self.viewports.iter().map(crate::ui_half::viewport).collect();
+            crate::draw::viewports(list, &half);
+        } else {
+            crate::draw::viewports(list, &self.viewports);
         }
     }
 
@@ -2412,7 +2435,11 @@ impl State {
         }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
-        crate::draw::viewports(list, viewports);
+        if viewports.is_empty() {
+            crate::draw::viewports(list, viewports);
+        } else {
+            self.send_viewports(list);
+        }
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
@@ -2442,6 +2469,7 @@ impl State {
         let mut clamped: Few<RECT, 16> = Few::default();
         for &r in &self.scissors {
             let base = if scissor_test() { full } else { r };
+            let base = if self.half_target { crate::ui_half::rect(&base) } else { base };
             clamped.push(clamp_scissor(base, self.target_bounds));
         }
         if force || self.host_scissors.as_slice() != &*clamped {
@@ -2482,9 +2510,7 @@ impl State {
         if let (Some(targets), Some(host)) = (&self.host_targets, crate::host::host()) {
             targets.restore(list, host);
         }
-        if !self.viewports.is_empty() {
-            crate::draw::viewports(list, &self.viewports);
-        }
+        self.send_viewports(list);
         if !self.scissors.is_empty() && self.host_scissors.is_empty() {
             self.sync_scissors(list, true);
         }
@@ -2542,6 +2568,10 @@ impl State {
         use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        // Added to the row of every other user-data read.
+        if kind == victory_shader::emit::USER_ZERO {
+            return 0;
         }
         if kind == victory_shader::emit::USER_PIXEL_MASK {
             return self.pixel_mask().unwrap_or(0xf);
@@ -6633,7 +6663,7 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             if frontend.is_some() {
-                viewports(list, &self.viewports);
+                self.send_viewports(list);
             }
             if count == 3 && instances == 1 {
                 self.record_framegen_camera(list);

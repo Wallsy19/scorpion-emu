@@ -1379,7 +1379,8 @@ mod bury_tests {
         RETIRED[0]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push_back((0, Retired::Any(Box::new(Flag(dropped.clone())))));
+            // (In front of what earlier tests left waiting: numbers come in order.)
+            .push_front((0, Retired::Any(Box::new(Flag(dropped.clone())))));
         bury(bury_lag());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !dropped.load(Ordering::Acquire) {
@@ -7753,6 +7754,7 @@ fn late_line(frames: f64) {
         );
     }
     place::log_narrow(frames);
+    crate::alias_rt::log(frames);
     card_steps::log(frames);
     crate::barstat::log(frames);
     crate::port::log(frames);
@@ -11965,6 +11967,9 @@ impl HostList {
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
+        if copy.aliased_rt.is_some() && copy.unused.load(Ordering::Relaxed) {
+            self.renew(&copy, wanted, false);
+        }
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
@@ -12004,11 +12009,89 @@ impl HostList {
         out
     }
 
+    /// Texture `copy`, which shares its memory, takes that memory over here:
+    /// what others left there is done with, and its own contents are undefined
+    /// until it is written (`crate::alias_rt`). `asked`: the title says so (else
+    /// it is the copy's first use). It is left in `wanted` if that is a
+    /// state it can be written in, else in the one its kind is drawn in.
+    ///
+    /// The compression data a texture has beside its texels lies in the shared
+    /// memory too. Drawing over another texture's as if it were its own shows
+    /// as blocks, so it must be made anew: the barrier out of no layout with
+    /// the discard flag does that, whatever state the texture was in.
+    pub(crate) fn renew(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32, asked: bool) {
+        let Some(footprint) = &copy.aliased_rt else {
+            return;
+        };
+        let Some((state, layout, access)) = crate::alias_rt::renewed(copy.flags(), wanted) else {
+            return;
+        };
+        copy.unused.store(false, Ordering::Relaxed);
+        self.alias_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_over(copy.serial, footprint);
+        self.changed_something();
+        crate::alias_rt::count_renewal(asked);
+        let list7 = if host().is_some_and(place::enhanced_barriers) { self.list7() } else { None };
+        let before = {
+            let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    // The prelude leaves it alone: others may hold the memory
+                    // up to here.
+                    let first = if list7.is_some() { crate::alias_rt::RENEWED } else { state };
+                    v.insert((first, state, copy.clone()));
+                    None
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => Some(std::mem::replace(&mut o.get_mut().1, state)),
+            }
+        };
+        let mut barriers = vec![crate::alias_rt::aliasing_barrier(&copy.texture)];
+        if let Some(list7) = list7 {
+            let texture = [D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                AccessAfter: access,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+                LayoutAfter: layout,
+                // SAFETY: a borrowed pointer the barrier never releases; the
+                // list's states hold the texture.
+                pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+            }];
+            // SAFETY: an open direct list and a live texture.
+            unsafe {
+                crate::barstat::rb(&self.list, &barriers);
+                list7.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: texture.as_ptr() },
+                }]);
+            }
+            return;
+        }
+        if let Some(before) = before.filter(|&before| before != state) {
+            barriers.push(transition(
+                &copy.texture,
+                D3D12_RESOURCE_STATES(before as i32),
+                D3D12_RESOURCE_STATES(state as i32),
+            ));
+        }
+        // SAFETY: as above, the texture in the state its discard asks for.
+        unsafe {
+            crate::barstat::rb(&self.list, &barriers);
+            self.list.DiscardResource(&copy.texture, None);
+        }
+    }
+
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -12320,7 +12403,7 @@ impl HostList {
         if syncs.is_empty() && uploads.is_empty() {
             barriers.extend(states.values().filter_map(|(first, last, copy)| {
                 let real = copy.state.swap(*last, Ordering::Relaxed);
-                (real != *first)
+                (real != *first && *first != crate::alias_rt::RENEWED)
                     .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
             }));
         } else {
@@ -12385,7 +12468,7 @@ impl HostList {
             barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
                 let real = copy.state.swap(*last, Ordering::Relaxed);
                 let real = copying.get(key).copied().unwrap_or(real);
-                (real != *first)
+                (real != *first && *first != crate::alias_rt::RENEWED)
                     .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
             }));
         }
@@ -17581,6 +17664,7 @@ impl Host {
                 composed && overlay.is_some(),
                 video,
             );
+            crate::streamline::xefg::before_present(list, [width, height], (texture, state_u32), composed && overlay.is_some());
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -17632,6 +17716,7 @@ impl Host {
                 video,
             );
             let called = crate::streamline::present_called(&presenting);
+            crate::streamline::xefg::present_begins();
             let shown = if let Some(own) = p.own.as_mut() {
                 own.hand(&self.queue, &p.swap_chain, &back, p.presents_tearing, frame);
                 windows::core::HRESULT(0)
@@ -17653,6 +17738,7 @@ impl Host {
                 tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
             }
             crate::streamline::present_returned(called);
+            crate::streamline::xefg::present_ends();
             crate::streamline::present_ends(presenting);
             crate::streamline::fsr::presented(&p.swap_chain, frame);
             showing.next("the frame meter");
@@ -17777,7 +17863,12 @@ impl Host {
             };
             // FSR 3 frame generation (where DLSS Frame Generation does not
             // run): FidelityFX's frame interpolation swap chain.
-            let fsr = crate::streamline::fsr::swap_chain(&factory, &self.device, &self.queue, hwnd, &desc);
+            // Intel's XeSS frame generation in its place where asked for
+            // (`VICTORY_XESS_FG`, `crate::streamline::xefg`).
+            let fsr = match crate::streamline::xefg::swap_chain(&factory, &self.device, &self.queue, hwnd, &desc) {
+                Some(intel) => Some(intel),
+                None => crate::streamline::fsr::swap_chain(&factory, &self.device, &self.queue, hwnd, &desc),
+            };
             // A queue of the swap chain's own (`VICTORY_PRESENT_QUEUE=1`), where no frame
             // generation takes the swap chain.
             let mut own = None;
