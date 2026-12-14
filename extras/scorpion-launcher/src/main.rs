@@ -29,9 +29,9 @@ static MOD_MENU: &[u8] = include_bytes!("../emulator/scorpion-menu.dll");
 const MENU_DLL: &str = "scorpion-menu.dll";
 /// What this version brings, shown under "What's new" (open the first time it starts).
 const NEWS: [&str; 3] = [
-    "Fixed: the game could close by itself after about an hour (a texture copy the graphics card refuses). Such a copy is now left out; a 114-minute city drive ran through.",
-    "Fixed: freezes of up to a few seconds from the emulator's memory sweep, one of which ended a session. The longest since then: under half a second.",
-    "The shaders are the same as in 0.1.2: what you preloaded still serves.",
+    "Fixed: car headlights, tail lights, light bars and their glare no longer turn neon green at night. Also fixed: copies the graphics card refuses no longer end the game, and a crash closes the game at once instead of freezing the PC.",
+    "Fixes from other projects: a race in the game that could hang or crash it, and NVIDIA shader fixes for black or flashing objects. Test sessions of over two hours in the city closed normally.",
+    "New shaders: press Preload, then PLAY once (about 30 minutes) for smooth play after.",
 ];
 
 /// Puts the carried emulator where it runs from (again if it changed). Returns its path.

@@ -1,5 +1,8 @@
 # Scorpion EMU
 
+### ☕ [Support on Ko-fi](https://ko-fi.com/wallsy24)
+### 💬 Fluxer: `Wallsy24#7987`
+
 An Xbox Series emulator build for NVIDIA cards, tuned and fixed for an RTX 2060.
 It is [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) with
 fixes and settings on top, started in late November 2026 and last merged with
