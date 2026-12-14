@@ -79,6 +79,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // then was in both runs. Its translations are their own cache entries (one preload).
     ("VICTORY_HOST_RDNA", "1"),
     ("VICTORY_RDNA_FLOAT", "2"),
+    // Not the reciprocal rounded to nearest where a rounding reads it (VICTORY_RCP_NEAREST, on in
+    // the translator): with it, headlights, tail lights, light bars and their glare drew neon
+    // green at night on an RTX 2060 (runs 100-101, 2026-12-12/13), and without it they were red
+    // again (run 102, 2026-12-14). Set here, not in the translator, so the translations run 102
+    // made are the ones used (no preload). `--set VICTORY_RCP_NEAREST=1` turns it on.
+    ("VICTORY_RCP_NEAREST", "0"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
