@@ -21,9 +21,11 @@ shared: you need your own dump of a copy you own.
    missing first (Visual C++ runtime, Direct3D 12 on Windows 10, NVIDIA DLSS,
    AMD FSR 3). New to this build? Press **Preload, then PLAY** once for smooth
    play after.
-4. **Something wrong? One click.** If the game crashes, the report fills itself
-   out (your PC, settings and the error log, with your user and PC names taken
-   out): press Send and post it.
+4. **Something wrong? Dev launch.** PLAY is for playing: no debugging, no
+   reports. Dev launch starts a debug build of the same emulator, with the whole
+   log and its numbers on the picture (slower). If the game crashes there, the
+   report fills itself out (your PC, settings and the log, with your user and PC
+   names taken out): press Send and post it.
 5. **Updates itself.** At each start it checks for a newer release; one click
    downloads it, checks its SHA-256 and installs it over the old one.
    (0.1.0 has no updater: install 0.1.1 by hand once.)
@@ -31,9 +33,9 @@ shared: you need your own dump of a copy you own.
 Also: mod menu on or off (F4 in game), dark mode, uninstall from Windows
 Settings > Apps.
 
-The latest release (0.1.3, 2026-12-07) carries the emulator of that day. The
-fixes since then (below) are in this repository's source and reach the
-launcher with its next release.
+The latest release (0.1.8, 2026-12-15) carries this repository's emulator as it
+is today, as a build for playing and a debug build. Shaders changed since 0.1.7:
+press **Preload, then PLAY** once.
 
 It is a **work in progress**: the settings are a first guess from one PC, and
 every report makes them better. Windows SmartScreen or an antivirus may warn
@@ -196,7 +198,8 @@ what draws wrong where. Open an issue with your card, CPU, RAM, the scene, the
 fps line from the top-left corner and the F1 "WHAT LIMITS FPS" box, and the
 log from `logs\` if something broke.
 
-With the Scorpion AIO Launcher, the Report button fills all of this in for you.
+With the Scorpion AIO Launcher, start the game with **Dev launch**, then press
+**Report a problem**: it fills all of this in for you. (PLAY keeps no debug log.)
 
 ## Scorpion menu (F4)
 

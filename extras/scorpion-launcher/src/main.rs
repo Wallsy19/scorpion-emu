@@ -35,34 +35,45 @@ fn open_link(url: &str) {
 }
 /// The emulator (Scorpion EMU, GPL-3.0, source at REPO), carried inside this exe.
 static EMULATOR: &[u8] = include_bytes!("../emulator/victory.exe");
+/// The same emulator as its debug build (`--features diagnostics`), for Dev launch. Unpacked beside
+/// the other, so both use the same mods, Direct3D files and preloaded shaders.
+static EMULATOR_DEV: &[u8] = include_bytes!("../emulator/victory-dev.exe");
+const DEV_EXE: &str = "victory-dev.exe";
 /// The mod menu (F4 in game), loaded by the emulator from beside it or `VICTORY_MENU_PLUGIN`.
 static MOD_MENU: &[u8] = include_bytes!("../emulator/scorpion-menu.dll");
 const MENU_DLL: &str = "scorpion-menu.dll";
 /// What this version brings, shown under "What's new" (open the first time it starts).
 const NEWS: [&str; 4] = [
-    "Faster preload: its last step loads the shaders the warm-up already built instead of building them all again (20 minutes and more on an RTX 2060, now a few).",
-    "The preload's time left is right from the start: it went by the first, slowest shaders and showed hours for a step of minutes.",
-    "No more console window: the emulator runs without one, and the launcher shows the preload. Stop ends a preload or the game; Settings, Show the emulator's console window brings it back for troubleshooting.",
-    "From 0.1.6: a preload that could stop moving in its last step, VISE mods slowing the preload down, the preload screen, and Report a problem saving the log as a .txt file.",
+    "Two ways to start. PLAY is for playing: no debugging, no on-screen numbers and no reports. Dev launch is a debug build of the same emulator, with everything logged, for finding a problem and reporting it.",
+    "Scenery textures cut in and out less at speed: they stay while the card has room for them, and slow frames load more of them.",
+    "PLAY uses the settings the long test runs used, less memory is held when the PC runs low, and the F4 menu's options and vehicle spawner work beside other mods.",
+    "Shaders changed in this version: press \"Preload, then PLAY\" once.",
 ];
+/// Writes `bytes` to `file` unless it holds them already.
+fn unpack(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let same = std::fs::metadata(file).is_ok_and(|m| m.len() == bytes.len() as u64) && std::fs::read(file).is_ok_and(|b| b == bytes);
+    if !same {
+        let part = file.with_extension("part");
+        std::fs::write(&part, bytes)?;
+        std::fs::rename(&part, file)?;
+    }
+    Ok(())
+}
+
+/// Puts the carried debug build beside the emulator (`emulator`). Returns its path.
+fn unpack_dev(emulator: &Path) -> std::io::Result<PathBuf> {
+    let exe = emulator.with_file_name(DEV_EXE);
+    unpack(&exe, EMULATOR_DEV)?;
+    Ok(exe)
+}
 
 /// Puts the carried emulator where it runs from (again if it changed). Returns its path.
 fn unpack_emulator() -> std::io::Result<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("ScorpionLauncher").join("emulator");
     std::fs::create_dir_all(&dir)?;
-    let dll = dir.join(MENU_DLL);
-    if !std::fs::read(&dll).is_ok_and(|b| b == MOD_MENU) {
-        let part = dir.join("scorpion-menu.dll.part");
-        std::fs::write(&part, MOD_MENU)?;
-        std::fs::rename(&part, &dll)?;
-    }
+    unpack(&dir.join(MENU_DLL), MOD_MENU)?;
     let exe = dir.join(EMU_EXE);
-    let same = std::fs::metadata(&exe).is_ok_and(|m| m.len() == EMULATOR.len() as u64) && std::fs::read(&exe).is_ok_and(|b| b == EMULATOR);
-    if !same {
-        let part = dir.join("victory.exe.part");
-        std::fs::write(&part, EMULATOR)?;
-        std::fs::rename(&part, &exe)?;
-    }
+    unpack(&exe, EMULATOR)?;
     Ok(exe)
 }
 
@@ -98,6 +109,33 @@ struct Choice {
     net: bool,
     display: String,
 }
+
+/// How the game is started.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Start {
+    /// For playing: errors alone are logged, nothing of the debugging is on the picture.
+    Play,
+    /// [`Start::Play`] once every shader is made.
+    Preload,
+    /// The debug build with all it can tell, for finding a problem and reporting it.
+    Dev,
+}
+
+/// The switches of a start for playing: what stopped it is still written down, and no more.
+const PLAY_SETS: [&str; 3] = [PLAY_LOG, "VICTORY_ADVISOR=0", "VICTORY_PANEL=0"];
+/// Marks the log of a start for playing ([`report::make`] passes it over: there is nothing in it).
+const PLAY_LOG: &str = "VICTORY_LOG=error";
+/// Dev launch's: the whole log, what limits the frame rate and the numbers on the picture, the
+/// card's time by pipeline, barrier counts, and every thread's stack if the game stops itself.
+const DEV_SETS: [&str; 7] = [
+    "VICTORY_LOG=debug",
+    "VICTORY_ADVISOR=1",
+    "VICTORY_PANEL=1",
+    "VICTORY_FPS_LINE=1",
+    "VICTORY_CARD_METER_PIPELINES=1",
+    "VICTORY_BARRIER_STATS=1",
+    "VICTORY_STACKS_AT_KILL=1",
+];
 
 /// How the Mods section orders PortWatch's list.
 #[derive(Clone, Copy, PartialEq)]
@@ -326,7 +364,7 @@ fn write_menu(c: &Choice) -> std::io::Result<()> {
 }
 
 /// The start's command line after `victory.exe`.
-fn play_args(game: &Path, c: &Choice, preload: bool, bridge: &[PathBuf]) -> Vec<String> {
+fn play_args(game: &Path, c: &Choice, start: Start, bridge: &[PathBuf]) -> Vec<String> {
     let mut a = vec!["play".to_string(), game.to_string_lossy().into_owned()];
     if c.series_s {
         a.push("--series-s".into());
@@ -362,10 +400,12 @@ fn play_args(game: &Path, c: &Choice, preload: bool, bridge: &[PathBuf]) -> Vec<
     } else if dll.is_file() {
         sets.push(format!("VICTORY_MENU_PLUGIN={}", dll.display()));
     }
+    let mode: &[&str] = if start == Start::Dev { &DEV_SETS } else { &PLAY_SETS };
+    sets.extend(mode.iter().map(|s| s.to_string()));
     for s in sets {
         a.extend(["--set".into(), s]);
     }
-    if preload {
+    if start == Start::Preload {
         a.push("--preload".into());
     }
     a
@@ -650,13 +690,17 @@ struct App {
     game: Option<PathBuf>,
     emu: Option<PathBuf>,
     builtin: Option<PathBuf>,
+    /// The debug build Dev launch starts (always the carried one).
+    dev: Option<PathBuf>,
     custom: Option<PathBuf>,
     found: Vec<PathBuf>,
     tested: Option<(PathBuf, bool)>,
     searching: bool,
     busy: bool,
-    play_after_jobs: Option<bool>,
+    play_after_jobs: Option<Start>,
     child: Option<std::process::Child>,
+    /// How the game under way (or the last one) was started, and the code it stopped with.
+    started: Start,
     crashed: Option<u32>,
     /// A newer release, its banner hidden with "Not now", its setup being downloaded.
     new_release: Option<update::Release>,
@@ -716,6 +760,14 @@ impl App {
                 None
             }
         };
+        let dev = match built_in.as_deref().map(unpack_dev) {
+            Some(Ok(p)) => Some(p),
+            Some(Err(e)) => {
+                first.push(format!("Could not unpack the debug build (Dev launch): {e}"));
+                None
+            }
+            None => None,
+        };
         let custom = saved_emu.filter(|s| Some(s) != built_in.as_ref());
         let emu = custom.clone().or(built_in.clone());
         let local = here().join(GAME_EXE);
@@ -728,6 +780,7 @@ impl App {
             game,
             emu,
             builtin: built_in,
+            dev,
             custom,
             found: Vec::new(),
             tested: None,
@@ -735,6 +788,7 @@ impl App {
             busy: false,
             play_after_jobs: None,
             child: None,
+            started: Start::Play,
             crashed: None,
             new_release: None,
             release_hidden: false,
@@ -836,8 +890,9 @@ impl App {
         });
     }
 
-    fn launch(&mut self, preload: bool) {
-        let (Some(game), Some(emu)) = (self.game.clone(), self.emu.clone()) else {
+    fn launch(&mut self, how: Start) {
+        let emu = if how == Start::Dev { self.dev.clone() } else { self.emu.clone() };
+        let (Some(game), Some(emu)) = (self.game.clone(), emu) else {
             self.log.push("Locate the game and victory.exe first.".into());
             return;
         };
@@ -846,13 +901,13 @@ impl App {
             return;
         }
         save_paths(&self.game, &self.emu);
-        let args = play_args(&game, &self.choice, preload, &self.bridge);
+        let args = play_args(&game, &self.choice, how, &self.bridge);
         let dir = game.parent().map(Path::to_path_buf).unwrap_or_default();
         // Hidden unless asked for: its log is in the logs folder, and the launcher shows the preload.
         // With no window it has no one to answer its questions either, so its input is empty.
         let mut start = Command::new(&emu);
         start.args(&args).current_dir(&dir);
-        if self.show_console {
+        if self.show_console || how == Start::Dev {
             start.creation_flags(NEW_CONSOLE);
         } else {
             start.creation_flags(NO_WINDOW).stdin(std::process::Stdio::null());
@@ -861,13 +916,16 @@ impl App {
         match start.spawn() {
             Ok(c) => {
                 self.child = Some(c);
+                self.started = how;
                 self.crashed = None;
-                self.log.push(format!(
-                    "{} started in its own window.",
-                    if preload { "Shader preload (the game starts after it)" } else { "Game" }
-                ));
+                let what = match how {
+                    Start::Play => "Game",
+                    Start::Preload => "Shader preload (the game starts after it)",
+                    Start::Dev => "Dev launch (the debug build, with its console window)",
+                };
+                self.log.push(format!("{what} started in its own window."));
             }
-            Err(e) => self.log.push(format!("Could not start victory.exe: {e}")),
+            Err(e) => self.log.push(format!("Could not start {}: {e}", emu.display())),
         }
     }
 
@@ -979,11 +1037,11 @@ impl App {
                 Msg::JobDone(j, ok) => {
                     self.log.push(format!("{j}: {}", if ok { "all done" } else { "something failed" }));
                     self.busy = false;
-                    if let Some(preload) = self.play_after_jobs.take() {
+                    if let Some(how) = self.play_after_jobs.take() {
                         if ok {
-                            self.launch(preload);
+                            self.launch(how);
                         } else {
-                            self.log.push("A download failed, so the game was not started. Open Requirements below, or press Report a problem.".into());
+                            self.log.push("A download failed, so the game was not started. Open Requirements below.".into());
                         }
                     }
                 }
@@ -1084,7 +1142,7 @@ impl App {
         egui::CollapsingHeader::new(RichText::new("Links and more").size(16.0)).show(ui, |ui| self.sec_more(ui));
         egui::CollapsingHeader::new(RichText::new("Log").size(16.0)).show(ui, |ui| self.sec_log(ui));
         ui.add_space(8.0);
-        ui.label(RichText::new("Work in progress: settings are the best known today (tested on an RTX 2060 6 GB). Every report makes them better.").color(Color32::GRAY));
+        ui.label(RichText::new("Work in progress: settings are the best known today (tested on an RTX 2060 6 GB). Reports from Dev launch make them better.").color(Color32::GRAY));
     }
 
     /// The front: three steps, what is ready, and the big buttons.
@@ -1122,7 +1180,18 @@ impl App {
             });
             ui.add_space(8.0);
         }
-        if let Some(code) = self.crashed {
+        if let Some(code) = self.crashed.filter(|_| self.started != Start::Dev) {
+            egui::Frame::group(ui.style()).fill(Level::Bad.color().gamma_multiply(0.25)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(format!("The game stopped with an error (code {code:#x}).")).size(17.0).strong());
+                ui.label("PLAY keeps no debug log. If it happens again, start it with Dev launch below: that finds out why and can make a report.");
+                if ui.button("OK").clicked() {
+                    self.crashed = None;
+                }
+            });
+            ui.add_space(8.0);
+        }
+        if let Some(code) = self.crashed.filter(|_| self.started == Start::Dev) {
             egui::Frame::group(ui.style()).fill(Level::Bad.color().gamma_multiply(0.25)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new(format!("The game stopped with an error (code {code:#x}).")).size(17.0).strong());
@@ -1148,7 +1217,7 @@ impl App {
                 };
                 step(&mut cols[0], "1", "We find your game", "Searches your drives for your copy, even if it was renamed.");
                 step(&mut cols[1], "2", "You press PLAY", "Settings are picked for your PC, and anything missing is downloaded first.");
-                step(&mut cols[2], "3", "Problem? One click", "If it crashes, the report fills itself out. Press Send.");
+                step(&mut cols[2], "3", "Something wrong?", "Start it with Dev launch: the debug build logs everything and fills out a report.");
             });
             ui.add_space(10.0);
             let missing: Vec<&'static str> = needs(&self.specs, self.emu.as_deref()).into_iter().filter(|n| n.needed && !n.have).map(|n| n.job).collect();
@@ -1177,7 +1246,7 @@ impl App {
                     .fill(Color32::from_rgb(34, 139, 72))
                     .min_size(egui::vec2(250.0, 64.0));
                 if ui.add_enabled(ready, play).on_hover_text("Start playing now. Shaders are made as you go: some stutter at first.").clicked() {
-                    go = Some(false);
+                    go = Some(Start::Play);
                 }
                 let pre = egui::Button::new(RichText::new("  Preload, then PLAY  ").size(20.0).strong().color(Color32::WHITE))
                     .fill(Color32::from_rgb(40, 90, 160))
@@ -1187,7 +1256,7 @@ impl App {
                     .on_hover_text("Recommended the first time with this build: builds every shader first so play is smooth. A long wait once (hours on a slow PC); it can be stopped and goes on later.")
                     .clicked()
                 {
-                    go = Some(true);
+                    go = Some(Start::Preload);
                 }
                 if self.busy {
                     ui.spinner();
@@ -1201,16 +1270,32 @@ impl App {
                 {
                     self.stop_child();
                 }
-                if ui.button("Report a problem").on_hover_text("Opens a GitHub issue with your PC and settings filled in, and saves the log as a .txt file to attach").clicked() {
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let dev = egui::Button::new(RichText::new("  Dev launch  ").size(16.0).strong().color(Color32::WHITE)).fill(Color32::from_rgb(120, 84, 24)).min_size(egui::vec2(140.0, 34.0));
+                if ui
+                    .add_enabled(ready && self.dev.is_some(), dev)
+                    .on_hover_text("The debug build of the same emulator: its console window, the whole log, what limits the frame rate and the numbers on the picture. Slower than PLAY. Uses the same shaders, so it needs no preload of its own.")
+                    .clicked()
+                {
+                    go = Some(Start::Dev);
+                }
+                if ui
+                    .button("Report a problem")
+                    .on_hover_text("Opens a GitHub issue with your PC and settings filled in, and saves the last Dev launch's log as a .txt file to attach. Nothing is sent by itself.")
+                    .clicked()
+                {
                     self.send_report();
                 }
+                ui.label(RichText::new("For testing and bug reports: everything logged, slower than PLAY.").color(Color32::GRAY));
             });
-            if let Some(preload) = go {
+            if let Some(how) = go {
                 if missing.is_empty() {
-                    self.launch(preload);
+                    self.launch(how);
                 } else {
                     self.log.push("Getting what is missing first, then it starts by itself.".into());
-                    self.play_after_jobs = Some(preload);
+                    self.play_after_jobs = Some(how);
                     self.run_jobs(missing.clone());
                 }
             }
@@ -2154,5 +2239,47 @@ impl App {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choice() -> Choice {
+        Choice {
+            series_s: true,
+            res: "1440",
+            dlss: "performance",
+            framegen: 2,
+            fg_type: "fsr",
+            fps: 1000,
+            hair: false,
+            mod_menu: false,
+            net: false,
+            display: "2560x1440".into(),
+        }
+    }
+
+    #[test]
+    fn play_logs_errors_alone_and_dev_launch_all_it_can() {
+        let args = |how| play_args(Path::new("game.exe"), &choice(), how, &[]);
+        let has = |a: &[String], set: &str| a.windows(2).any(|w| w[0] == "--set" && w[1] == set);
+        for how in [Start::Play, Start::Preload] {
+            let a = args(how);
+            assert!(PLAY_SETS.iter().all(|s| has(&a, s)), "{how:?}");
+            assert!(!DEV_SETS.iter().any(|s| has(&a, s)), "{how:?}");
+            assert_eq!(a.contains(&"--preload".to_string()), how == Start::Preload);
+        }
+        let a = args(Start::Dev);
+        assert!(DEV_SETS.iter().all(|s| has(&a, s)));
+        assert!(!PLAY_SETS.iter().any(|s| has(&a, s)));
+        assert!(!a.contains(&"--preload".to_string()));
+    }
+
+    #[test]
+    fn the_two_emulators_are_different_builds() {
+        assert!(EMULATOR.starts_with(b"MZ") && EMULATOR_DEV.starts_with(b"MZ"));
+        assert_ne!(EMULATOR, EMULATOR_DEV);
     }
 }

@@ -1,4 +1,4 @@
-//! "Report a problem": the newest play log with the user's name and PC name taken out,
+//! "Report a problem": the newest Dev launch log with the user's name and PC name taken out,
 //! saved as a file to attach, and a GitHub issue opened with the PC info and the log's
 //! errors filled in. Nothing is sent by the launcher itself: the user posts it.
 
@@ -36,14 +36,25 @@ pub fn scrub(text: &str) -> String {
     t
 }
 
+/// The newest log in `home`'s logs folder that has something to tell: a start for playing
+/// ([`crate::PLAY_LOG`] among the switches in its first line) logs errors alone.
 fn newest_log(home: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(home.join("logs"))
+    let mut logs: Vec<_> = std::fs::read_dir(home.join("logs"))
         .ok()?
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .max_by_key(|(t, _)| *t)
-        .map(|(_, p)| p)
+        .collect();
+    logs.sort_by(|a, b| b.0.cmp(&a.0));
+    logs.into_iter().map(|(_, p)| p).find(|p| !for_playing(p))
+}
+
+/// Whether log `p` is of a start for playing.
+fn for_playing(p: &Path) -> bool {
+    use std::io::BufRead;
+    let mut first = Vec::new();
+    let read = std::fs::File::open(p).and_then(|f| std::io::BufReader::new(f).read_until(b'\n', &mut first));
+    read.is_ok() && String::from_utf8_lossy(&first).split_whitespace().any(|s| s == crate::PLAY_LOG)
 }
 
 fn url_encode(s: &str) -> String {
@@ -67,7 +78,7 @@ fn body(pc: &str, file: Option<&str>, errors: usize) -> String {
              (GitHub uploads it as a file). It holds {errors} error and warning lines, the last ones at the top. \
              Your user and PC names are taken out."
         ),
-        None => "**Log:** none yet (the game has not been started with the launcher).".to_owned(),
+        None => "**Log:** none yet (the game has not been started with Dev launch).".to_owned(),
     };
     format!("**What happened** (crash, what drew wrong, where):\n\n\n**PC and settings**\n```\n{pc}```\n{log}\n")
 }
@@ -121,7 +132,7 @@ pub fn make(home: &Path, pc_info: &str, repo: &str) -> Result<String, String> {
     let _ = Command::new("explorer.exe").arg(format!("/select,{}", file.display())).spawn();
     Ok(match log {
         Some(_) => format!("Report ready: a GitHub issue opened in your browser (sign in to post it). Attach the log: drag {} from the folder that opened into the issue.", file.display()),
-        None => "No play log yet (start the game once). A GitHub issue opened with your PC info.".into(),
+        None => "No debug log yet (start the game once with Dev launch). A GitHub issue opened with your PC info.".into(),
     })
 }
 
@@ -135,5 +146,25 @@ mod tests {
         assert!(b.contains("scorpion-log-1.txt") && b.contains("12 error and warning lines"));
         assert!(b.contains("GPU: X"));
         assert!(body("GPU: X\n", None, 0).contains("none yet"));
+    }
+
+    #[test]
+    fn a_report_takes_the_last_debug_log_and_passes_over_play_ones() {
+        let home = std::env::temp_dir().join(format!("scorpion-report-test-{}", std::process::id()));
+        let logs = home.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let put = |name: &str, switches: &str, age: u64| {
+            let p = logs.join(name);
+            std::fs::write(&p, format!("# console=series-s build=release switches: VICTORY_A=1 {switches} VICTORY_Z=1\nline\n")).unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(when).unwrap();
+            p
+        };
+        put("play.log", crate::PLAY_LOG, 0);
+        assert_eq!(newest_log(&home), None, "a start for playing has nothing to report");
+        let dev = put("dev.log", "VICTORY_LOG=debug", 60);
+        put("older.log", "", 120);
+        assert_eq!(newest_log(&home), Some(dev));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

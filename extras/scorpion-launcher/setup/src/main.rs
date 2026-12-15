@@ -110,7 +110,7 @@ fn install(dir: &Path, desk: bool, menu: bool, wait: Duration) -> Result<PathBuf
     let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
     let (key, _) = hkcu.create_subkey(UNINSTALL_KEY).map_err(|e| format!("Installed, but Windows' app list entry failed: {e}"))?;
     let q = format!("\"{}\"", exe.display());
-    let size_kb = (LAUNCHER.len() / 1024) as u32 + 17_000; // plus the emulator it unpacks
+    let size_kb = (LAUNCHER.len() / 1024) as u32 + 44_000; // plus the two emulators it unpacks
     let _ = key.set_value("DisplayName", &APP);
     let _ = key.set_value("DisplayVersion", &VERSION);
     let _ = key.set_value("Publisher", &"Wallsy");
