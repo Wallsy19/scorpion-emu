@@ -42,7 +42,7 @@ fn note_defrag(p: &HostPipeline, groups: Option<u64>) {
     }
 }
 
-use victory_shader::emit::{USER_VIEW_ADDRESS, UserData};
+use victory_shader::emit::{TableCbv, USER_VIEW_ADDRESS, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
@@ -72,12 +72,14 @@ struct TableGroup {
     max_dword: u32,
     entries: Vec<UsedResource>,
     indexed: Vec<RootIndexedView>,
+    /// Its constant buffers the shader reads as root descriptors.
+    direct: Vec<TableCbv>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
 }
 
 impl TablePlan {
-    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView]) -> Self {
+    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView], direct_cbvs: &[TableCbv]) -> Self {
         let mut slots: Vec<_> = used
             .iter()
             .filter(|u| u.root == RootType::Table)
@@ -95,6 +97,7 @@ impl TablePlan {
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                direct: direct_cbvs.iter().filter(|c| c.table == slot).copied().collect(),
             })
             .collect();
         let mut direct = Vec::new();
@@ -694,6 +697,14 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The constant buffers of `fresh_tables` a root descriptor can show: the
+    /// table's key and the dword in it → the bytes readable there (the
+    /// title's, then zeros) and the GPU address.
+    fresh_constants: std::collections::HashMap<((u64, u32, u64), u32), (u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The constant buffers of the stage whose tables were walked last
+    /// ([`State::tables`]) that its shader reads as root descriptors: register,
+    /// GPU address.
+    direct_cbvs: Vec<(u8, u64)>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -704,6 +715,14 @@ pub(crate) struct State {
     root_srv_slots: std::collections::HashMap<
         (usize, u64),
         RootSlot,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    /// The same of those that show a piece of streamed geometry
+    /// (`crate::pieces`): nothing is to be brought up to date, and the slot
+    /// holds until the title gives the piece's memory back.
+    root_piece_slots: std::collections::HashMap<
+        (usize, u64),
+        (u32, std::sync::Arc<crate::pieces::Piece>),
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
     /// Root UAVs bound as one-view tables in this list, likewise.
@@ -794,8 +813,10 @@ impl State {
             SharedTables::let_go(heap, id, first, retire_resources);
         }
         self.fresh_tables.clear();
+        self.fresh_constants.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
+        self.root_piece_slots.clear();
         self.root_uav_slots.clear();
         self.root_views.clear();
         self.root_tails.clear();
@@ -1787,6 +1808,9 @@ fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Optio
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
+    if srv && let Some(piece) = crate::pieces::find(address) {
+        return Some((piece.gpu(address), Some(piece.left(address))));
+    }
     let (shadow, len) = if srv {
         let shadow = crate::shadow::find(address, 1)?;
         let len = shadow.left(address).min(limit);
@@ -1813,6 +1837,21 @@ fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Optio
         return Some((gpu, None));
     }
     list.fill_scratch(address as *const u8, len).map(|gpu| (gpu, None))
+}
+
+/// How far past 16 bytes a root view of title address `address` begins in the
+/// copy it is bound to: what the shader adds to its offsets
+/// (`victory_shader::emit::USER_VIEW_BIAS`).
+fn view_bias(address: u64) -> u32 {
+    // Asked as the view itself is: a window looked for here was made here.
+    if let Some(piece) = crate::pieces::find(address) {
+        return (piece.offset_of(address) & 15) as u32;
+    }
+    crate::shadow::find(address, 1).map_or(0, |s| {
+        // SAFETY: a live buffer.
+        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+        ((s.gpu(address) - base) & 15) as u32
+    })
 }
 
 macro_rules! once {
@@ -2113,7 +2152,9 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.clear();
+        self.fresh_constants.clear();
         self.root_srv_slots.clear();
+        self.root_piece_slots.clear();
         self.root_uav_slots.clear();
         self.root_views.clear();
         self.root_tails.clear();
@@ -2592,11 +2633,7 @@ impl State {
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    ((s.gpu(address) - base) & 15) as u32
-                }),
+                Some(&Root::View(address)) => view_bias(address),
                 _ => 0,
             };
         }
@@ -2816,6 +2853,14 @@ impl State {
             if v.address == 0 || v.size == 0 {
                 continue;
             }
+            if let Some(piece) = crate::pieces::find_whole(v.address, u64::from(v.size)) {
+                *view = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: piece.gpu(v.address),
+                    SizeInBytes: v.size,
+                    StrideInBytes: v.stride,
+                };
+                continue;
+            }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 continue;
             };
@@ -2834,13 +2879,18 @@ impl State {
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
+            let (location, bytes) = if let Some(piece) = crate::pieces::find_whole(v.address, u64::from(v.size)) {
+                (piece.gpu(v.address), v.size)
+            } else {
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    return false;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                (shadow.gpu(v.address), v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)))
             };
-            shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                BufferLocation: location,
+                SizeInBytes: bytes,
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
@@ -3096,6 +3146,9 @@ impl State {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
+            }
+            if !self.bind_table_cbvs(list, stage, &made, compute) {
+                return false;
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &RootViewBinding { slot, param, biased } in views {
@@ -3449,7 +3502,33 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
-        let index = if let Some((index, shadow)) = self.root_srv_slots.get(&key).map(|(i, s)| (*i, s.clone())) {
+        // A buffer whose bytes are final has an exact copy: nothing to
+        // bring up to date (`crate::pieces`).
+        let shown = self.root_piece_slots.get(&key).filter(|(_, piece)| !piece.gone()).map(|&(index, _)| index);
+        let shown = match (shown, address) {
+            (None, Some(a)) => match crate::pieces::find(a).filter(|piece| biased || piece.offset_of(a).is_multiple_of(16)) {
+                Some(piece) => {
+                    let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
+                        crate::host::settle_for_fence();
+                        host.dynamic(1)
+                    }) else {
+                        return false;
+                    };
+                    self.dynamic.push((key.0, host.id(), index, 1));
+                    // (From the 16 bytes below, as for a window's.)
+                    let offset = piece.offset_of(a);
+                    let bias = offset & 15;
+                    host.raw_at(index, &piece.buffer, offset - bias, piece.left(a) + bias);
+                    self.root_piece_slots.insert(key, (index, piece));
+                    Some(index)
+                }
+                None => None,
+            },
+            (shown, _) => shown,
+        };
+        let index = if let Some(index) = shown {
+            index
+        } else if let Some((index, shadow)) = self.root_srv_slots.get(&key).map(|(i, s)| (*i, s.clone())) {
             // As for root descriptors (`root_view`): all that is left of the
             // buffer is brought up to date. The first 1 MiB only left what lay
             // past it stale (most mesh vertex streams reach further).
@@ -4308,6 +4387,9 @@ impl State {
         let frame = crate::frame::current();
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
+            static BEGAN: AtomicU64 = AtomicU64::new(0);
+            let now = crate::host::now_ms();
+            FRAME_MS.store(now.saturating_sub(BEGAN.swap(now, Ordering::Relaxed)), Ordering::Relaxed);
         }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
@@ -4349,7 +4431,11 @@ impl State {
             && let Some(cap) = texspk_pass_ms()
             && PASS_FRAME.load(Ordering::Relaxed) == frame
         {
-            let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured);
+            let max_cap = texspk_slow_cap_ms(
+                texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured),
+                FRAME_MS.load(Ordering::Relaxed),
+                DUE_LATELY.load(Ordering::Relaxed),
+            );
             if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
                 before(1, || {
                     host.texture_views_remade();
@@ -4400,6 +4486,9 @@ impl State {
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
         // (Those that are due later after all that are due.)
         let on_time = due.len();
+        if frame_pass {
+            DUE_LATELY.store(on_time as u64, Ordering::Relaxed);
+        }
         if baking {
             before(2, || {
                 let taken: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
@@ -4488,6 +4577,7 @@ impl State {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
                 let cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup_active);
+                let cap = texspk_slow_cap_ms(cap, FRAME_MS.load(Ordering::Relaxed), on_time as u64);
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
@@ -6210,6 +6300,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.direct", &mut mark);
         let mut made = Few::default();
+        self.direct_cbvs.clear();
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
@@ -6293,6 +6384,7 @@ impl State {
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::stage("tables.hit", &mut mark);
+                    self.direct_constants(list, group, table, key);
                     made.push((slot, first * 32));
                     continue;
                 }
@@ -6324,6 +6416,7 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::stage("tables.hit", &mut mark);
+                self.direct_constants(list, group, table, key);
                 made.push((slot, first * 32));
                 continue;
             }
@@ -6380,6 +6473,7 @@ impl State {
                             }
                         }
                     }
+                    self.direct_constants(list, group, table, key);
                     made.push((slot, first * 32));
                     continue;
                 }
@@ -6480,8 +6574,19 @@ impl State {
                                 None => crate::port_cbv::copied(true),
                             }
                         }
-                        if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
+                        // (A copy a root descriptor shows too is filled in its
+                        // place, not by pointing the slot elsewhere.)
+                        let direct = size > 0 && group.direct.iter().any(|c| c.dword == k * 8);
+                        let held = list.place_constant(address as usize, size as usize).or_else(|| {
+                            let bytes = u64::from(size.min(ROOT_CONSTANTS));
+                            direct.then(|| list.fill_scratch_held(address as *const u8, bytes)).flatten()
+                        });
+                        if let Some((buffer, gpu)) = held {
                             host.constant_at(index, &buffer, gpu, size);
+                            if direct {
+                                let room = size.min(ROOT_CONSTANTS).next_multiple_of(256);
+                                self.fresh_constants.insert((key, k * 8), (room, gpu));
+                            }
                             continue;
                         }
                         let slot = (std::ptr::from_ref(heap) as usize, index);
@@ -6529,9 +6634,82 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("tables.new", &mut mark);
+            self.direct_constants(list, group, table, key);
             made.push((slot, first * 32));
         }
         made
+    }
+
+    /// Puts the constant buffers of the fresh table `key` (the title's at
+    /// `table`) that the shader reads as root descriptors into `direct_cbvs`.
+    fn direct_constants(&mut self, list: &HostList, group: &TableGroup, table: u64, key: (u64, u32, u64)) {
+        for c in &group.direct {
+            let known = self.fresh_constants.get(&(key, c.dword)).filter(|k| k.0 >= c.bytes).map(|k| k.1);
+            let gpu = known.or_else(|| {
+                let made = direct_constant(list, Some(table), c)?;
+                self.fresh_constants.insert((key, c.dword), made);
+                Some(made.1)
+            });
+            if let Some(gpu) = gpu {
+                self.direct_cbvs.push((c.register, gpu));
+            }
+        }
+    }
+
+    /// Binds the constant buffers of the title's tables that `stage` reads as
+    /// root descriptors (`HostShader::table_cbvs`); `made` as
+    /// [`State::tables`] gave it. False if there is nothing to bind for one.
+    fn bind_table_cbvs(
+        &self,
+        list: &HostList,
+        stage: &crate::pipeline::host::Stage,
+        made: &[(u8, u32)],
+        compute: bool,
+    ) -> bool {
+        let l = &list.list;
+        for (cbv, param) in &stage.table_cbvs {
+            let found = self.direct_cbvs.iter().find(|d| d.0 == cbv.register).map(|d| d.1);
+            let Some(gpu) = found.or_else(|| {
+                let table = match self.roots_ref(compute).get(usize::from(cbv.table)) {
+                    Some(&Root::Table(table)) => Some(table),
+                    _ => None,
+                };
+                direct_constant(list, table, cbv).map(|d| d.1)
+            }) else {
+                once!("no memory for a constant buffer bound directly: the draw is dropped");
+                return false;
+            };
+            // SAFETY: an open list; the address is in memory the list holds,
+            // or that of the zeros, which live as long as the process.
+            unsafe {
+                if compute {
+                    l.SetComputeRootConstantBufferView(*param, gpu);
+                } else {
+                    l.SetGraphicsRootConstantBufferView(*param, gpu);
+                }
+            }
+        }
+        for &(table, param) in &stage.cbv_tables {
+            let host = match self.heaps[0] {
+                0 => None,
+                h => crate::descriptor::heap(h as This).host(),
+            };
+            let offset = made.iter().find(|m| m.0 == table).map(|m| m.1);
+            let Some((host, offset)) = host.zip(offset) else {
+                once!("constant buffers bound as a table without the table: the draw is dropped");
+                return false;
+            };
+            let handle = host.gpu_handle(offset / 32);
+            // SAFETY: an open list; the slots are in the bound view heap.
+            unsafe {
+                if compute {
+                    l.SetComputeRootDescriptorTable(param, handle);
+                } else {
+                    l.SetGraphicsRootDescriptorTable(param, handle);
+                }
+            }
+        }
+        true
     }
 
     /// The first draws, at debug level: what they bind and read
@@ -7683,6 +7861,30 @@ impl ReadyReader {
     }
 }
 
+/// The most bytes a shader reads of a constant buffer.
+const ROOT_CONSTANTS: u32 = 64 << 10;
+
+/// Memory for a root descriptor to show what the constant buffer `cbv` of the
+/// title's table holds: the bytes readable there (its own, then zeros) and the
+/// GPU address. A root descriptor has no size, so a buffer shorter than what
+/// the shader reads gets zeros behind it, and one not set is all zeros.
+fn direct_constant(list: &HostList, table: Option<u64>, cbv: &TableCbv) -> Option<(u32, u64)> {
+    let view = table.and_then(|t| crate::descriptor::view(t + u64::from(cbv.dword) * 4));
+    let Some(View::Constant(address, size @ 1..)) = view else {
+        return crate::host::zero_constants().map(|gpu| (ROOT_CONSTANTS, gpu));
+    };
+    let size = size.min(ROOT_CONSTANTS);
+    let room = size.next_multiple_of(256);
+    if room < cbv.bytes {
+        let gpu = list.fill_scratch_padded(address as *const u8, u64::from(size), u64::from(cbv.bytes))?;
+        return Some((cbv.bytes, gpu));
+    }
+    if let Some((_, gpu)) = list.place_constant(address as usize, size as usize) {
+        return Some((room, gpu));
+    }
+    Some((room, list.fill_scratch(address as *const u8, u64::from(size))?))
+}
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
@@ -8413,6 +8615,22 @@ fn texspk_cap_ms(
     scaled.min(1000)
 }
 
+/// The last frame's milliseconds, between its first pass over textures picked by index and the
+/// next frame's, and the slots the frame's own pass last found due ([`texspk_slow_cap_ms`]).
+static FRAME_MS: AtomicU64 = AtomicU64::new(0);
+static DUE_LATELY: AtomicU64 = AtomicU64::new(0);
+
+/// [`texspk_cap_ms`]'s cap when frames are slow and slots queue up: 8 ms was chosen at 40 to
+/// 47 fps (a third of the time); at 10 fps it is a twelfth, and driving through the city left up
+/// to 23,000 slots waiting on an RTX 2060, the scenery popping in seconds late (2026-12-15). Up to
+/// twice the cap, by how far the frame is over 50 ms, while 512 slots or more are due.
+fn texspk_slow_cap_ms(cap_ms: u64, frame_ms: u64, due: u64) -> u64 {
+    if due < 512 {
+        return cap_ms;
+    }
+    cap_ms.saturating_mul(frame_ms.clamp(50, 100)) / 50
+}
+
 /// Preserve the existing per-axis clamp and check the grid before submitting it.
 fn direct_mesh_grid(groups: [u32; 3]) -> Option<([u32; 3], u32)> {
     // DirectX-Headers d3d12.h. The pinned windows bindings omit this constant.
@@ -8681,6 +8899,16 @@ mod tests {
     }
 
     #[test]
+    fn texspk_cap_grows_with_slow_frames_and_a_queue() {
+        use super::texspk_slow_cap_ms;
+        assert_eq!(texspk_slow_cap_ms(8, 100, 100), 8, "nothing waits");
+        assert_eq!(texspk_slow_cap_ms(8, 21, 4096), 8, "fast frames keep the cap");
+        assert_eq!(texspk_slow_cap_ms(8, 75, 4096), 12);
+        assert_eq!(texspk_slow_cap_ms(8, 100, 4096), 16);
+        assert_eq!(texspk_slow_cap_ms(8, 4_000, 4096), 16, "a stall does not grow it further");
+    }
+
+    #[test]
     fn staging_budget_scales_with_vram_budget() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
@@ -8932,7 +9160,6 @@ mod tests {
     /// A Wave32 compute shader that stores a literal to the buffer UAV at table slot 0.
     #[cfg(windows)]
     fn test_store_pipeline(value: u32) -> crate::object::This {
-        use crate::object::{IUNKNOWN, S_OK, This};
         let code = [
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -8941,19 +9168,26 @@ mod tests {
             0xE070_0000, 0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
             0xBF81_0000, // s_endpgm
         ];
+        // Resource record: a 4-dword UAV in the table passed in s4.
+        test_pipeline(&code, &[0x41, 0x0303, 0, 0, 1, 0x0404, u32::MAX, 0])
+    }
+
+    /// The host pipeline of a Wave32 compute program of one thread: its code
+    /// and its resource records (eight dwords each).
+    #[cfg(windows)]
+    fn test_pipeline(code: &[u32], records: &[u32]) -> crate::object::This {
+        use crate::object::{IUNKNOWN, S_OK, This};
         let packet = [0u32, 0, 0, 0x0001_0001, 0x0010_0001, 0, 5 << 1];
-        let meta = [
-            0x403, 36, code.len() as u32, 0, 0, 0x0001_0440,
-            // Resource record: a 4-dword UAV in the table passed in s4.
-            0x41, 0x0303, 0, 0, 1, 0x0404, u32::MAX, 0,
-        ];
+        let count = records.len() as u32 / 8;
+        let mut meta = vec![0x403, 4 + 32 * count, code.len() as u32, 0, 0, count << 16 | 0x0440];
+        meta.extend_from_slice(records);
         let code_offset = 64 + size_of_val(&packet) as u32;
-        let meta_offset = code_offset + size_of_val(&code) as u32;
+        let meta_offset = code_offset + size_of_val(code) as u32;
         let directory = [
-            u32::from_le_bytes(*b"FSPX"), 1, 3, meta_offset + size_of_val(&meta) as u32,
+            u32::from_le_bytes(*b"FSPX"), 1, 3, meta_offset + size_of_val(&meta[..]) as u32,
             0, 64, size_of_val(&packet) as u32, 0,
-            6, code_offset, size_of_val(&code) as u32, 0,
-            7, meta_offset, size_of_val(&meta) as u32, 0,
+            6, code_offset, size_of_val(code) as u32, 0,
+            7, meta_offset, size_of_val(&meta[..]) as u32, 0,
         ];
         let part_size = directory[3];
         let header = [
@@ -8964,7 +9198,7 @@ mod tests {
             .into_iter()
             .chain(directory)
             .chain(packet)
-            .chain(code)
+            .chain(code.iter().copied())
             .chain(meta)
             .flat_map(u32::to_le_bytes)
             .collect();
@@ -8999,6 +9233,98 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         pipeline
+    }
+
+    /// Constant buffers of a table read through root descriptors
+    /// (`State::bind_table_cbvs`), the whole way from the title's program:
+    /// one whole, the same again (from the table made before), one shorter
+    /// than what the program reads, and none.
+    #[cfg(windows)]
+    #[test]
+    fn table_constant_buffers_bound_directly_read_the_titles_bytes_and_zeros_past_them() {
+        use crate::object::{HRESULT, IUNKNOWN, S_OK, This, slot};
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let _ = host.log_messages();
+        let mut code = vec![
+            0xBE85_0380u32, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the constant buffer)
+            0xF408_0302, 0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the UAV)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF428_0404, 0xFA00_0010, // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x10
+            0xF420_0504, 0xFA00_0210, // s_buffer_load_dword s20, s[8:11], 0x210
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        ];
+        for (out, s) in (16..21u32).enumerate() {
+            // v_mov_b32 v0, s<s>; buffer_store_dword v0, off, s[12:15], 4 * out
+            code.extend([0x7E00_0200 | s, 0xE070_0000 | 4 * out as u32, 0x8003_0000]);
+        }
+        code.push(0xBF81_0000); // s_endpgm
+        // A constant buffer, then a UAV, in the table passed in s4.
+        let records = [
+            0x41, 0x0302, 0, 0, 1, 0x0404, u32::MAX, 0, //
+            0x41, 0x0303, 8, 0, 1, 0x0404, u32::MAX, 0,
+        ];
+        let pso = test_pipeline(&code, &records);
+        let made = crate::pipeline::host_pipeline(pso).expect("host pipeline");
+        let bound: Vec<_> = made.stages[0].table_cbvs.iter().map(|(c, _)| (c.table, c.dword, c.bytes)).collect();
+        assert_eq!(bound, [(0, 0, 0x220)], "the program's constant buffer is bound directly");
+        let (list, allocator) = test_title_list(2, pso);
+
+        let heap_desc: [u32; 8] = [0, 64, 1, 1, 0, 0, 0, 0];
+        let mut heap = std::ptr::null();
+        assert_eq!(
+            crate::descriptor::create_heap(std::ptr::null(), heap_desc.as_ptr().cast(), &IUNKNOWN, &mut heap),
+            S_OK
+        );
+        let start = crate::descriptor::heap(heap).start;
+        let constants = crate::resource::test_buffer(4096);
+        let (bytes, _) = crate::resource::buffer_bytes(constants).expect("test buffer bytes");
+        let word = |i: u32| 0x4000_0000 | i;
+        for i in 0..1024 {
+            // SAFETY: 4,096 bytes of committed test buffer memory.
+            unsafe { bytes.cast::<u32>().add(i as usize).write(word(i)) };
+        }
+        // On 16 bytes, not 256, as the console allows: at dword 4.
+        let at = bytes as u64 + 16;
+        let sizes = [Some(1024u32), Some(1024), Some(0x40), None];
+        let targets = sizes.map(|_| crate::resource::test_buffer(64));
+        let heaps = slot::<extern "system" fn(This, u32, *const This)>(list, 0x100);
+        let table = slot::<extern "system" fn(This, u32, u64)>(list, 0x118);
+        let dispatch = slot::<extern "system" fn(This, u32, u32, u32)>(list, 0x70);
+        heaps(list, 1, &heap);
+        let uav = [39u32, 1, 0, 0, 5, 0, 0, 0, 1, 0];
+        let null = std::ptr::null();
+        for (i, (size, &target)) in sizes.iter().zip(&targets).enumerate() {
+            let (ptr, _) = crate::resource::buffer_bytes(target).expect("test buffer bytes");
+            // SAFETY: 64 bytes of committed test buffer memory.
+            unsafe { ptr.write_bytes(0xAA, 64) };
+            let handle = start + 64 * i as u64;
+            let desc = size.map(|size| [at as u32, (at >> 32) as u32, size, 0]);
+            crate::descriptor::create_cbv(null, desc.as_ref().map_or(std::ptr::null(), std::ptr::from_ref), handle);
+            crate::descriptor::create_uav(null, target, null, &uav, handle + 32);
+            table(list, 0, handle);
+            dispatch(list, 1, 1, 1);
+            // Again, from the fresh table made before.
+            dispatch(list, 1, 1, 1);
+        }
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
+        host.execute(&[crate::list::host_list(list).expect("host list")]);
+        assert_eq!(host.log_messages(), None);
+        let got = targets.map(|target| {
+            let (ptr, _) = crate::resource::buffer_bytes(target).expect("test buffer bytes");
+            // SAFETY: the buffer is mapped and the GPU has finished.
+            unsafe { ptr.cast::<[u32; 5]>().read_volatile() }
+        });
+        // (The view begins at dword 4: its byte 0x10 is dword 8, 0x210 dword 136.)
+        let whole = [word(8), word(9), word(10), word(11), word(136)];
+        let cut = [word(8), word(9), word(10), word(11), 0];
+        assert_eq!(got, [whole, whole, cut, [0; 5]], "{got:x?}");
+        test_release(pso);
+        for object in [list, allocator, heap, constants].into_iter().chain(targets) {
+            test_release(object);
+        }
     }
 
     #[cfg(windows)]

@@ -366,7 +366,7 @@ impl Host {
         let mut views: Vec<(u8, u8)> = stages
             .iter()
             .flat_map(|(s, _)| {
-                let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
+                let cbvs = s.root_cbvs.iter().copied().chain(s.table_cbvs.iter().map(|c| c.register)).map(|r| (r, 0));
                 let srvs = s.root_srvs.iter().map(|&r| (r, 1));
                 cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
             })
@@ -805,6 +805,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
     s.m.terminate(b, Term::Ret);
     HostShader {
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
         stage: if pixel {
             crate::native::HwStage::Ps
         } else {
@@ -1852,6 +1853,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
         };
         let ps = stub_ps();
         let vs = stub_vs(&ps).expect("stub_vs");

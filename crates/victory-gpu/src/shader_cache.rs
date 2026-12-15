@@ -71,7 +71,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 51] = [
+const KEYED: [&str; 52] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -123,6 +123,7 @@ const KEYED: [&str; 51] = [
     "VICTORY_USER_ZERO",
     "VICTORY_MESH_EXACT",
     "VICTORY_RCP_NEAREST",
+    "VICTORY_DIRECT_CBV",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -493,7 +494,7 @@ fn entry_name(path: &std::path::Path) -> String {
     format!("<path>/{}/{}", parent.to_string_lossy(), path.file_name().unwrap_or_default().to_string_lossy())
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -529,9 +530,9 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// Exact VSH1 serialized size: ten fixed words, byte payloads and records.
+/// Exact VSH2 serialized size: eleven fixed words, byte payloads and records.
 fn encoded_len(s: &HostShader) -> usize {
-    40 + s.dxil.len()
+    44 + s.dxil.len()
         + 16 * s.user_data.len()
         + 16 * s.samplers.len()
         + 40 * s.static_samplers.len()
@@ -539,6 +540,7 @@ fn encoded_len(s: &HostShader) -> usize {
         + s.root_srvs.len()
         + s.root_uavs.len()
         + 20 * s.root_indexed_views.len()
+        + 16 * s.table_cbvs.len()
         + ray_queries_len(&s.ray_queries)
 }
 
@@ -606,6 +608,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
             view.byte_offset,
             u32::from(view.shift),
         ] {
+            word(&mut out, value);
+        }
+    }
+    word(&mut out, s.table_cbvs.len() as u32);
+    for c in &s.table_cbvs {
+        for value in [u32::from(c.register), u32::from(c.table), c.dword, c.bytes] {
             word(&mut out, value);
         }
     }
@@ -697,6 +705,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let n = r.count(16)?;
+    let mut table_cbvs = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        table_cbvs.push(victory_shader::emit::TableCbv {
+            register: u8::try_from(r.word()?).ok()?,
+            table: u8::try_from(r.word()?).ok()?,
+            dword: r.word()?,
+            bytes: r.word()?,
+        });
+    }
     let mut ray_queries = victory_shader::emit::RayQueries::default();
     if !r.0.is_empty() {
         let n = r.count(12)?;
@@ -722,6 +740,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         samplers,
         static_samplers,
         root_cbvs,
+        table_cbvs,
         root_srvs,
         root_uavs,
         root_indexed_views,
@@ -736,6 +755,7 @@ mod tests {
     fn shader() -> HostShader {
         HostShader {
             ray_queries: Default::default(),
+            table_cbvs: vec![victory_shader::emit::TableCbv { register: 128, table: 1, dword: 8, bytes: 64 }],
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),
             user_data: vec![UserData {
@@ -966,7 +986,8 @@ mod tests {
         empty.root_srvs.clear();
         empty.root_uavs.clear();
         empty.root_indexed_views.clear();
-        assert_eq!(encoded_len(&empty), 40);
+        empty.table_cbvs.clear();
+        assert_eq!(encoded_len(&empty), 44);
         assert_eq!(decode(&encode(&empty)), Some(empty));
     }
 
@@ -979,7 +1000,8 @@ mod tests {
         let static_samplers = samplers + 4 + 16 * s.samplers.len();
         let indexed = static_samplers + 4 + 40 * s.static_samplers.len()
             + 12 + s.root_cbvs.len() + s.root_srvs.len() + s.root_uavs.len();
-        for offset in [user, samplers, static_samplers, indexed] {
+        let tables = indexed + 4 + 20 * s.root_indexed_views.len();
+        for offset in [user, samplers, static_samplers, indexed, tables] {
             let mut corrupt = bytes.clone();
             corrupt[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert_eq!(decode(&corrupt), None, "count at {offset}");

@@ -314,5 +314,14 @@ fn main() {
         }
     });
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
+    // `VICTORY_TEST_AGILITY=1`, for `cargo test -p victory-gpu --lib` only, as
+    // victory-shader's build.rs does (lib.rs `agility`).
+    println!("cargo:rerun-if-env-changed=VICTORY_TEST_AGILITY");
+    if std::env::var("VICTORY_TEST_AGILITY").as_deref() == Ok("1")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKPath,DATA");
+    }
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
 }

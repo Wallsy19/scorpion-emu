@@ -21,7 +21,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// The general registers as the thunk saved them, lowest address first;
@@ -178,6 +181,64 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// Where a jump over a function's entry goes, the two ways hooks write one: `jmp rel32`
+/// (the first value), or `jmp [rip+disp32]` through a pointer (the second: its address).
+fn entry_jump(code: &[u8], entry: usize) -> Option<(Option<usize>, Option<usize>)> {
+    let at = |from: usize, end: usize| {
+        let rel = i32::from_le_bytes(code.get(from..from + 4)?.try_into().ok()?);
+        entry.checked_add(end)?.checked_add_signed(rel as isize)
+    };
+    match code {
+        [0xE9, ..] => Some((Some(at(1, 5)?), None)),
+        [0xFF, 0x25, ..] => Some((None, Some(at(2, 6)?))),
+        _ => None,
+    }
+}
+
+/// Whether `at..at + len` is committed memory that can be read, and run if `run`.
+fn mapped(at: usize, len: usize, run: bool) -> bool {
+    // SAFETY: plain data, filled in below.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query of any address; `m` is ours.
+    if unsafe { VirtualQuery(at as _, &mut m, std::mem::size_of_val(&m)) } == 0 {
+        return false;
+    }
+    let runs = PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    let reads = runs | PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY;
+    m.State == MEM_COMMIT
+        && m.Protect & PAGE_GUARD == 0
+        && m.Protect & if run { runs } else { reads } != 0
+        && at + len <= m.BaseAddress as usize + m.RegionSize
+}
+
+/// As [`hook_entry`], but an entry a mod hooked before us is shared: `before` runs, then the
+/// mod's hook as if we were not there (its own way back into the function skips the entry, so
+/// what is written here does not touch it). The answer: whose hook runs after ours, if any.
+/// Refuses, changing nothing, if the bytes are neither `prologue` nor a jump to code.
+///
+/// # Safety
+/// As [`hook_entry`].
+pub unsafe fn hook_entry_shared(entry: usize, prologue: &[u8], before: Before) -> Result<Option<usize>> {
+    // SAFETY: the caller's mapped code (an entry has more than 6 bytes of it).
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len().max(6)) };
+    let next = match entry_jump(found, entry) {
+        Some((Some(to), _)) => to,
+        // SAFETY: checked to be mapped and readable just before.
+        Some((_, Some(cell))) if mapped(cell, 8, false) => unsafe { (cell as *const usize).read_unaligned() },
+        // SAFETY: the caller's promise; it refuses any bytes but `prologue`.
+        _ => return unsafe { hook_entry(entry, prologue, before) }.map(|()| None),
+    };
+    if !mapped(next, 1, true) {
+        bail!("bytes at {entry:#x} are {found:02x?}, a jump to {next:#x}, where there is no code");
+    }
+    let thunk = place(entry, &before_thunk(before as usize, &[], next))?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(entry + 5, thunk)?);
+    // SAFETY: the caller's promise; within the jump that was there.
+    unsafe { write_code(entry, &jump) }?;
+    Ok(Some(next))
+}
+
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
 ///
@@ -303,6 +364,70 @@ mod tests {
         assert_eq!((seen[0].rcx, seen[0].rdx, seen[0].r8, seen[0].r9), (1, 2, 3, 4));
         assert_eq!(seen[0].ret as usize, site + 5);
         assert_eq!((seen[1].rcx, seen[1].r9), (5, 8));
+    }
+
+    static SHARED_SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    static MOD_SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn ours(regs: *mut Regs) {
+        // SAFETY: the thunk's saved registers.
+        let r = unsafe { *regs };
+        SHARED_SEEN.lock().unwrap().push((r.rcx, r.rdx));
+    }
+
+    unsafe extern "C" fn a_mods(regs: *mut Regs) {
+        // SAFETY: the thunk's saved registers.
+        let r = unsafe { *regs };
+        MOD_SEEN.lock().unwrap().push((r.rcx, r.rdx));
+    }
+
+    #[test]
+    fn an_entry_a_mod_hooked_first_runs_ours_then_the_mods_then_the_function() {
+        let prologue = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+        let mut code = prologue.to_vec();
+        code.extend([0x48, 0x8D, 0x04, 0x11, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0xC3]);
+        // Nobody before us: an entry hook like any other.
+        let alone = code_page(record as *const () as usize, &code);
+        // SAFETY: our page, not running.
+        assert_eq!(unsafe { hook_entry_shared(alone, &prologue, ours) }.unwrap(), None);
+        // A mod's `jmp rel32` first.
+        let near = code_page(record as *const () as usize, &code);
+        // SAFETY: our page, not running.
+        unsafe { hook_entry(near, &prologue, a_mods) }.unwrap();
+        // SAFETY: our page, not running.
+        assert!(unsafe { hook_entry(near, &prologue, ours) }.is_err());
+        // SAFETY: our page, not running.
+        assert!(unsafe { hook_entry_shared(near, &prologue, ours) }.unwrap().is_some());
+        // A mod's `jmp [rip]` first, its pointer right after it; what it jumps to is the function.
+        let whole = code_page(record as *const () as usize, &code);
+        let mut far = vec![0xFF, 0x25, 0, 0, 0, 0];
+        far.extend((whole as u64).to_le_bytes());
+        let far = code_page(record as *const () as usize, &far);
+        // SAFETY: our page, not running.
+        assert_eq!(unsafe { hook_entry_shared(far, &prologue, ours) }.unwrap(), Some(whole));
+        SHARED_SEEN.lock().unwrap().clear();
+        MOD_SEEN.lock().unwrap().clear();
+        for (entry, a) in [(alone, 1u64), (near, 2), (far, 3)] {
+            // SAFETY: the function above, `rcx + rdx`.
+            let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
+            assert_eq!(f(a, 40), a + 40);
+        }
+        assert_eq!(*SHARED_SEEN.lock().unwrap(), [(1, 40), (2, 40), (3, 40)]);
+        assert_eq!(*MOD_SEEN.lock().unwrap(), [(2, 40)]);
+    }
+
+    #[test]
+    fn an_entry_with_other_bytes_or_a_jump_to_nowhere_is_refused() {
+        let prologue = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+        let other = code_page(record as *const () as usize, &[0x55, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xC3]);
+        // SAFETY: our page, not running.
+        assert!(unsafe { hook_entry_shared(other, &prologue, ours) }.is_err());
+        // A pointer to address 0x10, never mapped.
+        let nowhere = code_page(record as *const () as usize, &[0xFF, 0x25, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0]);
+        // SAFETY: our page, not running.
+        assert!(unsafe { hook_entry_shared(nowhere, &prologue, ours) }.is_err());
+        // SAFETY: as above: refused, so the bytes are as they were.
+        assert_eq!(unsafe { *(nowhere as *const [u8; 2]) }, [0xFF, 0x25]);
     }
 
     #[test]

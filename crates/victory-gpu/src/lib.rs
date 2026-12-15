@@ -15,6 +15,29 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// Microsoft's newer Direct3D 12 runtime for the unit tests, from `D3D12\` beside
+/// their executable (victory-shader's lib.rs has the same, and how to ask for it):
+/// on Windows 10's own every test that makes a pipeline of a translated shader
+/// found no device that takes one.
+#[cfg(all(test, windows))]
+mod agility {
+    #[unsafe(no_mangle)]
+    #[used]
+    #[allow(non_upper_case_globals)]
+    pub static D3D12SDKVersion: u32 = 614;
+
+    /// A pointer to the path, as Direct3D 12 reads it.
+    #[repr(transparent)]
+    pub struct Path(*const u8);
+    // SAFETY: a pointer to a static string, never written.
+    unsafe impl Sync for Path {}
+
+    #[unsafe(no_mangle)]
+    #[used]
+    #[allow(non_upper_case_globals)]
+    pub static D3D12SDKPath: Path = Path(b".\\D3D12\\\0".as_ptr());
+}
+
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
@@ -132,6 +155,8 @@ pub mod native_asks {
     static ASKS: Mutex<Asks> = Mutex::new(Asks { once: Vec::new(), repeat: Vec::new() });
     /// Anything asked: read on every call of the hooked native, so it stays a load when idle.
     pub static ANY: AtomicBool = AtomicBool::new(false);
+    /// The script-thread hook is in, so what is asked gets done (`victory_hle::natives`).
+    pub static READY: AtomicBool = AtomicBool::new(false);
     static TELEPORT_WAYPOINT: AtomicBool = AtomicBool::new(false);
 
     /// Requests the built-in waypoint sequence on the title's script thread.
@@ -305,6 +330,8 @@ pub mod pipeline;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]
+pub mod pieces;
+#[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
@@ -321,6 +348,8 @@ mod residency;
 mod fetchmem;
 mod memguard;
 mod compilemem;
+#[cfg(windows)]
+mod drivercache;
 pub mod resource;
 pub mod save_share;
 pub mod root;

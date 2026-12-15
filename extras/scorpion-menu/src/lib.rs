@@ -45,6 +45,8 @@ pub struct Calls {
     /// Version 4 on: teleports the player to the active waypoint. Unused now: the menu asks for
     /// the trainer's waypoint action through `native`, which shows in the log. Kept for the layout.
     pub teleport_waypoint: extern "C" fn(),
+    /// Version 5 on: 1 when natives asked for are called, 0 when they are off this session.
+    pub natives_ready: extern "C" fn() -> u32,
 }
 
 const SPLASH: Duration = Duration::from_secs(5);
@@ -325,7 +327,9 @@ pub unsafe extern "C" fn scorpion_menu_frame(frame: *const Frame) -> u32 {
             shared.0 = Some(new_state(f.height));
         }
         let Some(st) = shared.0.as_mut() else { return 0 };
-        st.menu.natives = calls.version >= 3;
+        let off = calls.version >= 5 && (calls.natives_ready)() == 0;
+        st.menu.natives = calls.version >= 3 && !off;
+        st.menu.no_natives = if off { "Off this session: see the log" } else { "Needs a newer victory.exe" };
         st.menu.unlocked = (calls.version >= 2).then(|| (calls.unlock_cheats)(2) == 1);
         for key in input::take() {
             let was_open = st.menu.open;

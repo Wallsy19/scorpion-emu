@@ -145,7 +145,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK, USER_ZERO,
-    constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    TableCbv, constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -676,6 +676,8 @@ pub struct HostShader {
     /// Root CBVs the shader reads: root parameter indices, each bound as
     /// `b<index>` in [`ROOT_CBV_SPACE`].
     pub root_cbvs: Vec<u8>,
+    /// Constant buffers of the title's tables bound as root CBVs of their own.
+    pub table_cbvs: Vec<shader::TableCbv>,
     /// Root SRVs (raw buffers) the shader reads: `t<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_srvs: Vec<u8>,
@@ -2060,6 +2062,7 @@ fn emit_program_plain(
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
+        table_cbvs: l.table_cbvs,
         root_indexed_views: res.root_indexed_views.clone(),
         ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
     };
@@ -3213,6 +3216,7 @@ mod tests {
         };
         let ps = super::HostShader {
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
             stage: crate::HwStage::Ps,
             dxil: constant_color(),
             user_data: Vec::new(),
@@ -3226,6 +3230,7 @@ mod tests {
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
                 ray_queries: Default::default(),
+                table_cbvs: Vec::new(),
                 stage,
                 dxil: std::fs::read(p).unwrap(),
                 user_data: Vec::new(),
@@ -4383,6 +4388,7 @@ mod tests {
         };
         let cs = super::HostShader {
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -4525,6 +4531,7 @@ mod tests {
         let host = super::host::Host::new(false).expect("D3D12 adapter required for this test");
         let cs = super::HostShader {
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -4564,14 +4571,10 @@ mod tests {
         }
     }
 
-    /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a table's constant buffer is
-    /// read as raw bytes through the raw twin of its slot, at a constant and
-    /// at a computed offset, and gives the dwords the constant buffer read
-    /// gives without the switch; the slot itself (a constant buffer view, of
-    /// other bytes here) is not read.
-    #[test]
-    #[cfg(windows)]
-    fn table_constant_buffers_read_as_raw_bytes_through_their_twins() {
+    /// A compute program that reads the constant buffer its table holds first
+    /// (four dwords at 0x10, then one at the byte offset in `s0`) and writes
+    /// the five dwords to the UAV its table holds next.
+    fn table_constants_program() -> super::NativeProgram {
         let mut words: Vec<u32> = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202,
@@ -4600,7 +4603,7 @@ mod tests {
             user_data: 4,
             slot: 1,
         };
-        let native = super::NativeProgram {
+        super::NativeProgram {
             stage: super::HwStage::Cs,
             wave64: false,
             vgprs: 4,
@@ -4628,7 +4631,18 @@ mod tests {
                 threads: [1, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
+        }
+    }
+
+    /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a table's constant buffer is
+    /// read as raw bytes through the raw twin of its slot, at a constant and
+    /// at a computed offset, and gives the dwords the constant buffer read
+    /// gives without the switch; the slot itself (a constant buffer view, of
+    /// other bytes here) is not read.
+    #[test]
+    #[cfg(windows)]
+    fn table_constant_buffers_read_as_raw_bytes_through_their_twins() {
+        let native = table_constants_program();
         // The twins start at slot 2: the constant buffer's (slot 0) is 2, the UAV's (1) 3.
         const TWINS: u32 = 2;
         let lowered = |raw: bool| {
@@ -4674,6 +4688,7 @@ mod tests {
             };
             let cs = super::HostShader {
                 ray_queries: Default::default(),
+                table_cbvs: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4714,6 +4729,91 @@ mod tests {
             let got = out.iter().find(|o| o[..5].iter().any(|&w| w != 0)).map(|o| o[..5].to_vec());
             assert_eq!(got.as_deref(), Some(&want[..]), "switch {raw}: {out:x?}");
         }
+    }
+
+    /// A table's constant buffer read at a fixed place is read through a root
+    /// descriptor of its own (`lower/direct.rs`); a read at a computed place
+    /// stays in the heap. Both hold other bytes here, so each read shows which
+    /// way it went.
+    #[test]
+    #[cfg(windows)]
+    fn table_constant_buffers_at_fixed_places_read_through_root_descriptors() {
+        use super::lower::direct::TEST_DIRECT;
+        let native = table_constants_program();
+        let lowered = |direct: bool| {
+            TEST_DIRECT.set(direct);
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let l = super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .unwrap();
+            TEST_DIRECT.set(false);
+            l
+        };
+        assert!(lowered(false).table_cbvs.is_empty());
+        let l = lowered(true);
+        assert!(l.root_cbvs.is_empty(), "not a root parameter of the title's: {:?}", l.root_cbvs);
+        let [cbv] = l.table_cbvs[..] else {
+            panic!("one constant buffer: {:?}", l.table_cbvs);
+        };
+        // (0x10 and four dwords: nothing from 0x20 on.)
+        assert_eq!((cbv.table, cbv.dword, cbv.bytes), (1, 0, 0x20));
+        let direct: Vec<u32> = (0..64u32).map(|i| 0x5000_0000 | i).collect();
+        let heap: Vec<u32> = (0..64u32).map(|i| 0x6000_0000 | i).collect();
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dxil = l.dxil;
+        if let Ok(mut v) =
+            super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut dxil).unwrap();
+        } else {
+            eprintln!("no validator; the module is not validated");
+        }
+        let Ok(host) = super::host::Host::new(true) else {
+            eprintln!("no software adapter; the dispatch is skipped");
+            return;
+        };
+        let cs = super::HostShader {
+            ray_queries: Default::default(),
+            stage: super::HwStage::Cs,
+            dxil,
+            user_data: l.user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: l.root_cbvs,
+            table_cbvs: l.table_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: Vec::new(),
+        };
+        let (root, pso) = host.compute_pipeline(&cs).unwrap();
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &super::host::Dispatch {
+                    roots: vec![
+                        (0, super::host::Root::Constants(vec![8, 0, 0, 0, 0])),
+                        (1, super::host::Root::View { srv: false, data: direct.clone() }),
+                    ],
+                    views: &[super::host::View::Cbv(&heap), super::host::View::RawUav(8)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        assert_eq!(out[0][..5], [direct[4], direct[5], direct[6], direct[7], heap[2]], "{out:x?}");
     }
 
     /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a root constant buffer becomes a
@@ -4834,6 +4934,7 @@ mod tests {
             };
             let cs = super::HostShader {
                 ray_queries: Default::default(),
+                table_cbvs: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4976,6 +5077,7 @@ mod tests {
         if let Ok(host) = super::host::Host::new(false) {
             let cs = super::HostShader {
                 ray_queries: Default::default(),
+                table_cbvs: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -5421,6 +5523,7 @@ mod barycentric_tests {
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),

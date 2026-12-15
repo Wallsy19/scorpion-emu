@@ -3536,6 +3536,16 @@ pub(crate) fn let_go_idle() {
         }
         None => (idle_ms, most),
     };
+    // Nor here is there anything to gain from copies unused for a second or two while the blocks
+    // have room ([`blocks_short`]; of 265 let go at 1.5 s idle, 255 were made again).
+    let idle_ms = if flush == 0
+        && host_idle.is_none()
+        && memory.is_some_and(|[budget, used, ..]| blocks_short_now(budget, used) == Some(0))
+    {
+        idle_ms.max(FREE_BLOCKS_IDLE_MS)
+    } else {
+        idle_ms
+    };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -4365,6 +4375,67 @@ fn slot_plan(evicting: bool, used: u64, high: u64, low: u64, cap: u64) -> (bool,
     match used.saturating_sub(low) {
         0 => (false, 0),
         need => (true, need.min(cap)),
+    }
+}
+
+/// How long a texture copy rests unused before the idle sweep takes it while the blocks have room
+/// ([`blocks_short`]).
+#[cfg(windows)]
+const FREE_BLOCKS_IDLE_MS: u64 = 15_000;
+
+/// How far past its budget the card's use may go before memory of ours that can do without the
+/// card stays off it ([`far_over_budget`]): render targets come and go by about this much.
+#[cfg(any(windows, test))]
+const OVER_BUDGET_LET: u64 = 256 << 20;
+
+/// Whether the card's use is past its budget by more than [`OVER_BUDGET_LET`]: Windows then moves
+/// memory the frame reads to and from the PC's.
+#[cfg(any(windows, test))]
+pub(crate) fn far_over_budget(budget: u64, used: u64) -> bool {
+    used > budget.saturating_add(OVER_BUDGET_LET)
+}
+
+/// Bytes of texture copies to let go for the textures coming in; 0: eviction has nothing to gain
+/// and rests. The more of
+/// - what the texture blocks' free space (`room`) is short of 384 MB and of what the card is over
+///   its budget by past [`OVER_BUDGET_LET`] (blocks that fill up there are followed by new ones);
+/// - what the copies on the card (`filled`) hold past seven eighths of what may always be made
+///   ([`texture_floor_bytes`]): at all of it new textures wait while the card is full, and with
+///   eviction at rest they waited behind ones nothing looked at (drive of 2026-12-15, 20:42:
+///   850,000 slots held back in 7 minutes, against 239 in the drive before).
+///
+/// `None`: the free space is in splinters (the widest range, `widest`, under 16 MB), so it says
+/// nothing.
+#[cfg(any(windows, test))]
+fn blocks_short(budget: u64, used: u64, room: u64, widest: u64, filled: u64) -> Option<u64> {
+    if widest < 16 << 20 {
+        return None;
+    }
+    let over = used.saturating_sub(budget.saturating_add(OVER_BUDGET_LET));
+    let floor = texture_floor_bytes(Some(budget));
+    Some(((384 << 20) + over).saturating_sub(room).max(filled.saturating_sub(floor - floor / 8)))
+}
+
+/// [`blocks_short`] of the pool and the copies as they are now.
+#[cfg(windows)]
+fn blocks_short_now(budget: u64, used: u64) -> Option<u64> {
+    let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
+    blocks_short(budget, used, crate::pool::texture_room(), crate::pool::texture_widest_free(), filled)
+}
+
+/// What an eviction pass lets go past what is short, so that it does not start again at once.
+#[cfg(any(windows, test))]
+const SHORT_AND_MORE: u64 = 64 << 20;
+
+/// An eviction pass's plan (whether it is on, and its bytes) held to what is `short`
+/// ([`blocks_short`]): the oldest copies go first, so what is taken past that is what the scene
+/// comes back to.
+#[cfg(any(windows, test))]
+fn plan_held_to(short: Option<u64>, plan: (bool, u64)) -> (bool, u64) {
+    match short {
+        Some(0) => (false, 0),
+        Some(short) => (plan.0, plan.1.min(short + SHORT_AND_MORE)),
+        None => plan,
     }
 }
 
@@ -5418,8 +5489,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let align = count_kept
                 && texture_budget_limit().is_none()
                 && KINDS[1].load(Relaxed) + crate::tiles::given_total() >= texture_floor_bytes(Some(budget));
-            let (on, need) =
-                slot_plan_for_queue(EVICTING.load(Relaxed), budget, counted, (high, low, cap), room_eff, align);
+            // With this much lying free in texture blocks, what a pass lets go only adds to it: the
+            // card's use stays, and textures the scene comes back to are uploaded again. (Drive of
+            // 2026-12-15, 6 GB: 107,000 let go, 52% of them made again, the textures on the card
+            // down from 1,300 to 600 MB with 1,000 MB of their blocks free.)
+            let (on, need) = plan_held_to(
+                blocks_short_now(budget, used),
+                slot_plan_for_queue(EVICTING.load(Relaxed), budget, counted, (high, low, cap), room_eff, align),
+            );
             EVICTING.store(on, Relaxed);
             SLOT_STATE[0].store(u64::from(on), Relaxed);
             need
@@ -8041,6 +8118,39 @@ mod tests {
         // Under the low line: off, and it stays off until the high one again.
         assert_eq!(slot_plan(true, 750, high, low, cap), (false, 0));
         assert_eq!(slot_plan(false, 840, high, low, cap), (false, 0));
+    }
+
+    /// The drive of 2026-12-15 (6 GB card, 1,000 MB of the texture blocks free) has room; a nearly
+    /// full pool, or one in splinters, has not.
+    #[test]
+    fn free_texture_blocks_leave_eviction_nothing_to_gain() {
+        let mb = |n: u64| n << 20;
+        let short = |used, room, widest, filled| super::blocks_short(mb(4_885), mb(used), mb(room), mb(widest), mb(filled));
+        assert_eq!(short(4_787, 1_000, 64, 640), Some(0));
+        assert_eq!(short(4_787, 210, 64, 640), Some(mb(174)));
+        assert_eq!(short(4_787, 1_000, 2, 640), None);
+    }
+
+    /// The drive after it (20:42, the card up to 760 MB over its budget): textures at the most
+    /// that may always be made, new ones waiting, and 440 MB free in the blocks let eviction rest.
+    #[test]
+    fn eviction_goes_on_while_new_textures_wait_or_the_card_is_far_over_its_budget() {
+        let mb = |n: u64| n << 20;
+        let budget = mb(4_885);
+        let floor = super::texture_floor_bytes(Some(budget));
+        // New textures wait at the floor; eviction starts an eighth before it.
+        assert_eq!(super::blocks_short(budget, budget, mb(1_000), mb(64), floor), Some(floor / 8));
+        assert_eq!(super::blocks_short(budget, budget, mb(1_000), mb(64), floor - floor / 8), Some(0));
+        // 760 MB over: 504 MB past what is let pass, with the 384 MB, less the 440 MB free.
+        assert_eq!(super::blocks_short(budget, budget + mb(760), mb(440), mb(64), mb(640)), Some(mb(448)));
+        assert!(super::far_over_budget(budget, budget + mb(760)));
+        assert!(!super::far_over_budget(budget, budget + mb(256)));
+        // A pass takes what is short and a little more, not all that is idle.
+        assert_eq!(super::plan_held_to(Some(mb(448)), (true, mb(768))), (true, mb(512)));
+        assert_eq!(super::plan_held_to(Some(mb(448)), (true, mb(100))), (true, mb(100)));
+        assert_eq!(super::plan_held_to(Some(mb(448)), (false, 0)), (false, 0));
+        assert_eq!(super::plan_held_to(Some(0), (true, mb(768))), (false, 0));
+        assert_eq!(super::plan_held_to(None, (true, mb(768))), (true, mb(768)));
     }
 
     /// #3829's figures (RTX 4060 Ti 8 GB, budget 6,910 MB): the queue said

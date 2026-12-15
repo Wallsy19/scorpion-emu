@@ -2860,11 +2860,11 @@ void main() {
         let src_cpu = (cpu_base + 0x30) as *const u8;
         let src1 = (uav_base + 0x50) as *const u8;
 
-        let gpu0 = list.fill_scratch_shared((src0 as usize, 0x20), src0, 0x20).unwrap();
+        let gpu0 = list.fill_scratch_shared((src0 as usize, 0x20), src0, 0x20).unwrap().1;
         let gpu0_dup = list.fill_scratch(src0, 0x20).unwrap();
         assert_eq!(gpu0_dup, gpu0, "duplicate fill_scratch must reuse the first slot");
-        let gpu_cpu = list.fill_scratch_shared((src_cpu as usize, 0x20), src_cpu, 0x20).unwrap();
-        let gpu1 = list.fill_scratch_shared((src1 as usize, 0x20), src1, 0x20).unwrap();
+        let gpu_cpu = list.fill_scratch_shared((src_cpu as usize, 0x20), src_cpu, 0x20).unwrap().1;
+        let gpu1 = list.fill_scratch_shared((src1 as usize, 0x20), src1, 0x20).unwrap().1;
 
         assert_eq!(gpu0 % 256, 0);
         assert_eq!(gpu_cpu, gpu0 + 256);

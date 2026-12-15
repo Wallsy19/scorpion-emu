@@ -352,6 +352,8 @@ pub struct Menu {
     pub unlocked: Option<bool>,
     /// victory can call natives (Calls version 3 on).
     pub natives: bool,
+    /// What a row says when it can't.
+    pub no_natives: &'static str,
     /// Natives repeating now, by RVA.
     pub repeating: Vec<u64>,
     /// `clothing.tsv`'s rows and its groups ([`load_clothes`]).
@@ -539,16 +541,20 @@ fn parse_hex(value: &str) -> Option<u64> {
     u64::from_str_radix(value, 16).ok()
 }
 
-fn write_vehicle_ask(key: &str) -> std::io::Result<()> {
+/// Asks for a vehicle; false if the ask before this one is still there (victory takes one within
+/// a second, so its spawner is not running).
+fn write_vehicle_ask(key: &str) -> std::io::Result<bool> {
     let home = home().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "VICTORY_HOME is not set"))?;
     let target = home.join("vehicle-ask.txt");
     let temp = home.join("vehicle-ask.txt.tmp");
+    let waited = std::fs::metadata(&target).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    let taken = waited.is_none_or(|t| t < std::time::Duration::from_secs(5));
     std::fs::write(&temp, format!("0x{key}\n"))?;
     match std::fs::rename(&temp, &target) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(taken),
         Err(e) if target.exists() => {
             std::fs::remove_file(&target)?;
-            std::fs::rename(&temp, &target).map_err(|_| e)
+            std::fs::rename(&temp, &target).map(|()| taken).map_err(|_| e)
         }
         Err(e) => { let _ = std::fs::remove_file(temp); Err(e) }
     }
@@ -574,6 +580,7 @@ impl Menu {
             vehicle_class: Vec::new(),
             unlocked: None,
             natives: false,
+            no_natives: "Needs a newer victory.exe",
             repeating: Vec::new(),
             clothes: Vec::new(),
             cloth_groups: Vec::new(),
@@ -980,7 +987,7 @@ impl Menu {
     /// Moves the density `dir` choices along (wrapping) and asks for it.
     fn step_density(&mut self, dir: isize) -> Option<Ask> {
         if !self.natives {
-            self.say("Needs a newer victory.exe");
+            self.say(self.no_natives);
             return None;
         }
         let at = DENSITIES.iter().position(|&d| d == self.density).unwrap_or(0) as isize;
@@ -993,7 +1000,7 @@ impl Menu {
     /// Moves one of the [`DENSITY_NATIVES`] `dir` choices along (wrapping) and asks for it.
     fn step_population(&mut self, i: usize, dir: isize) -> Option<Ask> {
         if !self.natives {
-            self.say("Needs a newer victory.exe");
+            self.say(self.no_natives);
             return None;
         }
         let at = DENSITIES.iter().position(|&d| d == self.population[i]).unwrap_or(0) as isize;
@@ -1005,7 +1012,7 @@ impl Menu {
     /// Sets the clock to [`Self::hour`] o'clock.
     fn set_hour(&mut self) -> Option<Ask> {
         if !self.natives {
-            self.say("Needs a newer victory.exe");
+            self.say(self.no_natives);
             return None;
         }
         self.say(format!("Clock set to {:02}:00", self.hour));
@@ -1081,14 +1088,16 @@ impl Menu {
                     }
                     Does::Vehicle(hash) => {
                         match write_vehicle_ask(&hash) {
-                            Ok(()) => self.say(format!("Spawn asked: {} (needs VICTORY_SCRIPT_VEHICLE=1)", r.label)),
+                            _ if std::env::var("VICTORY_SCRIPT_VEHICLE").as_deref() == Ok("0") => self.say("Vehicle spawning is off (VICTORY_SCRIPT_VEHICLE=0)"),
+                            Ok(true) => self.say(format!("Spawning: {}", r.label)),
+                            Ok(false) => self.say("The game isn't taking vehicle spawns: see the log"),
                             Err(e) => self.say(format!("Could not write vehicle ask: {e}")),
                         }
                     }
                     Does::Soon => self.say("Coming soon"),
                     Does::Wear(hash, outfit) => {
                         if !self.natives {
-                            self.say("Needs a newer victory.exe");
+                            self.say(self.no_natives);
                         } else {
                             self.say(format!("Putting on: {}", r.label));
                             self.worn = Some((hash, outfit, r.label.clone()));
@@ -1104,7 +1113,7 @@ impl Menu {
                     },
                     Does::Native(rva, extra) => {
                         if !self.natives {
-                            self.say("Needs a newer victory.exe");
+                            self.say(self.no_natives);
                         } else {
                             self.say(format!("Called: {}", r.label));
                             return Some(Ask::Native(rva, extra, 0));
@@ -1112,7 +1121,7 @@ impl Menu {
                     }
                     Does::NativeToggle(rva, on, off) => {
                         if !self.natives {
-                            self.say("Needs a newer victory.exe");
+                            self.say(self.no_natives);
                         } else if let Some(i) = self.repeating.iter().position(|&x| x == rva) {
                             self.repeating.remove(i);
                             self.say(format!("{}: off", r.label));
@@ -1128,7 +1137,7 @@ impl Menu {
                     }
                     Does::NativeSwitch(rva, on, off) => {
                         if !self.natives {
-                            self.say("Needs a newer victory.exe");
+                            self.say(self.no_natives);
                         } else if let Some(i) = self.repeating.iter().position(|&x| x == rva) {
                             self.repeating.remove(i);
                             self.say(format!("{}: off", r.label));
@@ -1141,7 +1150,7 @@ impl Menu {
                     }
                     Does::Natives(calls) => {
                         if !self.natives {
-                            self.say("Needs a newer victory.exe");
+                            self.say(self.no_natives);
                         } else {
                             self.say(format!("Called: {}", r.label));
                             return Some(Ask::Many(calls.into_iter().map(|(rva, extra)| Ask::Native(rva, extra, 0)).collect()));
@@ -1149,7 +1158,7 @@ impl Menu {
                     }
                     Does::NativeEachFrame(rva, on) => {
                         if !self.natives {
-                            self.say("Needs a newer victory.exe");
+                            self.say(self.no_natives);
                         } else if let Some(i) = self.repeating.iter().position(|&x| x == rva) {
                             self.repeating.remove(i);
                             self.say(format!("{}: off", r.label));
@@ -1162,7 +1171,7 @@ impl Menu {
                     }
                     Does::PcTime => {
                         if !self.natives {
-                            self.say("Needs a newer victory.exe");
+                            self.say(self.no_natives);
                         } else {
                             // SAFETY: a plain query.
                             let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -1174,7 +1183,7 @@ impl Menu {
                     }
                     Does::Daylight => {
                         if !self.natives {
-                            self.say("Needs a newer victory.exe");
+                            self.say(self.no_natives);
                         } else {
                             // Freeze Time's row shows the clock as stopped, and turns it back on.
                             if !self.repeating.contains(&PAUSE_CLOCK) {
@@ -1192,7 +1201,7 @@ impl Menu {
                     Does::Hour => return self.set_hour(),
                     Does::Wanted => {
                         if !self.natives {
-                            self.say("Needs a newer victory.exe");
+                            self.say(self.no_natives);
                         } else {
                             self.say(format!("Wanted level raised to {}", self.wanted));
                             return Some(Ask::Native(SET_WANTED, vec![u64::from(self.wanted)], 0));
@@ -1200,7 +1209,7 @@ impl Menu {
                     }
                     Does::InfiniteAmmo => {
                         if !self.natives {
-                            self.say("Needs a newer victory.exe");
+                            self.say(self.no_natives);
                         } else if let Some(i) = self.repeating.iter().position(|&x| x == INFINITE_CLIP) {
                             self.repeating.remove(i);
                             self.say("Infinite Ammo: off");
@@ -1213,7 +1222,7 @@ impl Menu {
                     }
                     Does::NeverWanted => {
                         if !self.natives {
-                            self.say("Needs a newer victory.exe");
+                            self.say(self.no_natives);
                         } else if let Some(i) = self.repeating.iter().position(|&x| x == POLICE_IGNORE) {
                             self.repeating.remove(i);
                             self.say("Never Wanted: off");
@@ -1238,7 +1247,7 @@ impl Menu {
                             self.say(if on { "Cheats: as the save has them" } else { "Cheats: all unlocked" });
                             return Some(Ask::UnlockCheats(!on));
                         }
-                        None => self.say("Needs a newer victory.exe"),
+                        None => self.say(self.no_natives),
                     },
                     Does::RightSide => self.right_side = !self.right_side,
                     Does::Density => return self.step_density(1),

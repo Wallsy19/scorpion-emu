@@ -788,6 +788,11 @@ struct Sample {
     framegen: u32,
 }
 
+/// Fewer shaders being made than this are not what limits the frame rate: one
+/// or two nearly always are while driving, and the explainer named them in
+/// place of the card.
+const MANY_MAKING: u64 = 8;
+
 /// The explainer's lines for `s`: a headline, then each cause with what helps.
 fn advice(s: &Sample) -> Vec<String> {
     let mut out = vec![format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)];
@@ -809,7 +814,7 @@ fn advice(s: &Sample) -> Vec<String> {
         "PICK A LOWER DLSS MODE OR A SMALLER RESOLUTION"
     };
     let gpu_line = |lead: &str| format!("{lead}: YOUR GPU IS FULLY BUSY ({:.0} OF EVERY {:.0} MS)", s.gpu_ms, s.ms);
-    if s.making > 0 {
+    if s.making >= MANY_MAKING {
         // The processor is making them: what it says of the CPU then is the compiling.
         add(
             format!("LIMIT: {} SHADERS STILL COMPILING (STUTTER, MISSING OBJECTS)", s.making),
@@ -1287,6 +1292,12 @@ mod tests {
         assert!(skipped[3].starts_with("NOTE: 47 DRAWS SKIPPED"), "{skipped:?}");
         let capped = advice(&Sample { fps: 60.0, ms: 16.7, cap: 60.0, ..base });
         assert!(capped[1].contains("CAP"), "{capped:?}");
+        // A few shaders in the making do not hide the limit.
+        for making in [1, MANY_MAKING - 1] {
+            let few = advice(&Sample { making, gpu_ms: 39.0, ..base });
+            assert_eq!(few, advice(&Sample { making: 0, gpu_ms: 39.0, ..base }));
+            assert!(!few.iter().any(|l| l.contains("COMPILING")), "{few:?}");
+        }
         let compiling = advice(&Sample { making: 247, gpu_ms: 39.0, ..base });
         assert!(compiling[1].starts_with("LIMIT: 247 SHADERS") && !compiling.iter().any(|l| l.contains("CPU")), "{compiling:?}");
         let first = FIRST_START.map(str::to_owned);

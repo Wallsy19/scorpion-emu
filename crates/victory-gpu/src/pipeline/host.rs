@@ -436,6 +436,13 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<RootViewBinding>,
+    /// Constant buffers of the title's tables the shader reads as root CBVs
+    /// (`HostShader::table_cbvs`), each with its parameter; or, where the
+    /// root signature has no room for them,
+    pub(crate) table_cbvs: Vec<(victory_shader::emit::TableCbv, u32)>,
+    /// the same registers as ranges of the title's tables: the table's root
+    /// parameter in the title's root signature, and the parameter.
+    pub(crate) cbv_tables: Vec<(u8, u32)>,
 }
 
 impl Stage {
@@ -468,6 +475,84 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+}
+
+/// The dwords of a root signature's 64 these parameters take.
+fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
+    params
+        .iter()
+        .map(|p| match p.ParameterType {
+            // SAFETY: the type says which member the parameter holds.
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            _ => 2,
+        })
+        .sum()
+}
+
+/// The parameters of the tables' constant buffers the stages read directly
+/// (`HostShader::table_cbvs`), after all others: a root descriptor each, or
+/// where those would not fit in the 64 dwords, for every stage one table per
+/// table of the title's with the same registers as its ranges.
+fn direct_constants(
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)],
+    bound: &mut [Stage],
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    ranges: &mut Vec<Box<[D3D12_DESCRIPTOR_RANGE1]>>,
+) {
+    let count: usize = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.table_cbvs.len()).sum();
+    let direct = root_dwords(params) + 2 * count as u32 <= 64;
+    for (&(shader, visibility), stage) in stages.iter().zip(bound) {
+        let Some(t) = shader.translated() else { continue };
+        let cbvs = &t.host.table_cbvs;
+        if direct {
+            for &cbv in cbvs {
+                stage.table_cbvs.push((cbv, params.len() as u32));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(cbv.register),
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
+            continue;
+        }
+        let mut tables: Vec<u8> = cbvs.iter().map(|c| c.table).collect();
+        tables.sort_unstable();
+        tables.dedup();
+        for table in tables {
+            let of: Box<[D3D12_DESCRIPTOR_RANGE1]> = cbvs
+                .iter()
+                .filter(|c| c.table == table)
+                .map(|c| D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                    NumDescriptors: 1,
+                    BaseShaderRegister: u32::from(c.register),
+                    RegisterSpace: ROOT_CBV_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: c.dword / 8,
+                })
+                .collect();
+            stage.cbv_tables.push((table, params.len() as u32));
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: of.len() as u32,
+                        pDescriptorRanges: of.as_ptr(),
+                    },
+                },
+                ShaderVisibility: visibility,
+            });
+            ranges.push(of);
+        }
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -540,7 +625,7 @@ impl HostPipeline {
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
         // The ranges table parameters point at, alive until the root
         // signature is made.
-        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+        let mut ranges: Vec<Box<[D3D12_DESCRIPTOR_RANGE1]>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
@@ -551,6 +636,8 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                table_cbvs: Vec::new(),
+                cbv_tables: Vec::new(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -610,7 +697,7 @@ impl HostPipeline {
                         // reads (and a root UAV's writes), which a root
                         // descriptor leaves unbounded.
                         // (Our own table of strides stays a descriptor.)
-                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                        ranges.push(Box::new([D3D12_DESCRIPTOR_RANGE1 {
                             RangeType: if uav {
                                 D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                             } else {
@@ -622,8 +709,8 @@ impl HostPipeline {
                             Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
                                 | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
                             OffsetInDescriptorsFromTableStart: 0,
-                        }));
-                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                        }]));
+                        let range: *const D3D12_DESCRIPTOR_RANGE1 = ranges.last()?.as_ptr();
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -669,6 +756,7 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        direct_constants(&stages, &mut bound, &mut params, &mut ranges);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -1945,6 +2033,7 @@ mod tests {
         let _ = translated.set(Some(Translated {
             host: victory_shader::emit::HostShader {
                 ray_queries: Default::default(),
+                table_cbvs: Vec::new(),
                 stage: hw,
                 dxil,
                 user_data,
@@ -1958,7 +2047,7 @@ mod tests {
             mesh_requires_link: false,
             threads: (hw == victory_shader::HwStage::Cs).then_some([1, 1, 1]),
             used: Vec::new(),
-            tables: crate::draw::TablePlan::new(&[], &[]),
+            tables: crate::draw::TablePlan::new(&[], &[], &[]),
             stores,
             stores_by_address: false,
             writes: stores,
@@ -1974,6 +2063,70 @@ mod tests {
             masked_twin: std::sync::OnceLock::new(),
             mirror: None,
         })
+    }
+
+    /// The tables' constant buffers a shader reads directly: a root descriptor
+    /// each while the root signature has room, else ranges of the title's
+    /// tables, one parameter a table. Both are root signatures the host takes.
+    #[test]
+    fn direct_constant_buffers_become_tables_where_the_root_signature_is_full() {
+        use victory_shader::emit::TableCbv;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let cbv = |register, table, dword| TableCbv { register, table, dword, bytes: 64 };
+        let mut shader = synthetic_shader(
+            "compute",
+            victory_shader::HwStage::Cs,
+            "direct-constants",
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        Arc::get_mut(&mut shader)
+            .and_then(|s| s.translated.get_mut())
+            .and_then(Option::as_mut)
+            .expect("a shader of our own")
+            .host
+            .table_cbvs = vec![cbv(128, 1, 0), cbv(129, 3, 8), cbv(130, 1, 16)];
+        for (user, tables) in [(58, false), (59, true), (62, true)] {
+            let mut params = vec![D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: user,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            }];
+            let mut ranges = Vec::new();
+            let mut bound = [Stage {
+                shader: shader.clone(),
+                user_data: None,
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                table_cbvs: Vec::new(),
+                cbv_tables: Vec::new(),
+            }];
+            direct_constants(&[(&shader, D3D12_SHADER_VISIBILITY_ALL)], &mut bound, &mut params, &mut ranges);
+            let direct: Vec<_> = bound[0].table_cbvs.iter().map(|(c, p)| (c.register, *p)).collect();
+            if tables {
+                assert!(direct.is_empty(), "{user}: {direct:?}");
+                assert_eq!(bound[0].cbv_tables, [(1, 1), (3, 2)]);
+            } else {
+                assert_eq!(direct, [(128, 1), (129, 2), (130, 3)]);
+                assert!(bound[0].cbv_tables.is_empty());
+            }
+            assert!(root_dwords(&params) <= 64);
+            assert!(root_signature(&host.device, &params, &[], true).is_ok(), "{user} dwords of user data");
+        }
     }
 
     fn sample_static_sampler(filter: u32, bias: f32) -> D3D12_STATIC_SAMPLER_DESC {

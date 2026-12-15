@@ -160,17 +160,39 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
-    // Scorpion EMU (2026-11-29): slot eviction off on 6 GB cards: with it textures went
-    // white (grass, bushes) and the merged build was slower.
-    ("VICTORY_SLOT_EVICT", "0"),
+    // Scorpion EMU: slot eviction was off from 2026-11-29 (white grass and bushes on a 6 GB card);
+    // on again with bounded sweeps: no white textures in the long runs since 12-07.
+    ("VICTORY_SLOT_EVICT", "1"),
     // Scorpion EMU (2026-12-02): no 512 MB of the card's budget kept free of
     // texture copies (upstream 3fed39f8, an 8 GB card's fix). On a 6 GB card
     // the other card bytes already fill the budget less that reserve, so every
     // new texture was refused: white ground and foliage, pale skin in daylight.
     ("VICTORY_TEXTURE_KEEP_FREE_MB", "0"),
     ("VICTORY_SAMPLED_MARKS", "1"),
-    // Off (2026-11-28): textures it let go flickered on foliage in play.
-    ("VICTORY_SAMPLED_EVICT", "0"),
+    // (Off 2026-11-28 for foliage that flickered; on again with the bounded sweeps.)
+    ("VICTORY_SAMPLED_EVICT", "1"),
+    // The set the long RTX 2060 (6 GB) runs of 12-09 to 12-15 were played with, until now only in
+    // the test script. Started without it, the submitting thread took 12-22 ms a frame asking the
+    // write watch, not 3-4, the heap's records 18-26 ms more, and the card stood idle 15-40 ms a
+    // frame, not 3-6. The title's stores into its view heap note their slots (this build only,
+    // refused on another):
+    ("VICTORY_HEAP_HOOKS", "1"),
+    ("VICTORY_HEAP_EVENTS", "1"),
+    ("VICTORY_FAULT_AHEAD", "16"),
+    // title memory read where it lies instead of copied:
+    ("VICTORY_INPLACE", "1"),
+    ("VICTORY_INPLACE_VIEW", "1"),
+    // what is let go when the card or the PC runs short:
+    ("VICTORY_RESIDENCY_PRIORITY", "1"),
+    ("VICTORY_SWEEP_BOUNDED", "1"),
+    ("VICTORY_SWEEP_HOST_WRITTEN", "1"),
+    ("VICTORY_COMPACT_SPARSE", "1"),
+    ("VICTORY_OVERDRAWN_TARGETS", "1"),
+    ("VICTORY_IDLE_TARGETS_MS", "60000"),
+    ("VICTORY_POOL_BEST_FIT", "1"),
+    ("VICTORY_SPARE_SCALE", "1"),
+    ("VICTORY_SPARE_FLOOR", "0"),
+    ("VICTORY_RAM_TRIM_SHADOWS", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
     // The set the 2026-11-30 native 1440p route benches ran with (route2,

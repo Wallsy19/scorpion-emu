@@ -13,6 +13,21 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// A constant buffer of a title's descriptor table that the shader reads as
+/// the root CBV `b<register>` in [`ROOT_CBV_SPACE`] (`lower/direct.rs`). The
+/// host binds what the table's descriptor shows there at each draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableCbv {
+    pub register: u8,
+    /// The table's root parameter in the title's root signature.
+    pub table: u8,
+    /// The descriptor's place in the table, in dwords.
+    pub dword: u32,
+    /// The shader reads no byte from here on. A root descriptor has no size:
+    /// past the end of a shorter view the host must have zeros.
+    pub bytes: u32,
+}
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of

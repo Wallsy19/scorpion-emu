@@ -1,4 +1,4 @@
-//! Opt-in vehicle creation through the title's own async script native.
+//! The menu's vehicle spawner, through the title's own async script native.
 //!
 //! Addresses and VM encoding are for the observed title build. Every external
 //! pointer is checked with ReadProcessMemory/VirtualQuery before use.
@@ -48,6 +48,10 @@ pub(crate) fn enabled() -> bool { ON.load(Ordering::Relaxed) }
 pub fn initialize(base: usize) {
     ON.store(true, Ordering::Relaxed);
     BASE.store(base, Ordering::Relaxed);
+    // What an earlier session asked for and never got must not drop in front of the player now.
+    if let Some(home) = std::env::var_os("VICTORY_HOME") {
+        let _ = std::fs::remove_file(std::path::PathBuf::from(home).join("vehicle-ask.txt"));
+    }
     tracing::info!(stage = stage(), "vehicle spawn: enabled; waiting for learned wrapper program");
 }
 
@@ -57,10 +61,20 @@ fn parse_ask(s: &str) -> Option<u64> {
     (h.len()==16 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| u64::from_str_radix(h,16).ok()).flatten()
 }
 
+const ASK_EVERY: Duration = Duration::from_millis(500);
+static ASK_LAST: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether [`idle`] has anything to do now: an ask waiting, a vehicle being made, or the time to
+/// look for a new ask. Keeps the hook cheap on the script calls between.
+pub(crate) fn due() -> bool {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        || FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        || ASK_LAST.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|t| t.elapsed() >= ASK_EVERY)
+}
+
 fn take_ask() -> Option<u64> {
-    static LAST: Mutex<Option<Instant>>=Mutex::new(None);
-    let mut last=LAST.lock().unwrap_or_else(|e|e.into_inner());
-    if last.is_some_and(|t|t.elapsed()<Duration::from_millis(500)){return None} *last=Some(Instant::now()); drop(last);
+    let mut last=ASK_LAST.lock().unwrap_or_else(|e|e.into_inner());
+    if last.is_some_and(|t|t.elapsed()<ASK_EVERY){return None} *last=Some(Instant::now()); drop(last);
     let path=std::env::var_os("VICTORY_HOME").map(std::path::PathBuf::from)?.join("vehicle-ask.txt");
     let text=match std::fs::read_to_string(&path){Ok(s)=>s,Err(_)=>return None};
     let _=std::fs::remove_file(path);

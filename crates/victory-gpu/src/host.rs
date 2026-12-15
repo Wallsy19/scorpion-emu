@@ -1009,6 +1009,7 @@ fn sweep() {
     crate::resource::rendered_line(video);
     sweep_step("pipeline library: trim");
     crate::pipeline::trim_library();
+    crate::drivercache::tick();
     sweep_step("windows: let go when idle");
     crate::shadow::let_go_idle(video);
     sweep_step("staging of textures: let go when idle");
@@ -4900,6 +4901,8 @@ struct CardPlan {
     sends: Option<send::Memory>,
     /// Per-shadow backups held until the GPU finishes a submission whose packed upload failed.
     _fallback_uploads: Vec<ID3D12Resource>,
+    /// The upload memory of the pieces of streamed geometry it sent.
+    _pieces: Vec<crate::pieces::Upload>,
     /// Held through completion of the DIRECT commands consuming the copy.
     upload_slot: Option<upq::Slot>,
     /// With [`land_capture`]: its slots of the capture, and the run of the
@@ -4978,8 +4981,8 @@ struct Deferred {
     /// ([`HostList::batch_opened`]).
     batch_writes: Option<crate::indirect::batch::WriteLog>,
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
-    /// wrote title memory (source, bytes): its host address.
-    filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// wrote title memory (source, bytes): the buffer and its host address.
+    filled: std::collections::HashMap<(usize, usize), (ID3D12Resource, u64), std::hash::BuildHasherDefault<AddressHash>>,
     /// Scratch memory of constant views since the list last wrote title
     /// memory, with `VICTORY_CBV_ONCE=1` (source, bytes): the buffer, its
     /// GPU address, the CPU address of its fill, and whether more than one
@@ -5763,6 +5766,8 @@ struct CardTake<'a> {
     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
+    /// Pieces of streamed geometry whose bytes go up ahead of the lists.
+    pieces: Vec<crate::pieces::Upload>,
 }
 
 /// Returns sorted, coalesced ranges for `ranges`: borrows `ranges` directly
@@ -7987,6 +7992,29 @@ fn cbv_once() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_CBV_ONCE"))
 }
 
+/// 64 KiB of zeros for a root constant buffer with nothing to show (a table
+/// or a descriptor the title did not set): a root descriptor is never null.
+pub(crate) fn zero_constants() -> Option<u64> {
+    struct Zeros(#[allow(dead_code)] ID3D12Resource, u64);
+    // SAFETY: a free-threaded D3D12 object only held here, and its address.
+    unsafe impl Send for Zeros {}
+    // SAFETY: as above.
+    unsafe impl Sync for Zeros {}
+    static ZEROS: OnceLock<Option<Zeros>> = OnceLock::new();
+    let zeros = ZEROS.get_or_init(|| {
+        const BYTES: u64 = 64 << 10;
+        let (buffer, data) = host()?.upload_buffer(BYTES)?;
+        name(&buffer, || "zero constants".into());
+        // SAFETY: a live mapped buffer of `BYTES`, not yet given to the card.
+        let gpu = unsafe {
+            data.write_bytes(0, BYTES as usize);
+            buffer.GetGPUVirtualAddress()
+        };
+        Some(Zeros(buffer, gpu))
+    });
+    zeros.as_ref().map(|z| z.1)
+}
+
 #[derive(Default)]
 struct DeclaredScratch {
     places: ByCopy<usize>,
@@ -8574,7 +8602,7 @@ impl Host {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty(&declared) {
+        if declared.is_empty() && dirty.is_empty() && looked.is_empty(&declared) && !crate::pieces::any_waiting() {
             return None;
         }
         // (Not under CARD_WORK's lock, which the thread that sends holds while
@@ -8582,6 +8610,7 @@ impl Host {
         if !self.card_ready() {
             return None;
         }
+        let pieces = crate::pieces::waiting();
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -8608,6 +8637,7 @@ impl Host {
             dirty,
             whole,
             own,
+            pieces,
         })
     }
 
@@ -8623,6 +8653,7 @@ impl Host {
             dirty,
             whole,
             own,
+            pieces,
         } = take;
         let shared = CARD_SHARED.get()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
@@ -8631,7 +8662,7 @@ impl Host {
         // Whether this plan is counted out yet (`take_card_jobs`).
         let mut out_counted = false;
         let mut fallback_uploads = Vec::new();
-        if !dirty.is_empty() {
+        if !dirty.is_empty() || !pieces.is_empty() {
             let sync = CARD_WORK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -8659,7 +8690,19 @@ impl Host {
                     // card do them one after the other.
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
-                    if let Some(own) = &own {
+                    for upload in &pieces {
+                        upload.record(list);
+                        let raw = upload.target().as_raw();
+                        if !transitioned.contains(&raw) {
+                            transitioned.push(raw);
+                            sent.push(transition(
+                                upload.target(),
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_GENERIC_READ,
+                            ));
+                        }
+                    }
+                    if let Some(own) = own.as_ref().filter(|_| !dirty.is_empty()) {
                         // Only the private snapshot is immutable for the entire
                         // asynchronous transfer. Keep shared staging on DIRECT.
                         if upq::on() && looks.is_none() {
@@ -8809,6 +8852,7 @@ impl Host {
             looks,
             sends: own.map(send::Own::memory),
             _fallback_uploads: fallback_uploads,
+            _pieces: pieces,
             upload_slot,
             capture: None,
         };
@@ -12704,29 +12748,56 @@ impl HostList {
     /// until the list next writes title memory.
     pub(crate) fn fill_scratch(&self, src: *const u8, len: u64) -> Option<u64> {
         let key = (src as usize, len as usize);
-        let known = self.deferred().filled.get(&key).copied();
+        let known = self.deferred().filled.get(&key).map(|f| f.1);
+        if known.is_some() {
+            return known;
+        }
+        self.fill_scratch_held(src, len).map(|f| f.1)
+    }
+
+    /// [`HostList::fill_scratch`] and the buffer it lies in, for a descriptor
+    /// slot that shows the same bytes.
+    pub(crate) fn fill_scratch_held(&self, src: *const u8, len: u64) -> Option<(ID3D12Resource, u64)> {
+        let key = (src as usize, len as usize);
+        let known = self.deferred().filled.get(&key).cloned();
         if known.is_some() {
             return known;
         }
         if card_steps::stage() > 0
             && scratch_shared()
-            && let Some(gpu) = self.fill_scratch_shared(key, src, len)
+            && let Some(held) = self.fill_scratch_shared(key, src, len)
         {
-            return Some(gpu);
+            return Some(held);
         }
-        let (gpu, to) = self.scratch(len)?;
+        let (buffer, gpu, to) = self.scratch_held(len)?;
         self.defer_fill(to, src, len as usize);
-        self.deferred().filled.insert(key, gpu);
+        self.deferred().filled.insert(key, (buffer.clone(), gpu));
+        Some((buffer, gpu))
+    }
+
+    /// As [`HostList::fill_scratch`], for a root constant buffer whose shader
+    /// reads `room` bytes of a title's of only `len`: zeros after it, as the
+    /// console reads there. Not shared between asks.
+    pub(crate) fn fill_scratch_padded(&self, src: *const u8, len: u64, room: u64) -> Option<u64> {
+        let room = room.max(len).next_multiple_of(256);
+        let shared = card_steps::stage() > 0 && scratch_shared();
+        let scratch = if shared { &self.shared_scratch } else { &self.scratch };
+        let (buffer, gpu, at, to) = self.scratch_alloc_from(scratch, room, true)?;
+        // SAFETY: `room` mapped bytes no submitted list reads yet.
+        unsafe { to.write_bytes(0, room as usize) };
+        let card = shared.then(|| card_steps::FillTo::Buffer(buffer.expect("need_buffer"), at));
+        self.deferred().copies.push(Step::Fill(to as usize, src as usize, len as usize, card));
         Some(gpu)
     }
 
-    fn fill_scratch_shared(&self, key: (usize, usize), src: *const u8, len: u64) -> Option<u64> {
+    fn fill_scratch_shared(&self, key: (usize, usize), src: *const u8, len: u64) -> Option<(ID3D12Resource, u64)> {
         let (buffer, gpu, at, to) = self.scratch_alloc_from(&self.shared_scratch, len, true)?;
-        let fill = card_steps::FillTo::Buffer(buffer.expect("need_buffer"), at);
+        let buffer = buffer.expect("need_buffer");
+        let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
-        deferred.filled.insert(key, gpu);
-        Some(gpu)
+        deferred.filled.insert(key, (buffer.clone(), gpu));
+        Some((buffer, gpu))
     }
 
     /// Scratch memory that holds the `len` bytes of title memory at `src` as
@@ -16648,6 +16719,7 @@ impl Meter {
             {
                 crate::residency::placement_line(host().and_then(Host::video_memory_groups));
                 crate::shadow::windows_made_line();
+                crate::pieces::line();
             }
         }
 

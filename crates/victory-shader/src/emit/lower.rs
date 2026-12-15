@@ -48,6 +48,7 @@ mod trips;
 
 mod mesh_exact;
 mod rcp;
+pub(super) mod direct;
 
 type Why = &'static str;
 
@@ -99,6 +100,8 @@ pub(crate) struct Lowered {
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
+    /// See [`super::HostShader::table_cbvs`].
+    pub table_cbvs: Vec<super::shader::TableCbv>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
     pub user_data: Vec<UserData>,
@@ -492,6 +495,8 @@ struct Lower<'a> {
     user_zero_loading: bool,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
+    /// Tables' constant buffers read through root descriptors ([`direct`]).
+    direct: direct::Direct,
     scalar: HashMap<Site, Address>,
     /// Values a scalar or vector instruction or a phi reads, made on first use
     /// ([`Self::read_as_number`]).
@@ -1874,6 +1879,7 @@ impl<'a> Lower<'a> {
             mesh_counts: None,
             user_zero_loading: false,
             samplers: Vec::new(),
+            direct: direct::plan(x),
             descriptors: x
                 .res
                 .descriptors
@@ -2819,7 +2825,10 @@ impl<'a> Lower<'a> {
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
-        let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        // (a table's constant buffers have registers of their own, [`direct`])
+        let (table_regs, root_cbvs): (Vec<u8>, Vec<u8>) =
+            self.s.root_cbvs.iter().map(|r| r.0).partition(|&r| r >= direct::FIRST);
+        let table_cbvs = self.direct.cbvs.iter().copied().filter(|c| table_regs.contains(&c.register)).collect();
         // (the lifted queries' structures are root SRVs too, [`SLOT_TLAS_BASE`])
         let root_srvs = self.s.root_srvs.iter().chain(&self.s.root_tlas).map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
@@ -2849,6 +2858,7 @@ impl<'a> Lower<'a> {
             wave_size,
             cmp_samplers,
             root_cbvs,
+            table_cbvs,
             root_srvs,
             root_uavs,
             #[cfg(test)]
@@ -8119,7 +8129,10 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        let h = match self.direct.loads.get(&site).copied() {
+            Some(register) => self.s.root_cbv_handle(register),
+            None => self.handle(site, src, false, (13, 0x1_0000))?,
+        };
         let constant = match addr {
             V::Const(_)
                 if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>

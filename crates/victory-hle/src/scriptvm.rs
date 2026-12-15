@@ -307,10 +307,41 @@ unsafe extern "C" fn ticked(_regs: *mut Regs) {
     }
 }
 
+/// A switch that reads the script calls is on (`VICTORY_SCRIPT_VM_LOG`, `_CALLS`, `_MONEY`):
+/// without one the hook only serves the menu's vehicle spawner ([`serve_vehicles`]).
+static WATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// All the hook does in an ordinary run: remembers where the vehicle wrapper's program is (the
+/// engine calls into it once, at load) and lets the spawner look for an ask, twice a second.
+///
+/// # Safety
+/// `regs` is the title's saved registers at `script_call`'s entry.
+unsafe fn serve_vehicles(regs: *mut Regs) {
+    // SAFETY: the caller's promise.
+    let (fnref, thread) = unsafe { ((*regs).rdx as usize, (*regs).rcx as usize) };
+    let Some(program) = fnref.checked_add(8).and_then(|at| read_mem(at, 8)) else { return };
+    let program = u64::from_le_bytes(program.try_into().unwrap_or([0; 8])) as usize;
+    let mut vehicles = VEHICLE_PROGRAM.load(Ordering::Relaxed);
+    if program != vehicles && program.checked_add(0x10).and_then(|at| read_mem(at, 4)).is_some_and(|id| id == WRAPPER_PROGRAM.to_le_bytes()) {
+        VEHICLE_PROGRAM.store(program, Ordering::Relaxed);
+        vehicles = program;
+    }
+    if vehicles == 0 || !crate::vehspawn::due() {
+        return;
+    }
+    let Some(nest) = thread.checked_add(0x60).and_then(|at| read_mem(at, 4)) else { return };
+    let nest = u32::from_le_bytes(nest.try_into().unwrap_or([0; 4]));
+    crate::vehspawn::idle(BASE.load(Ordering::Relaxed), thread, vehicles, nest, SCRIPT_CALL, SCRIPT_CALL_GUARD.with(Cell::get));
+}
+
 /// `script_call` was entered: count its wrapper and the wrapper's caller; every 5 s (ten times)
 /// log the busiest pairs. The immediate return address is a shared vtable wrapper, so it cannot
 /// identify which engine code asked to run each script function.
 unsafe extern "C" fn script_called(regs: *mut Regs) {
+    if !WATCH.load(Ordering::Relaxed) {
+        // SAFETY: `callhook`'s saved registers.
+        return unsafe { serve_vehicles(regs) };
+    }
     // Nothing left to do once the reports are written and the probe has run (or is off):
     // return before any read, so the hook costs one load a call for the rest of the run.
     let calls_left = SCRIPT_CALLS_ENABLED.load(Ordering::Relaxed) != 0 && SCRIPT_CALLS.load(Ordering::Relaxed) < 3;
@@ -559,18 +590,20 @@ pub(crate) fn with_script_call_guard(f: impl FnOnce()) {
     });
 }
 
-/// Installs the script hook when either script switch is enabled.
+/// Installs the script hook: for the menu's vehicle spawner (`VICTORY_SCRIPT_VEHICLE=0` turns it
+/// off), and for the script switches when one is on.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
     let logging = std::env::var("VICTORY_SCRIPT_VM_LOG").as_deref() == Ok("1");
     let calls = std::env::var("VICTORY_SCRIPT_CALLS").as_deref() == Ok("1");
-    let vehicle = std::env::var("VICTORY_SCRIPT_VEHICLE").as_deref() == Ok("1");
+    let vehicle = std::env::var("VICTORY_SCRIPT_VEHICLE").as_deref() != Ok("0");
     let money = std::env::var("VICTORY_SCRIPT_MONEY").as_deref() == Ok("1");
     if !logging && !calls && !vehicle && !money {
         return;
     }
+    WATCH.store(logging || calls || money, Ordering::Relaxed);
     BASE.store(base, Ordering::Relaxed);
     SCRIPT_CALLS_ENABLED.store(usize::from(calls), Ordering::Relaxed);
     if calls {
@@ -586,12 +619,13 @@ pub unsafe fn install(base: usize) {
             Err(e) => tracing::warn!(error = %e, "script VM: the update differs (another build?)"),
         }
     }
-    // SAFETY: as above.
     if vehicle { crate::vehspawn::initialize(base); }
     if money { crate::moneycall::initialize(base); }
-    match unsafe { callhook::hook_entry(base + SCRIPT_CALL, &SCRIPT_CALL_PROLOGUE, script_called) } {
-        Ok(()) => tracing::info!(at = format_args!("{:#x}", PREFERRED + SCRIPT_CALL), "script VM: counting script_call callers"),
-        Err(e) => tracing::warn!(error = %e, "script VM: script_call differs (another build?)"),
+    // Shared, as the menu's other hook is: a mod may be on it first.
+    // SAFETY: as above.
+    match unsafe { callhook::hook_entry_shared(base + SCRIPT_CALL, &SCRIPT_CALL_PROLOGUE, script_called) } {
+        Ok(next) => tracing::info!(at = format_args!("{:#x}", PREFERRED + SCRIPT_CALL), shared = next.is_some(), "script VM: hooked script_call"),
+        Err(e) => tracing::warn!(error = %e, "script VM: script_call differs (another build?); the menu's vehicles are off"),
     }
 }
 

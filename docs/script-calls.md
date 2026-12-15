@@ -5,8 +5,8 @@
 The game exposes useful operations as script functions and natives, but those
 functions belong to its own virtual machine. Calling them as ordinary native
 functions skips the VM's thread state, argument stack, and allocator context.
-This implementation enters through the engine's `script_call` path and keeps
-the call opt-in while the observed behavior is still narrow.
+This implementation enters through the engine's `script_call` path and only
+the vehicle call is on by default.
 
 The work is in `victory-hle`: `scriptvm.rs` observes and enters the VM,
 `vehspawn.rs` builds one vehicle task call, and `moneycall.rs` experiments
@@ -97,7 +97,7 @@ was written from the description; none of that project's code is used.
 Native facts are credited to its NativeDB data, licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
-The feature is opt-in with `VICTORY_SCRIPT_VEHICLE=1`. The Scorpion menu
+The feature is on; `VICTORY_SCRIPT_VEHICLE=0` turns it off. The Scorpion menu
 provides a model key through a user-supplied `vehicles.tsv` in the configured
 home folder; no vehicle list is shipped. The request is consumed by the
 spawner at an idle entry. The environment variable
@@ -148,8 +148,7 @@ different build.
 The useful next vehicle check is to determine why touching makes the spawned
 vehicle active and whether the task result can yield a usable entity
 reference. For money, the next step is finding and validating the correct
-object class before any further balance call. Until then, keep money off and
-vehicle spawning opt-in.
+object class before any further balance call. Until then, keep money off.
 
 The implementation and safeguards live in
 [`scriptvm.rs`](../crates/victory-hle/src/scriptvm.rs),

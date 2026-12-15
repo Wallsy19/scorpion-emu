@@ -53,6 +53,8 @@ pub mod cheatunlock;
 pub mod heap_events;
 pub mod mousehook;
 pub mod natives;
+#[cfg(windows)]
+pub mod pieces;
 pub mod trainer;
 pub mod clothing;
 pub mod scriptvm;

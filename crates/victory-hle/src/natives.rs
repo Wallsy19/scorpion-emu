@@ -23,7 +23,7 @@
 //! for trying natives in a running game without a rebuild.
 //!
 //! shortcut: one build's address and prologue; on another the hook refuses
-//! and the menu's native rows do nothing.
+//! and the menu says its native rows are off (`native_asks::READY`).
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -401,9 +401,15 @@ pub unsafe fn install(base: usize, size: usize) {
     AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Relaxed);
     SIZE.store(size, Ordering::Relaxed);
-    // SAFETY: the caller's promise; `hook_entry` checks the prologue.
-    match unsafe { callhook::hook_entry(base + PLAYER, &PROLOGUE, entered) } {
-        Ok(()) => tracing::info!(at = format_args!("{:#x}", PREFERRED + PLAYER), "mod menu natives ready"),
+    // A mod may have hooked it first (x3GPS or ViceHook, 2026-12-15): shared, or every row of the
+    // menu that acts on the game did nothing all session.
+    // SAFETY: the caller's promise; `hook_entry_shared` checks the bytes there.
+    let hooked = unsafe { callhook::hook_entry_shared(base + PLAYER, &PROLOGUE, entered) };
+    victory_gpu::native_asks::READY.store(hooked.is_ok(), Ordering::Relaxed);
+    let at = format_args!("{:#x}", PREFERRED + PLAYER).to_string();
+    match hooked {
+        Ok(None) => tracing::info!(at, "mod menu natives ready"),
+        Ok(Some(next)) => tracing::info!(at, next = format_args!("{next:#x}"), "mod menu natives ready, shared with a mod's hook of the same native"),
         Err(e) => tracing::warn!(error = %e, "mod menu natives skipped: the player native differs (another build?)"),
     }
 }

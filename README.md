@@ -53,7 +53,7 @@ and recovers from it with no gap in the frame times.
 
 Real frames a second by how busy the view is. RTX 2060 below, Series S
 profile, 1920x1080 output, DLSS Performance (the title renders 960x540), FSR 3
-frame generation 2x (shown fps about double), with the settings under test
+frame generation 2x (shown fps about double), with the memory settings below
 listed further down. Average of four sessions with these settings, and the
 range between them:
 
@@ -167,35 +167,18 @@ one PC's results, not checked by anyone else.
    at start and uses them when the driver offers them. Nothing to try yet:
    don't flash anything because of this.
 
-### Settings under test
+### The memory settings
 
-The sessions above ran the play defaults with these added (in
-`PLAY_SCORPION.cmd`, each as `--set NAME=VALUE`). The memory and shader
-settings among them are off by default:
-
-```
-VICTORY_DISPLAY_MODE=1920x1080 VICTORY_DLSS_MODE=performance
-VICTORY_FRAMEGEN=0 VICTORY_FSR_FRAMEGEN=1 VICTORY_FRAMEGEN_X=2
-VICTORY_CARD_WINDOWS_MB=0 VICTORY_SPARE_FLOOR=0
-VICTORY_INPLACE=1 VICTORY_INPLACE_VIEW=1 VICTORY_HEAP_HOOKS=1
-VICTORY_RESIDENCY_PRIORITY=1 VICTORY_SPARE_SCALE=1 VICTORY_RAM_TRIM_SHADOWS=1
-VICTORY_SWEEP_BOUNDED=1 VICTORY_SLOT_EVICT=1 VICTORY_SAMPLED_EVICT=1
-VICTORY_POOL_BEST_FIT=1 VICTORY_HEAP_EVENTS=1 VICTORY_SWEEP_HOST_WRITTEN=1
-VICTORY_COMPACT_SPARSE=1 VICTORY_UNIFORM_LOADS=1 VICTORY_LEGACY_MUL=data
-VICTORY_FAULT_AHEAD=16 VICTORY_OVERDRAWN_TARGETS=1 VICTORY_IDLE_TARGETS_MS=60000
-VICTORY_UI_HALF=1
-```
-
-`VICTORY_UI_HALF=1` came after those sessions; the fps stayed the same with
-it.
+On in every start (`--set NAME=0` turns one off), except the last two rows,
+which are off by default:
 
 | Setting | What it does |
 | --- | --- |
 | `VICTORY_HEAP_HOOKS=1` | The title's own writes to its descriptor heaps note which slots they changed, so the emulator reads only those. Built for this one version of the title; on any other it turns itself off. With it the card waited 7.5 ms a frame for the emulator, against 12.4 |
-| `VICTORY_CARD_WINDOWS_MB=0` | No copies of title memory kept on the card for descriptor windows: the card stays within 0.5 GB of its budget and takes 9.1-9.5 ms per 1,000 draws, against 10.6-11.4 |
+| `VICTORY_CARD_WINDOWS_MB=0` | The default on cards under 8 GB: no copies of title memory kept on the card for descriptor windows: the card stays within 0.5 GB of its budget and takes 9.1-9.5 ms per 1,000 draws, against 10.6-11.4 |
 | `VICTORY_SWEEP_HOST_WRITTEN=1` | Copies the card wrote that the title streamed out are let go after 120 s unused. Without it one test's card memory grew to 8.4 GB and a command list failed after 2 hours |
 | `VICTORY_SWEEP_BOUNDED=1` | Slot eviction and the texture sweep look at most 8,192 textures a pass, so each pass stays short |
-| `VICTORY_SLOT_EVICT=1`, `VICTORY_SAMPLED_EVICT=1` | Textures no slot shows any more are let go. Off by default: on older builds they turned grass white and made foliage flicker |
+| `VICTORY_SLOT_EVICT=1`, `VICTORY_SAMPLED_EVICT=1` | Textures no slot shows any more are let go. On older builds they turned grass white and made foliage flicker; tell us if you see that |
 | `VICTORY_RESIDENCY_PRIORITY=1` | Title render targets idle for 60 s get a low residency priority, so the driver moves them out first |
 | `VICTORY_POOL_BEST_FIT=1` | A texture goes in the smallest free range of its block that holds it |
 | `VICTORY_COMPACT_SPARSE=1` | While the card is over budget, idle textures of blocks under half full are let go, so whole blocks empty |
@@ -293,7 +276,7 @@ you did and what happened.
 | A page per class (Super, Sports, Muscle, SUVs, Boats ...) | From an optional `class` column in `vehicles.tsv`; without it every vehicle is under Other |
 | Any vehicle | Enter spawns it; typing letters searches every class |
 
-⚠️ Spawning needs `VICTORY_SCRIPT_VEHICLE=1` and your own `vehicles.tsv`, and a
+⚠️ Spawning needs your own `vehicles.tsv` (`VICTORY_SCRIPT_VEHICLE=0` turns it off), and a
 spawned vehicle stays still until you touch it.
 
 </details>
@@ -583,7 +566,7 @@ On top of VIctory-NVIDIA (merged up to 2026-12-01), measured on the PC below.
 | **Less lock waiting** | Binds that ask about the same heap table again skip the command list's lock (`VICTORY_HEAP_TABLES_KEPT=0` turns it off), and threads that only look at what the queues hold no longer wait behind each other (`VICTORY_RELEASE_SOON=0`) |
 | **Audio off the title's threads** | DSP convolution and Opus decoding run on threads of their own (`VICTORY_DSP_ASYNC`, `VICTORY_APU_ASYNC`, on) |
 | **Built for AVX2** | Windows builds target x86-64-v3 (AVX2, FMA, BMI1/2); the title needs AVX2 anyway |
-| **Memory work under test** | The heap hooks, sweeps, eviction limits, residency priority, best fit, compaction and target let-go under "Settings under test", off by default |
+| **Memory work** | The heap hooks, sweeps, eviction limits, residency priority, best fit, compaction and target let-go under "The memory settings", on by default |
 | **Frame generation stays on** | FSR 3 frame generation used to switch off whenever a frame came late; it now allows two late frames first (`VICTORY_FG_PREPARE_GRACE`, from the idea of upstream PR #3863) |
 | **A second frame generator** | Intel's XeSS frame generation can run in place of FSR 3 (`VICTORY_XESS_FG`, off; see "On a faster PC") |
 | **Faster at the spawn** | `VICTORY_GUARD_HOT=50` and `VICTORY_AHEAD_GAP_KB=65536`: 7.9 -> 8.6 real fps. The launcher sets them; `PLAY_SCORPION.cmd` does not yet |

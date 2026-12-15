@@ -5957,15 +5957,17 @@ fn ram_trim_shadows() -> bool {
 /// idle window from [`let_go_idle`] go back to null ([`let_go_shown`]), and the
 /// next sweep lets the window go; a draw's table or the pass over the heap
 /// makes a slot again when it is read. Upstream's `VICTORY_SLOT_EVICT` does
-/// this for textures only. On by default under 24 GiB of RAM
-/// ([`crate::residency::small_host_ram`]), `0` or `1` decides. From
+/// this for textures only. On by default up to 32 GiB of RAM
+/// ([`crate::residency::limited_host_ram`]; it was under 24 until a 32 GB PC
+/// held 1,196 such copies, 6.4 GB, with 335 MB free and frames of 1 to 9
+/// seconds, 2026-12-15), `0` or `1` decides. From
 /// Dipuuu111/VIctory-NVIDIA-Lite 0673ea2d, 9fa00968 and 5731c480: with its
 /// `Weak` buffer sweep, shared GPU memory at a loading screen on a 16 GB
 /// laptop went from 6.6 to 4.9 GB.
 fn l0_slot_evict() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_L0_SLOT_EVICT").map_or_else(crate::residency::small_host_ram, |v| v != "0")
+        std::env::var_os("VICTORY_L0_SLOT_EVICT").map_or_else(crate::residency::limited_host_ram, |v| v != "0")
     })
 }
 
@@ -9094,6 +9096,12 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, Buffers> {
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
+/// What an address was answered with may not hold any more, though no title
+/// buffer came or went (a piece of streamed geometry did: `crate::pieces`).
+pub(crate) fn changed() {
+    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+}
+
 /// [`BUFFERS_CHANGED`]: what [`find`] answers holds while it stays.
 pub(crate) fn changes() -> u64 {
     BUFFERS_CHANGED.load(Ordering::SeqCst)
@@ -9269,6 +9277,7 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
+#[track_caller]
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
@@ -9295,6 +9304,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// window is taken when it is there; when it is not, a window that begins
 /// in the cell and holds the range (made for an ask over more than one
 /// cell) is taken over making the cell's own ([`TAKEN`]).
+#[track_caller]
 pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() && !take_longer() {
         return find(address, len);
@@ -9407,6 +9417,7 @@ fn unsized_window_left(address: u64, reach: u64) -> u64 {
 ///   (`loose(address, address + 1, true, false)`) so aligned loose root CBVs
 ///   keep the exact same window identity and GPU-write coherence as root UAVs
 ///   and root SRVs and grown windows keep their exact `shadow.left(address)`.
+#[track_caller]
 pub(crate) fn find_root_cbv(address: u64) -> Option<RootCbv> {
     match lookup_buffer(address, 1) {
         BufferHit::Found(shadow) => shadow.map(RootCbv::Shadow),
@@ -9459,6 +9470,7 @@ enum BufferHit {
     Miss,
 }
 
+#[track_caller]
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     match lookup_buffer(address, len) {
         BufferHit::Found(shadow) => shadow,
@@ -10026,6 +10038,7 @@ pub(crate) fn heap_used(shadow: &Shadow) {
     }
 }
 
+#[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = named_window(address, end, unsized_ask, window(), reach());
@@ -10104,6 +10117,35 @@ fn window_made(at: usize, len: u64) {
     WINDOWS_MADE[at * 2 + 1].fetch_add(len, Ordering::Relaxed);
 }
 
+/// Windows made since the start by the place in our code that asked for them (file and line),
+/// copies then bytes: which route still reads title memory through windows ([`crate::pieces`]).
+static WINDOWS_ASKED_BY: Mutex<BTreeMap<(&'static str, u32), [u64; 2]>> = Mutex::new(BTreeMap::new());
+
+/// (Only where a window is made, which takes far longer than this lock.)
+fn window_asked_by(at: &'static std::panic::Location<'static>, len: u64) {
+    let mut by = WINDOWS_ASKED_BY.lock().unwrap_or_else(|e| e.into_inner());
+    let made = by.entry((at.file(), at.line())).or_default();
+    made[0] += 1;
+    made[1] += len;
+}
+
+/// The eight places that had the most windows made, for [`windows_made_line`].
+fn windows_asked_by() -> String {
+    let mut by: Vec<_> = {
+        let by = WINDOWS_ASKED_BY.lock().unwrap_or_else(|e| e.into_inner());
+        by.iter().map(|(at, made)| (*at, *made)).collect()
+    };
+    by.sort_by_key(|(_, made)| std::cmp::Reverse(made[0]));
+    by.iter()
+        .take(8)
+        .map(|((file, line), [n, bytes])| {
+            let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            format!("{file}:{line} {n} ({} MB)", bytes >> 20)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The windows line, with the placement ledger every 5 seconds: where the windows made since the
 /// start went ([`WINDOWS_MADE`]), what the card holds of them now, and its refusals.
 pub(crate) fn windows_made_line() {
@@ -10112,7 +10154,7 @@ pub(crate) fn windows_made_line() {
     tracing::info!(
         "windows made since the start: in place {} ({} MB), mapped on the card {} ({} MB), refused the card and in place {} ({} MB), \
          on the card {} ({} MB), in the PC's memory {} ({} MB); the card's admission refused: switch off {} ({} MB), budget {} ({} MB), \
-         cap {} ({} MB), other {} ({} MB); on the card now {} MB of {} MB, refused at making {} ({} MB); in texture blocks' free ranges (VICTORY_HOLE_BUFFERS) {} ({} MB)",
+         cap {} ({} MB), other {} ({} MB); on the card now {} MB of {} MB, refused at making {} ({} MB); in texture blocks' free ranges (VICTORY_HOLE_BUFFERS) {} ({} MB); asked for by: {}",
         w(0), mb(1), w(2), mb(3), w(4), mb(5), w(6), mb(7), w(8), mb(9),
         w(10), mb(11), w(12), mb(13), w(14), mb(15), w(16), mb(17),
         WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
@@ -10121,12 +10163,15 @@ pub(crate) fn windows_made_line() {
         WINDOW_ROOM_REFUSED[1].load(Ordering::Relaxed) >> 20,
         crate::pool::HOLE_BUFFERS[0].load(Ordering::Relaxed),
         crate::pool::HOLE_BUFFERS[1].load(Ordering::Relaxed) >> 20,
+        windows_asked_by(),
     );
 }
 
 /// A new copy of the window `[start, start + len)` of title memory outside
 /// buffers (not yet in [`LOOSE`]).
+#[track_caller]
 fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    window_asked_by(std::panic::Location::caller(), len);
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
@@ -10254,6 +10299,7 @@ fn grow_reach(cell: u64, end: u64, unsized_ask: bool, reach: u64) -> u64 {
 
 /// [`loose`] with [`grow`]: the window of the ask's cell, grown first if it
 /// does not hold the ask.
+#[track_caller]
 fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let reach = grow_reach(cell, end, unsized_ask, reach());
