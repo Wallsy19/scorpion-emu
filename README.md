@@ -33,9 +33,10 @@ shared: you need your own dump of a copy you own.
 Also: mod menu on or off (F4 in game), dark mode, uninstall from Windows
 Settings > Apps.
 
-The latest release (0.1.8, 2026-12-15) carries this repository's emulator as it
+The latest release (0.1.9, 2026-12-15) carries this repository's emulator as it
 is today, as a build for playing and a debug build. Shaders changed since 0.1.7:
-press **Preload, then PLAY** once.
+press **Preload, then PLAY** once. Dev launch's first start loads shaders for a
+few minutes more.
 
 It is a **work in progress**: the settings are a first guess from one PC, and
 every report makes them better. Windows SmartScreen or an antivirus may warn

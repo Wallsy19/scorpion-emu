@@ -12,7 +12,9 @@ logged, nothing of the debugging is on the picture, and no report is offered.
 **Dev launch** starts the debug build (`--features diagnostics`) with its console
 window, the whole log, the numbers on the picture and the card's time by
 pipeline, and can fill out a report (user and PC names taken out). Both use the
-same shader cache, mods and settings.
+same shader cache, mods and settings; the graphics driver still prepares the
+shaders once more for the second program, so Dev launch's first start takes a few
+minutes to load them.
 
 It carries no files of the title and sends nothing by itself: a report opens a
 GitHub issue page for the user to post.

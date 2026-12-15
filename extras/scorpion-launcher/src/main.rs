@@ -44,11 +44,12 @@ static MOD_MENU: &[u8] = include_bytes!("../emulator/scorpion-menu.dll");
 const MENU_DLL: &str = "scorpion-menu.dll";
 /// What this version brings, shown under "What's new" (open the first time it starts).
 const NEWS: [&str; 4] = [
-    "Two ways to start. PLAY is for playing: no debugging, no on-screen numbers and no reports. Dev launch is a debug build of the same emulator, with everything logged, for finding a problem and reporting it.",
-    "Scenery textures cut in and out less at speed: they stay while the card has room for them, and slow frames load more of them.",
-    "PLAY uses the settings the long test runs used, less memory is held when the PC runs low, and the F4 menu's options and vehicle spawner work beside other mods.",
-    "Shaders changed in this version: press \"Preload, then PLAY\" once.",
+    "Dev launch fixed: in 0.1.8 its log grew by about 90 MB a minute, nearly all of it one line, which slowed the game and left little room for what a report needs. PLAY was not affected.",
+    "From 0.1.8: two ways to start. PLAY is for playing: no debugging, no on-screen numbers and no reports. Dev launch is a debug build of the same emulator, for finding a problem and reporting it.",
+    "From 0.1.8: scenery textures cut in and out less at speed, PLAY uses the settings the long test runs used, and the F4 menu's options and vehicle spawner work beside other mods.",
+    "Coming from 0.1.7 or before? Press \"Preload, then PLAY\" once: shaders changed. Dev launch's first start also loads shaders for a few minutes.",
 ];
+
 /// Writes `bytes` to `file` unless it holds them already.
 fn unpack(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let same = std::fs::metadata(file).is_ok_and(|m| m.len() == bytes.len() as u64) && std::fs::read(file).is_ok_and(|b| b == bytes);
@@ -125,10 +126,14 @@ enum Start {
 const PLAY_SETS: [&str; 3] = [PLAY_LOG, "VICTORY_ADVISOR=0", "VICTORY_PANEL=0"];
 /// Marks the log of a start for playing ([`report::make`] passes it over: there is nothing in it).
 const PLAY_LOG: &str = "VICTORY_LOG=error";
-/// Dev launch's: the whole log, what limits the frame rate and the numbers on the picture, the
+/// Dev launch's log: all of it but the four parts that name every texture and frame (90 MB a minute
+/// between them, 2026-12-15: a report's last 5 MB were the last few seconds).
+const DEV_LOG: &str =
+    "VICTORY_LOG=debug,victory_gpu::draw=info,victory_gpu::frame=info,victory_gpu::resource=info,victory_gpu::texture=info";
+/// Dev launch's: the log, what limits the frame rate and the numbers on the picture, the
 /// card's time by pipeline, barrier counts, and every thread's stack if the game stops itself.
 const DEV_SETS: [&str; 7] = [
-    "VICTORY_LOG=debug",
+    DEV_LOG,
     "VICTORY_ADVISOR=1",
     "VICTORY_PANEL=1",
     "VICTORY_FPS_LINE=1",
@@ -1276,7 +1281,7 @@ impl App {
                 let dev = egui::Button::new(RichText::new("  Dev launch  ").size(16.0).strong().color(Color32::WHITE)).fill(Color32::from_rgb(120, 84, 24)).min_size(egui::vec2(140.0, 34.0));
                 if ui
                     .add_enabled(ready && self.dev.is_some(), dev)
-                    .on_hover_text("The debug build of the same emulator: its console window, the whole log, what limits the frame rate and the numbers on the picture. Slower than PLAY. Uses the same shaders, so it needs no preload of its own.")
+                    .on_hover_text("The debug build of the same emulator: its console window, the whole log, what limits the frame rate and the numbers on the picture. Slower than PLAY. Its first start loads shaders for a few minutes more: the graphics driver prepares them once for each build.")
                     .clicked()
                 {
                     go = Some(Start::Dev);
