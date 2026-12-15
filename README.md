@@ -201,68 +201,208 @@ With the Scorpion AIO Launcher, the Report button fills all of this in for you.
 
 ## Scorpion menu (F4)
 
-The Scorpion AIO Launcher has it built in, with an on/off switch.
+A mod menu for single player, built into the Scorpion AIO Launcher with an
+on/off switch. F4 opens it; the arrow keys move, Enter picks, Backspace goes
+back. It calls the title's own functions on its script thread.
 
-An optional mod menu in `extras/scorpion-menu`, a DLL of its own. victory
-runs exactly as before without it; with `scorpion-menu.dll` beside
-`victory.exe` it loads at start and takes F4 (`VICTORY_MENU_PLUGIN=0`
-turns it off). Build it on its own (it has its own lockfile, so it never
-touches the shader cache):
+Each heading below is a page of the menu, laid out as it is in game; click
+one to open it. A row marked ⚠️ has a known bug. Found another? Please
+[open an issue](https://github.com/Wallsy19/scorpion-emu/issues) with what
+you did and what happened.
+
+<details>
+<summary><b>Main menu</b></summary>
+
+| Option | What it does |
+| --- | --- |
+| Daylight for Tests | Noon, sunny, the clock stopped |
+| Teleport to Waypoint | Takes you, and the vehicle you're in, to the waypoint; loads the area and waits up to 25 s for the ground, else brings you back |
+| Player, Vehicles, Current Vehicle, Weapons, World, Teleport | The pages below |
+| Natives (test) | Functions being tried out, read from `native-ask.txt` in the home folder |
+| Settings | Menu side (left or right) and menu size |
+
+</details>
+
+<details>
+<summary><b>Player</b></summary>
+
+| Option | What it does |
+| --- | --- |
+| Unlock All Cheats | Every cheat code works without its unlock; nothing is written to your save |
+| Clothing | A page of its own: see **Player → Clothing** below |
+| God Mode | Nothing hurts you, while on |
+| Heal / Full Heal | Health to 200 / to your maximum |
+| Keep Health Full | Tops your health up every second, while on |
+| Never Wanted | Police ignore you and no stars, while on |
+| Clear Wanted Level | Clears it once |
+| Wanted Level: 1-5 Stars | Left/Right pick the stars, Enter raises your wanted level to them |
+| Add $10,000 / $100,000 / $1,000,000 / $10,000,000 | ⚠️ The game keeps at most $20,000 in the wallet |
+| Infinite Stamina | Sprint and swim without tiring, while on |
+| No Ragdoll | You stay on your feet when hit, while on |
+| Fast Run / Move Faster | Sprint half again as fast / walk, run and climb half again as fast, while on |
+| Bulletproof, Fireproof, Explosion-proof, No Fall Damage | Each its own protection, while on |
+| All Damage Proofs | Every protection at once, while on |
+| Cannot Be Damaged | Nothing can damage you, while on |
+| Only You Can Hurt You | Only your own actions damage you, while on |
+| No Critical Hits | Headshots do only normal damage to you, while on |
+| Clean Up | Washes off blood and dries you |
+| Invisible / See-through | Hides your character / shows it at 40%, while on |
+| Everyone Ignores You | People and police take no notice of you, while on |
+| Freeze Position | Holds you where you stand, while on |
+| No Gravity / No Gravity (Body) | You float instead of falling, while on |
+| No Collision | You pass through walls and objects, while on; you may fall through the ground |
+| Unlimited Breath / Unlimited Swim Time | Stay under or in the water as long as you like, while on |
+| Put Out Fire / No Sweat | Puts out fire on you / dries the sweat off |
+| Perfect Accuracy | Your accuracy to 100 |
+| Jump / Launch Upwards | Makes you jump / throws you into the air |
+| Suicide | Health to 0 |
+
+<details>
+<summary>Player → Clothing</summary>
+
+| Option | What it does |
+| --- | --- |
+| Load Clothing List | Reads every outfit and item the game has for the character you play into `clothing.tsv`; again after switching character |
+| Take Off | Takes off what you last put on here |
+| One page per category | Outfits and items by category; Enter puts one on, typing letters searches |
+
+</details>
+</details>
+
+<details>
+<summary><b>Vehicles</b></summary>
+
+| Option | What it does |
+| --- | --- |
+| A page per class (Super, Sports, Muscle, SUVs, Boats ...) | From an optional `class` column in `vehicles.tsv`; without it every vehicle is under Other |
+| Any vehicle | Enter spawns it; typing letters searches every class |
+
+⚠️ Spawning needs `VICTORY_SCRIPT_VEHICLE=1` and your own `vehicles.tsv`, and a
+spawned vehicle stays still until you touch it.
+
+</details>
+
+<details>
+<summary><b>Current Vehicle</b></summary>
+
+| Option | What it does |
+| --- | --- |
+| Warp Into Last Vehicle | Puts you in the driver's seat of the last vehicle you were in, wherever it is |
+| Repair & Clean / Auto Repair | Fixes and cleans it / every second, while on |
+| Fix Body and Dents, Wash, Always Clean | Mends the body / takes off the dirt / keeps it clean |
+| Flip Upright | Back on its wheels |
+| Boost | Shoots it forward at about 180 km/h |
+| More Power / Top Speed +50% | Half again the top speed (and pull), while on |
+| Invincible Vehicle / Strong Body | No damage, tyres and wheels hold / less damage, while on |
+| Bulletproof Tyres / No Visible Damage | Tyres can't burst / no dents or scrapes, while on |
+| Stay On Bike | Crashes don't throw you off, while on |
+| Put Out Fire, Stop Dead | Puts out fire on it / stops it at once |
+| Engine: On / Off | Starts or stops the engine at once |
+| Lights: Normal / Off / On, Full Beam, Interior Light, Bright Headlights | The lights as named; Bright Headlights are five times brighter |
+| Hazards: On / Off | Both turn signals |
+| Lock / Unlock Doors, Open / Close All Doors, Break Off Doors | The doors, bonnet and boot |
+| Fix Tyres | Mends every tyre |
+| Handbrake, Burnout, Alarm | Each while on |
+| Invisible Vehicle | Hides it, while on; turn it off before getting out |
+| Low Gravity Vehicle | Floats off jumps, while on |
+| Mark as Owned | Counts as yours, not stolen |
+| Next Radio Station | Skips to the next station |
+| Explode / Launch Upwards | Blows it up, you with it / throws it into the air |
+
+</details>
+
+<details>
+<summary><b>Weapons</b></summary>
+
+| Option | What it does |
+| --- | --- |
+| Infinite Ammo | No reloading, and ammo never runs out, while on |
+| Give All Weapons | Every weapon, 9,999 rounds each; lifts the carry limits first |
+| Unlimited Carry | Carry any number of weapons of each kind, while on |
+| Weak Enemy Melee | Everyone else's punches and melee weapons do a tenth of their damage, while on |
+| Weapon Spawner, Explosive Ammo | Coming |
+
+</details>
+
+<details>
+<summary><b>World</b></summary>
+
+| Option | What it does |
+| --- | --- |
+| Daylight for Tests | Noon, sunny, the clock stopped |
+| Hour | Left/Right move the clock an hour and set it |
+| Time: Morning, Noon, Evening, Night | 08:00, 12:00, 19:00, 00:00 |
+| Clock +15 Minutes / +1 Hour / -1 Hour | Moves the clock |
+| Clock: Match This PC | The game's clock to this PC's time |
+| Freeze Time | Pauses or resumes the clock |
+| Weather: Sunny, Fog, Overcast, Thunderstorm, Hurricane | Sets that weather |
+| Weather: Random / Clear Override / Clear All | Lets the game pick / clears the overrides so the game's own weather comes back |
+| Heavy Rain, Wind: Calm, Wind: Strong | Each while on |
+| Lightning Flash | A flash of lightning |
+| More Weather (unnamed) | A page of nine more weather types the game's scripts use; their names are not known yet |
+| Gravity: Low / Very Low / Off / Normal | For everything |
+| Density | People and cars: 100% (the game's own), 50%, 25% or none |
+| People, Scenario People, Traffic, Random Cars, Parked Cars | Each on its own: 100%, 50%, 25% or none |
+| No Random Cops, No Trains, No Boats | None made at random, while on |
+| No Traffic | ⚠️ May leave traffic as it is: Density is the dependable way |
+| Slow Motion | The game at 0.3 speed, while on |
+| Game Speed: 25% / 50% / 75% / Normal | Sets the game's speed once; the game may set its own again |
+| Clear Area | Removes traffic and people within 60 m, a few at a time |
+| Skip Cutscene | Skips the cutscene, once the game allows it |
+| Everyone Flees | People run from you, while on |
+| Stop Camera Shake, Clear Screen Effects | Ends shaking / screen effects and the colour filter |
+| Colour Filter: Off / Full | The current colour filter at strength 0 or 1 |
+| Put Out Fires Nearby | Every fire within 50 m |
+| Explosion Ahead | An explosion 10 m in front of you |
+
+</details>
+
+<details>
+<summary><b>Teleport</b></summary>
+
+| Option | What it does |
+| --- | --- |
+| Remove Waypoint | Takes the waypoint off the map |
+| Step Forward / Up / Down | 5 m, with the vehicle you're in |
+| Forward 50 m / Up 20 m | Further steps |
+| Undo Last Teleport | Back to where the last teleport, step or trip started; again to go forward |
+| Save Position 1-3 / Go To Position 1-3 | Remember where you are until the game closes, and go back there |
+| To Safehouse | Coming |
+
+</details>
+
+<details>
+<summary><b>Achievements (F6)</b></summary>
+
+Built into the emulator, not the menu. The title's achievement progress is
+kept on this PC, in an `achievements` folder beside the title's save data. F6
+shows the list, page by page, and a pop-up slides in at the bottom right when
+one unlocks. Names and descriptions come from an optional `names.tsv` (id,
+name, description) in that folder; none are shipped, so everyone starts with an
+empty list. Nothing is sent online.
+
+</details>
+
+<details>
+<summary><b>Files it reads, and building it</b></summary>
+
+The menu reads `vehicles.tsv`, `vehicles.json` and `cheat-unlocks.txt` from
+the home folder if they are there. None of them is shipped: bring your own.
+How the script calls work and their limits:
+[docs/script-calls.md](docs/script-calls.md). Options that use fixed places
+in the title's code check the bytes there first, and turn off on any other
+version of the title.
+
+It is a DLL of its own in `extras/scorpion-menu`. victory runs exactly as
+before without it; with `scorpion-menu.dll` beside `victory.exe` it loads at
+start (`VICTORY_MENU_PLUGIN=0` turns it off). It has its own lockfile, so
+building it never touches the shader cache:
 
     cd extras\scorpion-menu
     cargo build --release
     copy target\release\scorpion_menu.dll ..\..\target\release\scorpion-menu.dll
 
-It calls the title's own functions on its script thread (single player
-only). State of each row:
-
-| Row | State |
-|---|---|
-| Player: God Mode | working in game |
-| Player: Never Wanted | working in game (police ignore you, no stars) |
-| Player: Wanted Level (Left/Right pick 1 to 5 stars) | 5 stars working in game; fewer not yet tried |
-| Weapons: Infinite Ammo | working in game (no reload, ammo never runs out) |
-| Time of day | working in game |
-| Freeze time | working in game |
-| Weather | working in game |
-| Heal | working in game |
-| Vehicle spawn | experimental: set `VICTORY_SCRIPT_VEHICLE=1`; supply `vehicles.tsv`; the vehicle stays inert until touched |
-| Vehicles page by class (Super, Sports, Muscle, SUVs, Boats ...) | from an optional `class` column in `vehicles.tsv` (VC_SUPER, Sports ...); a file without it lists every vehicle under Other |
-| Player: Add $10,000 to $10,000,000 | working in game, up to $20,000 in the wallet (the game refuses more) |
-| Player: Bulletproof, Fireproof, Explosion-proof, No Fall Damage | working in game |
-| Player: Infinite Stamina, No Ragdoll | working in game |
-| Weapons: Give All Weapons | working in game (65 weapons given in the test, with ammo) |
-| Weapons: Unlimited Carry | working in game |
-| World: No Traffic | may not work as named; Density is the frame-by-frame way |
-| World: Density 100/50/25/0 % | not yet tried in game |
-| Player: Fast Run; World: Slow Motion, Clear Area, Skip Cutscene | not yet tried in game |
-| Current Vehicle: Repair & Clean, Flip Upright, Boost, Invincible, More Power | use the game's own current-vehicle pointer; not yet tried in game |
-| Current Vehicle: Warp Into Last Vehicle | not yet tried in game |
-| Player: Clothing (Load Clothing List, then outfits and items by category; Take Off) | not yet tried in game: the list is written to `clothing.tsv` in the home folder |
-| Daylight for Tests (first row of the main page and of World: noon, sunny, clock stopped); World: Hour stepper | from the clock and weather calls above |
-| Player: Clean Up, Invisible, Everyone Ignores You; Current Vehicle: Stay On Bike; World: Wind: Calm, More Weather (9 weather types the scripts use, names unknown) | not yet tried in game |
-| Teleport to Waypoint (main page; takes the vehicle you're in, loads the area around the waypoint and waits up to 25 s for the ground, else brings you back) | working in game |
-| World: People, Scenario People, Traffic, Random Cars, Parked Cars (each its own slider; Density still sets all five); Clock +15 Minutes / +1 Hour; Wind: Strong; No Random Cops, No Trains, No Boats | not yet tried in game |
-| Player: Cannot Be Damaged, All Damage Proofs, Only You Can Hurt You, Freeze Position, No Gravity, No Collision, Unlimited Breath and Swim Time, Put Out Fire, No Sweat, Perfect Accuracy, Jump, Suicide; Full Heal, Keep Health Full, Launch Upwards | not yet tried in game |
-| Current Vehicle: Wash, Put Out Fire, Stop Dead, Engine On/Off, Lights, Full Beam, Interior Light, Hazards, Lock/Unlock and Open/Close/Break Off Doors, Fix Tyres, Handbrake, Burnout, Alarm, Invisible, Mark as Owned, Next Radio Station, Explode, Launch Upwards | not yet tried in game |
-| World: Weather Random / Clear All, Heavy Rain, Everyone Flees, Game Speed 25/50/75 %/Normal, Stop Camera Shake, Clear Screen Effects, Colour Filter, Put Out Fires Nearby, Explosion Ahead | not yet tried in game |
-| Teleport: Step Forward/Up/Down (5 m), Save Position 1-3 / Go To Position 1-3 (for the session), Remove Waypoint | not yet tried in game |
-| Player: No Critical Hits, See-through, Move Faster; Weapons: Weak Enemy Melee; Current Vehicle: Auto Repair, Always Clean, Fix Body and Dents, Top Speed +50%, Bulletproof Tyres, No Visible Damage, Strong Body, Bright Headlights, Low Gravity; World: Clock -1 Hour, Clock: Match This PC, Lightning Flash, Gravity Low/Very Low/Off/Normal; Teleport: Forward 50 m, Up 20 m, Undo Last Teleport | new (2026-12-14); not every row tried in game yet |
-| Weapons: Weapon Spawner, Explosive Ammo; Noclip | coming |
-
-**Achievements (F6)**, built into the emulator (not the menu DLL): the
-title's achievement progress is kept on this PC, in an `achievements` folder
-beside the title's save data. F6 shows the list, page by page, and a pop-up
-slides in at the bottom right when one unlocks. Names and descriptions come
-from an optional `names.tsv` (id, name, description) in that folder; none
-are shipped, so everyone starts with an empty list. Nothing is sent online.
-
-The menu reads `vehicles.tsv`, `vehicles.json` and `cheat-unlocks.txt` from
-the home folder if they are there. None of them is shipped: bring your own.
-How the script calls work and their limits:
-[docs/script-calls.md](docs/script-calls.md). Rows that use fixed places in
-the title's code check the bytes there first, and turn off on any other
-version of the title.
+</details>
 
 ## What your card runs
 
