@@ -152,6 +152,20 @@ one PC's results, not checked by anyone else.
    ray-tracing passes whose results nothing uses while ray tracing is off
    (`VICTORY_RT_SKIP_DEAD=1`, `VICTORY_RT_SKIP_GATHER_COPY=1`).
 3. **Ray tracing on a 6 GB card**, later.
+4. **Resizable BAR without flashing or modding the BIOS/UEFI.** What we
+   found: writing the title's memory straight into card memory (D3D12 GPU
+   upload heaps) needs Resizable BAR. Without it the RTX 2060 lets the CPU see
+   only 256 MB of its memory (BAR1), and 229 MB of that was already in use on
+   the test PC. RTX 20 cards can get a full-size window, but so far only with
+   a modded motherboard UEFI (NvStrapsReBar), which means flashing it. We are
+   working on a way that leaves the BIOS/UEFI as it is: a small loader started
+   from a USB stick at each boot that sets the card's window size (the card
+   forgets it at power-off), moves the window above 4 GB, then starts Windows.
+   Nobody has published this path yet. It will still need a few BIOS settings
+   (UEFI boot instead of Legacy/CSM, Above 4G Decoding on, Secure Boot off)
+   and Windows 11 24H2 for upload heaps; the emulator already checks for them
+   at start and uses them when the driver offers them. Nothing to try yet:
+   don't flash anything because of this.
 
 ### Settings under test
 
@@ -608,7 +622,8 @@ switch, off:
 - A leaner translation of the console's lane masks: branches cost at most ~5%,
   measured on the card.
 - Writing title memory straight into card memory: needs Resizable BAR, and the
-  RTX 2060's window is 256 MB.
+  RTX 2060's window is 256 MB (a way to get it without flashing: "What we are
+  working towards", 4).
 - `VICTORY_SEND_CHANGED=1` (~110 ms a frame slower, 8 -> 4 fps) and
   `VICTORY_PORT_CONSTANTS=1` (13.6 ms slower): both stopped the neon green
   vehicles of older builds, which no longer show in play on the current build.
