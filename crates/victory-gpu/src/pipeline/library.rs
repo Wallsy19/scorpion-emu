@@ -739,6 +739,7 @@ fn make(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12Pip
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
+    let _ = OPENED_AT.set(std::time::Instant::now());
     if !blob.bytes().is_empty() {
         match make(device, blob.bytes()) {
             Ok(library) => {
@@ -1453,15 +1454,22 @@ fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
 }
 
 /// The library is rebuilt at the end of a title's run once it is larger
-/// than this (`VICTORY_LIBRARY_KEEP_MB`, 1024; 0: never, it grows as
+/// than this (`VICTORY_LIBRARY_KEEP_MB`, 4096; 0: never, it grows as
 /// before). The host's library has no way to take a pipeline out, and
 /// every change of a translation stores its pipelines under new names
 /// beside the old ones: the library of an RTX run of 2026-11-28 held
 /// 80,703 pipelines in 4.78 GB, of which the run loaded 986.
+///
+/// It was 1024: a `victory preload` alone fills more than that (1.09 GB
+/// on an RTX 2060, 2026-12-14), so the first run after one threw away
+/// every pipeline it built for places that run did not reach, and later
+/// runs compiled them again in play (124 made in the next run, at 1.5 s
+/// each). At 4096 a preload's library is kept across several changes of
+/// the translation.
 fn keep_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        std::env::var("VICTORY_LIBRARY_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
+        std::env::var("VICTORY_LIBRARY_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20
     })
 }
 
@@ -1470,10 +1478,19 @@ fn keep_bytes() -> u64 {
 /// world's. That RTX run used about 2,700.
 const COMPACT_LEAST: usize = 1000;
 
+/// Nor does a run shorter than this from the library's opening (`open`):
+/// a run of 5 minutes in the world loaded 6,675 pipelines, enough for
+/// [`COMPACT_LEAST`], and its rebuild kept 290 MB of 1.09 GB (2026-12-14).
+const COMPACT_AFTER_MS: u64 = 30 * 60 * 1000;
+
+/// When this process opened its library ([`open`]).
+static OPENED_AT: OnceLock<std::time::Instant> = OnceLock::new();
+
 /// Whether a library of `bytes`, at the end of a run that used `used`
-/// pipelines, is rebuilt from those alone.
-fn compacts(bytes: u64, used: usize, keep: u64) -> bool {
-    keep != 0 && bytes > keep && used >= COMPACT_LEAST
+/// pipelines in `ran_ms` from the library's opening, is rebuilt from those
+/// alone.
+fn compacts(bytes: u64, used: usize, ran_ms: u64, keep: u64) -> bool {
+    keep != 0 && bytes > keep && used >= COMPACT_LEAST && ran_ms >= COMPACT_AFTER_MS
 }
 
 /// What [`rebuild`] put in the new library: pipelines kept, names that
@@ -1567,12 +1584,14 @@ fn compact() {
     let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a plain query.
     let before = unsafe { library.library.GetSerializedSize() } as u64;
-    if !compacts(before, live.len(), keep_bytes()) {
+    let ran_ms = OPENED_AT.get().map_or(0, |t| t.elapsed().as_millis() as u64);
+    if !compacts(before, live.len(), ran_ms, keep_bytes()) {
         if keep_bytes() != 0 && before > keep_bytes() {
             tracing::info!(
                 bytes = before,
                 used = live.len(),
-                "host pipeline library not rebuilt: this run used too few pipelines"
+                minutes = ran_ms / 60_000,
+                "host pipeline library not rebuilt: this run used too few pipelines or was too short"
             );
         }
         return;
@@ -1834,10 +1853,12 @@ mod tests {
     #[test]
     fn only_large_libraries_of_runs_that_reached_the_world_are_rebuilt() {
         let gb = 1u64 << 30;
-        assert!(compacts(5 * gb, 2700, gb));
-        assert!(!compacts(gb / 2, 2700, gb), "small enough");
-        assert!(!compacts(5 * gb, 200, gb), "a run that ended at the menu");
-        assert!(!compacts(5 * gb, 2700, 0), "switched off");
+        let hour = 60 * 60 * 1000;
+        assert!(compacts(5 * gb, 2700, hour, gb));
+        assert!(!compacts(gb / 2, 2700, hour, gb), "small enough");
+        assert!(!compacts(5 * gb, 200, hour, gb), "a run that ended at the menu");
+        assert!(!compacts(5 * gb, 2700, hour, 0), "switched off");
+        assert!(!compacts(5 * gb, 6675, 5 * 60 * 1000, gb), "five minutes in the world");
     }
 
     /// A rebuilt library holds what it was given, each name once, and

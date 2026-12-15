@@ -87,6 +87,8 @@ pub enum Does {
     Wear(u32, bool),
     /// Takes off what [`Does::Wear`] last put on.
     TakeOff,
+    /// Sets the game's clock to this PC's own time.
+    PcTime,
 }
 
 #[derive(Clone, Debug)]
@@ -186,6 +188,25 @@ const ANIMPOSTFX_STOP_ALL: u64 = 0x3c17330 | NO_PLAYER; // ()
 const CLEAR_TIMECYCLE_MODIFIER: u64 = 0x3c066f0 | NO_PLAYER; // ()
 const SET_TIMECYCLE_MODIFIER_STRENGTH: u64 = 0x3c16580 | NO_PLAYER; // (f32)
 const SET_WAYPOINT_OFF: u64 = 0x44c4050 | NO_PLAYER; // ()
+// Rows of 2026-12-14, our own; natives and RVAs from the scripthook-vi NativeDB for this build
+// (CC BY 4.0), corroborated unless marked.
+const SET_PED_SUFFERS_CRITICAL_HITS: u64 = 0x4bd9360; // (ped, on)
+const SET_ENTITY_ALPHA: u64 = 0x3c12e30; // (entity, alpha 0 to 255, skin)
+const SET_PED_MOVE_RATE_OVERRIDE: u64 = 0x4bd6370; // (ped, f32); holds for a frame
+const SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER: u64 = 0x4bdd200 | NO_PLAYER; // (f32)
+const MODIFY_VEHICLE_TOP_SPEED: u64 = 0x4a8be20 | VEHICLE; // (vehicle, f32 percent)
+const SET_VEHICLE_TYRES_CAN_BURST: u64 = 0x4a94d40 | VEHICLE; // (vehicle, on)
+const SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED: u64 = 0x4a92270 | VEHICLE; // (vehicle, on)
+const SET_VEHICLE_STRONG: u64 = 0x4a949c0 | VEHICLE; // (vehicle, on)
+const SET_VEHICLE_FIXED: u64 = 0x4a93300 | VEHICLE; // (vehicle)
+const SET_VEHICLE_LIGHT_MULTIPLIER: u64 = 0x4a93bb0 | VEHICLE; // (vehicle, f32), inferred-medium
+const SET_VEHICLE_GRAVITY: u64 = 0x4a934e0 | VEHICLE; // (vehicle, on), inferred-medium
+const FORCE_LIGHTNING_FLASH: u64 = 0x3e84720 | NO_PLAYER; // ()
+const SET_GRAVITY_LEVEL: u64 = 0x3e907e0 | NO_PLAYER; // (0 normal, 1 low, 2 very low, 3 none), inferred-medium
+/// A negative whole number as a native's slot (the native reads the low 32 bits).
+fn int_slot(n: i32) -> u64 {
+    u64::from(n as u32)
+}
 fn f32_slot(x: f32) -> u64 {
     u64::from(x.to_bits())
 }
@@ -232,6 +253,9 @@ const WARP_LAST_VEHICLE: u64 = ENGINE | 26; // []
 const CLOTHING_LIST: u64 = ENGINE | 27; // []: writes clothing.tsv
 const CLOTHING_EQUIP: u64 = ENGINE | 28; // [hash, outfit]
 const CLOTHING_REMOVE: u64 = ENGINE | 29; // [hash, outfit]
+/// Takes the player (or vehicle) back to where the last teleport, step or saved-position trip
+/// started; again, forward to where it went.
+const UNDO_TELEPORT: u64 = ENGINE | 30; // []
 /// The step of the teleport steps (metres).
 const STEP_M: u64 = 5;
 /// The density choices, percent, in the order Enter steps through them.
@@ -644,6 +668,13 @@ impl Menu {
                 row("Full Heal", "Restores health to your maximum, whatever it is now. New, not yet tried in game.", Does::Native(HEAL_FULL, vec![])),
                 row("Keep Health Full", "Tops your health up to the maximum every second, while on. New, not yet tried in game.", Does::NativeToggle(KEEP_HEALTH_FULL, vec![1], None)),
                 row("Launch Upwards", "Throws you up into the air. New, not yet tried in game.", Does::Native(LAUNCH_PLAYER, vec![])),
+                row(
+                    "No Critical Hits",
+                    "Headshots and other critical hits do only normal damage to you, while on. New, not yet tried in game.",
+                    Does::NativeSwitch(SET_PED_SUFFERS_CRITICAL_HITS, vec![0], vec![1]),
+                ),
+                row("See-through", "You show at 40%, so you can see past yourself, while on. New, not yet tried in game.", Does::NativeSwitch(SET_ENTITY_ALPHA, vec![102, 0], vec![255, 0])),
+                row("Move Faster", "Walk, run and climb half again as fast, while on. New, not yet tried in game.", Does::NativeEachFrame(SET_PED_MOVE_RATE_OVERRIDE, vec![f32_slot(1.5)])),
             ],
             Page::Weapons => vec![
                 row("Infinite Ammo", "No reloading, and your ammo never runs out, while on.", Does::InfiniteAmmo),
@@ -654,6 +685,11 @@ impl Menu {
                 row("Unlimited Carry", "Carry any number of weapons of each kind, while on.", Does::NativeToggle(CARRY, vec![1], Some(vec![0]))),
                 row("Weapon Spawner", "Pick any weapon. Coming: needs the weapons' names.", Does::Soon),
                 row("Explosive Ammo", SOON, Does::Soon),
+                row(
+                    "Weak Enemy Melee",
+                    "Punches and melee weapons of everyone else do a tenth of their damage, while on. New, not yet tried in game.",
+                    Does::NativeSwitch(SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER, vec![f32_slot(0.1)], vec![f32_slot(1.0)]),
+                ),
             ],
             Page::World => vec![
                 row("Daylight for Tests", DAYLIGHT_NOTE, Does::Daylight),
@@ -664,6 +700,13 @@ impl Menu {
                 row("Time: Night (00:00)", "Sets the clock to 00:00.", Does::Native(SET_CLOCK_TIME, vec![0, 0, 0, 0])),
                 row("Clock +15 Minutes", "Moves the clock on a quarter of an hour.", Does::Native(ADD_TO_CLOCK_TIME, vec![0, 15, 0])),
                 row("Clock +1 Hour", "Moves the clock on an hour.", Does::Native(ADD_TO_CLOCK_TIME, vec![1, 0, 0])),
+                row("Clock -1 Hour", "Moves the clock back an hour. New, not yet tried in game.", Does::Native(ADD_TO_CLOCK_TIME, vec![int_slot(-1), 0, 0])),
+                row("Clock: Match This PC", "Sets the game's clock to this PC's time. New, not yet tried in game.", Does::PcTime),
+                row("Lightning Flash", "A flash of lightning. New, not yet tried in game.", Does::Native(FORCE_LIGHTNING_FLASH, vec![])),
+                row("Gravity: Low", "Moon-like jumps and falls for everything. New, not yet tried in game.", Does::Native(SET_GRAVITY_LEVEL, vec![1])),
+                row("Gravity: Very Low", "Even lighter. New, not yet tried in game.", Does::Native(SET_GRAVITY_LEVEL, vec![2])),
+                row("Gravity: Off", "Nothing falls. New, not yet tried in game.", Does::Native(SET_GRAVITY_LEVEL, vec![3])),
+                row("Gravity: Normal", "Back to the game's own. New, not yet tried in game.", Does::Native(SET_GRAVITY_LEVEL, vec![0])),
                 row("Freeze Time", "Pauses or resumes the clock.", Does::NativeSwitch(PAUSE_CLOCK, vec![1, 0], vec![0, 0])),
                 row("Weather: Sunny", "Sets sunny weather.", Does::Native(SET_WEATHER_TYPE, weather(SUNNY))),
                 row("Weather: Fog", "Sets foggy weather.", Does::Native(SET_WEATHER_TYPE, weather(0xd61bde01))),
@@ -800,6 +843,15 @@ impl Menu {
                 row("Next Radio Station", "Skips to the next station. New, not yet tried in game.", Does::Native(SKIP_RADIO_FORWARD, vec![])),
                 row("Explode", "Blows up the vehicle you're in, you with it. New, not yet tried in game.", Does::Native(EXPLODE_VEHICLE, vec![1, 0, 0, 0])),
                 row("Launch Upwards", "Throws the vehicle you're in up into the air. New, not yet tried in game.", Does::Native(LAUNCH_VEHICLE, vec![])),
+                row("Auto Repair", "Repairs and cleans the vehicle you're in every second, while on. New, not yet tried in game.", Does::NativeToggle(VEHICLE_REPAIR, vec![], None)),
+                row("Always Clean", "Keeps the vehicle you're in clean, while on. New, not yet tried in game.", Does::NativeToggle(SET_VEHICLE_DIRT_LEVEL, vec![f32_slot(0.0)], None)),
+                row("Fix Body and Dents", "Mends the body of the vehicle you're in. New, not yet tried in game.", Does::Native(SET_VEHICLE_FIXED, vec![])),
+                row("Top Speed +50%", "Half again the top speed of the vehicle you're in, while on. New, not yet tried in game.", Does::NativeSwitch(MODIFY_VEHICLE_TOP_SPEED, vec![f32_slot(50.0)], vec![f32_slot(0.0)])),
+                row("Bulletproof Tyres", "The tyres of the vehicle you're in can't burst, while on. New, not yet tried in game.", Does::NativeSwitch(SET_VEHICLE_TYRES_CAN_BURST, vec![0], vec![1])),
+                row("No Visible Damage", "The vehicle you're in shows no dents or scrapes, while on. New, not yet tried in game.", Does::NativeSwitch(SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED, vec![0], vec![1])),
+                row("Strong Body", "The vehicle you're in takes less damage, while on. New, not yet tried in game.", Does::NativeSwitch(SET_VEHICLE_STRONG, vec![1], vec![0])),
+                row("Bright Headlights", "Five times brighter headlights, while on. New, not yet tried in game.", Does::NativeSwitch(SET_VEHICLE_LIGHT_MULTIPLIER, vec![f32_slot(5.0)], vec![f32_slot(1.0)])),
+                row("Low Gravity Vehicle", "The vehicle you're in floats off jumps, while on. New, not yet tried in game.", Does::NativeSwitch(SET_VEHICLE_GRAVITY, vec![0], vec![1])),
             ],
             Page::Teleport => vec![row("To Safehouse", SOON, Does::Soon), row("Remove Waypoint", "Takes the waypoint off the map. New, not yet tried in game.", Does::Native(SET_WAYPOINT_OFF, vec![]))]
                 .into_iter()
@@ -807,6 +859,13 @@ impl Menu {
                     row("Step Forward", "Moves you 5 m the way you face, with the vehicle you're in. New, not yet tried in game.", Does::Native(STEP_FORWARD, vec![STEP_M])),
                     row("Step Up", "Moves you 5 m up, with the vehicle you're in. New, not yet tried in game.", Does::Native(STEP_UP, vec![STEP_M])),
                     row("Step Down", "Moves you 5 m down, with the vehicle you're in. New, not yet tried in game.", Does::Native(STEP_DOWN, vec![STEP_M])),
+                    row("Forward 50 m", "Moves you 50 m the way you face, with the vehicle you're in. New, not yet tried in game.", Does::Native(STEP_FORWARD, vec![50])),
+                    row("Up 20 m", "Moves you 20 m up, with the vehicle you're in. New, not yet tried in game.", Does::Native(STEP_UP, vec![20])),
+                    row(
+                        "Undo Last Teleport",
+                        "Back to where the last teleport, step or saved-position trip started; again to go forward. New, not yet tried in game.",
+                        Does::Native(UNDO_TELEPORT, vec![]),
+                    ),
                 ])
                 .chain((1..=3).map(|n| {
                     row(&format!("Save Position {n}"), "Remembers where you are and which way you face, until the game closes. New, not yet tried in game.", Does::Native(SAVE_POSITION, vec![n]))
@@ -1099,6 +1158,18 @@ impl Menu {
                             self.repeating.push(rva);
                             self.say(format!("{}: on", r.label));
                             return Some(Ask::Native(rva, on, EVERY_FRAME_MS));
+                        }
+                    }
+                    Does::PcTime => {
+                        if !self.natives {
+                            self.say("Needs a newer victory.exe");
+                        } else {
+                            // SAFETY: a plain query.
+                            let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+                            let (h, m, s) = (u64::from(now.wHour), u64::from(now.wMinute), u64::from(now.wSecond));
+                            self.hour = now.wHour as u32;
+                            self.say(format!("Clock set to this PC's time: {h:02}:{m:02}"));
+                            return Some(Ask::Native(SET_CLOCK_TIME, vec![h, m, s, 0], 0));
                         }
                     }
                     Does::Daylight => {

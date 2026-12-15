@@ -110,6 +110,10 @@ pub(crate) struct Lowered {
     pub ray_queries: super::RayQueries,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// `VICTORY_EARLY_DEPTH=2`: 1 the program was given the early test
+    /// though it does not ask for it ([`super::early_depth_implied`]), 2 it
+    /// suited until its translation discarded or read coverage, 0 neither.
+    pub implied_early: u8,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -1485,6 +1489,31 @@ impl<'a> Lower<'a> {
             }
             _ => false,
         });
+        // `VICTORY_EARLY_DEPTH=2` ([`super::early_depth_implied`]): the early
+        // test too where the console code leaves its place to the hardware
+        // and cannot tell it from the late one; taken back at the end if the
+        // translation discards or reads coverage ([`Shader::shows_test_order`]).
+        // The memory a program writes besides its own LDS and scratch: what
+        // `writes_uavs` counts, flat stores and atomics, scalar ones and GDS.
+        if let StageIo::Ps { db_shader_control, .. } = &x.native.io
+            && super::early_depth_implied()
+            && super::early_depth_of(*db_shader_control, &s.outputs, true) == super::EarlyDepth::NotAsked
+        {
+            let title_writes = writes_uavs
+                || insts().any(|i| {
+                    let n = i.name();
+                    match i.fields {
+                        Fields::Flat { .. } => n.starts_with("flat_") && !n.starts_with("flat_load_"),
+                        Fields::Smem { .. } => n.contains("store") || n.contains("atomic"),
+                        Fields::Ds { gds, .. } => gds && !n.starts_with("ds_read"),
+                        _ => false,
+                    }
+                });
+            if super::early_depth_unseen(*db_shader_control, &s.outputs, title_writes) {
+                s.flags |= flags::EARLY_DEPTH_STENCIL;
+                s.early_implied = true;
+            }
+        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -2806,7 +2835,17 @@ impl<'a> Lower<'a> {
             MEET_LDS_WRITES.store(self.lds_writes, std::sync::atomic::Ordering::Relaxed);
         }
         super::mesh_link::apply(&mut self.s);
+        // `VICTORY_EARLY_DEPTH=2`'s early test, kept or (a discard, coverage) taken back.
+        let implied_early = match (self.s.early_implied, self.s.shows_test_order) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => {
+                self.s.flags &= !flags::EARLY_DEPTH_STENCIL;
+                2
+            }
+        };
         Ok(Lowered {
+            implied_early,
             wave_size,
             cmp_samplers,
             root_cbvs,

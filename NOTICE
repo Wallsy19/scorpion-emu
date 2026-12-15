@@ -1,0 +1,36 @@
+Scorpion EMU
+Copyright (C) 2026 Wallsy
+https://github.com/Wallsy19/scorpion-emu
+
+Scorpion EMU is a modified version of VIctory-NVIDIA. It is free software:
+you can redistribute it and/or modify it under the terms of the GNU General
+Public License as published by the Free Software Foundation, either version 3
+of the License, or (at your option) any later version (see LICENSE), with the
+additional terms below. The copyright notices of VIctory-NVIDIA, of the
+projects it is built on and of the code ported into it are kept in the source
+and are not changed by this notice.
+
+======================================================================
+ADDITIONAL TERMS under section 7(b) of the GNU General Public License,
+version 3, for the material Scorpion EMU added to VIctory-NVIDIA (every
+change on this repository's history since the fork)
+======================================================================
+
+1. Attribution. Any copy, modified version or other work based on this
+   material, in whole or in part, must keep this notice and every
+   copyright notice in that material intact, and must give clear,
+   visible credit:
+
+       Scorpion EMU by Wallsy - https://github.com/Wallsy19/scorpion-emu
+
+   in its README or other main documentation, and in any about, credits
+   or legal-notices screen its program shows.
+
+2. No removal. This credit is an author attribution under section 7(b)
+   of the GPL: it must not be removed or altered, and under section 10
+   every recipient of the work receives it with these terms.
+
+These terms ask for credit only. Everything else the GPL allows stays
+allowed, and they do not apply to the material of VIctory-NVIDIA or of
+the other projects named in the README's credits, which keep their own
+terms.

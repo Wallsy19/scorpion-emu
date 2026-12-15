@@ -66,11 +66,25 @@ range between them:
 | Dense city (10,000-13,000) | ~8.3 | 8.1-8.5 | ~120 ms |
 
 The light views ran with a 20 fps cap (F1, FRAME RATE CAP), so they can go
-higher. The same settings differ by 10-15% from one session to the next with
+higher; the cap is off in the play settings since 2026-12-14. The same settings differ by 10-15% from one session to the next with
 the route, so a change has to gain more than that, or show it in matched
 draw counts, before it counts. The figures come from the emulator's own fps
 lines in the play log, grouped by the draw count each line reports. They are
 one PC's results, not checked by anyone else.
+
+| Part | Status |
+| --- | --- |
+| Boot, logos, main menu, loading a save | ✅ |
+| Open world and missions: on foot, driving, gunfights | ✅ |
+| Saving | ✅ |
+| Sound and music | ✅ |
+| DLSS upscaling (NVIDIA RTX) | ✅ |
+| FSR 3 frame generation 2x (any card) | ✅ |
+| Shader preload (one pass, then smooth starts) | ✅ |
+| Sessions of 2 h and more | 🟡 most close normally; a few end with the card lost after 2 h or more |
+| Card memory in long sessions | 🟡 grows past the budget of a 6 GB card (see Known bugs) |
+| Ray tracing (F1, RAY TRACING) | 🟡 slow and unfinished |
+| Online play, Xbox network sign-in, paid add-ons | ❌ not supported |
 
 ### Known bugs
 
@@ -227,13 +241,21 @@ only). State of each row:
 | Player: Clothing (Load Clothing List, then outfits and items by category; Take Off) | not yet tried in game: the list is written to `clothing.tsv` in the home folder |
 | Daylight for Tests (first row of the main page and of World: noon, sunny, clock stopped); World: Hour stepper | from the clock and weather calls above |
 | Player: Clean Up, Invisible, Everyone Ignores You; Current Vehicle: Stay On Bike; World: Wind: Calm, More Weather (9 weather types the scripts use, names unknown) | not yet tried in game |
-| Teleport to Waypoint (main page; takes the vehicle you're in, waits up to 8 s for the ground to load, else brings you back) | not yet confirmed in game |
+| Teleport to Waypoint (main page; takes the vehicle you're in, loads the area around the waypoint and waits up to 25 s for the ground, else brings you back) | working in game |
 | World: People, Scenario People, Traffic, Random Cars, Parked Cars (each its own slider; Density still sets all five); Clock +15 Minutes / +1 Hour; Wind: Strong; No Random Cops, No Trains, No Boats | not yet tried in game |
 | Player: Cannot Be Damaged, All Damage Proofs, Only You Can Hurt You, Freeze Position, No Gravity, No Collision, Unlimited Breath and Swim Time, Put Out Fire, No Sweat, Perfect Accuracy, Jump, Suicide; Full Heal, Keep Health Full, Launch Upwards | not yet tried in game |
 | Current Vehicle: Wash, Put Out Fire, Stop Dead, Engine On/Off, Lights, Full Beam, Interior Light, Hazards, Lock/Unlock and Open/Close/Break Off Doors, Fix Tyres, Handbrake, Burnout, Alarm, Invisible, Mark as Owned, Next Radio Station, Explode, Launch Upwards | not yet tried in game |
 | World: Weather Random / Clear All, Heavy Rain, Everyone Flees, Game Speed 25/50/75 %/Normal, Stop Camera Shake, Clear Screen Effects, Colour Filter, Put Out Fires Nearby, Explosion Ahead | not yet tried in game |
 | Teleport: Step Forward/Up/Down (5 m), Save Position 1-3 / Go To Position 1-3 (for the session), Remove Waypoint | not yet tried in game |
+| Player: No Critical Hits, See-through, Move Faster; Weapons: Weak Enemy Melee; Current Vehicle: Auto Repair, Always Clean, Fix Body and Dents, Top Speed +50%, Bulletproof Tyres, No Visible Damage, Strong Body, Bright Headlights, Low Gravity; World: Clock -1 Hour, Clock: Match This PC, Lightning Flash, Gravity Low/Very Low/Off/Normal; Teleport: Forward 50 m, Up 20 m, Undo Last Teleport | new (2026-12-14); not every row tried in game yet |
 | Weapons: Weapon Spawner, Explosive Ammo; Noclip | coming |
+
+**Achievements (F6)**, built into the emulator (not the menu DLL): the
+title's achievement progress is kept on this PC, in an `achievements` folder
+beside the title's save data. F6 shows the list, page by page, and a pop-up
+slides in at the bottom right when one unlocks. Names and descriptions come
+from an optional `names.tsv` (id, name, description) in that folder; none
+are shipped, so everyone starts with an empty list. Nothing is sent online.
 
 The menu reads `vehicles.tsv`, `vehicles.json` and `cheat-unlocks.txt` from
 the home folder if they are there. None of them is shipped: bring your own.
@@ -450,6 +472,25 @@ switch, off:
 | RAM | 32 GB DDR4-2666 (2x16 GB) |
 | OS | Windows 10 (19045), D3D12 Agility SDK 1.614.1, NVIDIA driver 610.47 |
 | Display | 2560x1440 |
+
+## How it works
+
+The design is VIctory's, kept by VIctory-NVIDIA and this fork. Xbox Series
+titles are x86-64 code for a Zen 2 CPU, so nothing is recompiled for the CPU:
+the title runs natively, and what the emulator supplies is the console's
+platform around it.
+
+| Part | Crate | What it does |
+| --- | --- | --- |
+| PE loader | `victory-loader`, `victory-pe` | Loads the title's PE32+ image as a module: Windows maps it, applies its relocations, sets up its static TLS and unwind tables; the loader then resolves its imports itself and starts it |
+| System APIs (HLE) | `victory-hle` | High-level emulation of the console-only DLLs the title imports (`xgameruntime.dll` for the GDK, `xmem.dll`, `d3d12_xs.dll`), with Windows API sets passed through where console and PC agree |
+| Graphics | `victory-gpu` | D3D12.X on PC D3D12: command lists, descriptor heaps, root signatures, resources and fences, residency within the card's budget, DLSS and FSR 3 |
+| Shader translator | `victory-shader` | Reads the console's DXBC containers, translates their RDNA 2 (GFX10.3) code to DXIL for the PC's driver, and keeps a pipeline cache and preload |
+| Formats | `victory-formats` | The console GPU's texture tiling and swizzle modes (detiled on the PC), and a BCPack decoder for the packed texture streams the console's DirectStorage hardware unpacks |
+
+`cargo test` runs about 2,800 unit tests across these crates (translator,
+GPU layer, system APIs, loader, formats); many of the GPU and shader tests run
+on the card itself.
 
 ## How it was put together
 

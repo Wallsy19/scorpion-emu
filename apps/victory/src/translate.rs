@@ -386,6 +386,16 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    // How many pixel programs test depth before they run (`VICTORY_EARLY_DEPTH`): a
+    // program with memory writes is tested after it unless it says otherwise.
+    let [given, off, exports, implied, implied_late] = emit::early_depth_counts();
+    if given + off + exports + implied + implied_late > 0 {
+        println!(
+            "early depth  {given} asked for by the console, {off} not asked for, {exports} export \
+             depth or coverage; of those not asked, {implied} given it as they cannot tell \
+             (VICTORY_EARLY_DEPTH=2), {implied_late} left late as their translation discards"
+        );
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);

@@ -22,6 +22,14 @@ const NO_WINDOW: u32 = 0x0800_0000;
 const NEW_CONSOLE: u32 = 0x0000_0010;
 const REPO: &str = "https://github.com/Wallsy19/scorpion-emu";
 const HUB: &str = "https://git.gtahub.st/Wallsy24/scorpion-emu";
+const KOFI: &str = "https://ko-fi.com/wallsy24";
+/// Ko-fi's own red, for its button.
+const KOFI_RED: Color32 = Color32::from_rgb(255, 94, 91);
+
+/// Opens `url` in the default browser (as the report's link is opened).
+fn open_link(url: &str) {
+    let _ = Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn();
+}
 /// The emulator (Scorpion EMU, GPL-3.0, source at REPO), carried inside this exe.
 static EMULATOR: &[u8] = include_bytes!("../emulator/victory.exe");
 /// The mod menu (F4 in game), loaded by the emulator from beside it or `VICTORY_MENU_PLUGIN`.
@@ -764,6 +772,12 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain();
         egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+            // Ko-fi: small, in the top left corner, outside the scrolling so it is always in sight.
+            let coffee = egui::Button::new(RichText::new("\u{2615} Buy me a coffee").color(Color32::WHITE)).fill(KOFI_RED);
+            if ui.add(coffee).on_hover_text(format!("Support Scorpion EMU on Ko-fi: {KOFI}")).clicked() {
+                open_link(KOFI);
+                self.log.push(format!("Opened {KOFI} in your browser. Thank you!"));
+            }
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.body(ui));
         });
     }
@@ -1204,6 +1218,17 @@ impl App {
             if ui.button("📋 Copy link").on_hover_text("Copies the GitHub link: paste it in your browser").clicked() {
                 ui.ctx().copy_text(REPO.to_string());
                 self.log.push(format!("Copied {REPO}: paste it in your browser."));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Support:");
+            if ui.add(egui::Button::new(RichText::new("\u{2615} Buy me a coffee").color(Color32::WHITE)).fill(KOFI_RED)).on_hover_text(KOFI).clicked() {
+                open_link(KOFI);
+                self.log.push(format!("Opened {KOFI} in your browser. Thank you!"));
+            }
+            if ui.button("📋 Copy link").on_hover_text("Copies the Ko-fi link: paste it in your browser").clicked() {
+                ui.ctx().copy_text(KOFI.to_string());
+                self.log.push(format!("Copied {KOFI}: paste it in your browser."));
             }
         });
         ui.horizontal(|ui| {

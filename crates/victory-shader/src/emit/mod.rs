@@ -198,8 +198,23 @@ const DEPTH_STENCIL_COVERAGE_EXPORT: u32 = 0b111 | (1 << 8);
 
 #[cfg(test)]
 thread_local! {
-    /// [`early_depth`] for the tests of one thread.
-    static EARLY_DEPTH_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`early_depth`]'s level (`VICTORY_EARLY_DEPTH`) for the tests of one thread.
+    static EARLY_DEPTH_FOR_TESTS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_EARLY_DEPTH`: 1 for [`early_depth`], 2 for that and
+/// [`early_depth_implied`], else 0.
+fn early_depth_level() -> u8 {
+    #[cfg(test)]
+    if let Some(level) = EARLY_DEPTH_FOR_TESTS.with(std::cell::Cell::get) {
+        return level;
+    }
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("VICTORY_EARLY_DEPTH").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
 }
 
 /// `VICTORY_EARLY_DEPTH=1`: a pixel program whose console code tests depth and
@@ -215,14 +230,50 @@ thread_local! {
 /// (731a39171b568298), which picks its effect by each pixel's distance, read
 /// those pixels at the glass's (or the world's beyond it) distance. Off by
 /// default. Part of the translation: the shader cache keys on it
-/// (`victory-gpu`'s does, while it is on).
+/// (`victory-gpu`'s does, while it is on). `2` turns it on too.
 pub fn early_depth() -> bool {
-    #[cfg(test)]
-    if let Some(on) = EARLY_DEPTH_FOR_TESTS.with(std::cell::Cell::get) {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
+    early_depth_level() >= 1
+}
+
+/// `VICTORY_EARLY_DEPTH=2`: besides [`early_depth`]'s programs, a pixel
+/// program whose console code leaves the test's place to the hardware gets
+/// D3D12's early depth-stencil test too, where nothing it does can tell the
+/// early test from the late one ([`early_depth_unseen`]): it writes no
+/// depth, stencil or coverage, reads no coverage, kills no pixel and writes
+/// no memory of the title's, and the console's hardware tests it early (its
+/// Z order is not late Z alone). Then both tests keep and drop the same
+/// pixels and write the same depth; only how many pixels the program runs
+/// for differs, as on the console. The translation's own writes to
+/// unordered views (texture slots' sampled marks, `VICTORY_SAMPLED_MARKS`,
+/// and memory-fault notes) made D3D12 test after the program, which then
+/// shaded every hidden pixel in full, and the hardware's coarse depth
+/// culling could not drop them. A translation that discards or reads
+/// coverage after all keeps the late test (`lower`). (No pipeline of the
+/// title turns alpha to coverage on: 0 of 86,526 known on 2026-12-14; with
+/// it an early test would write depth before it.) Part of the translation,
+/// keyed as [`early_depth`] is.
+pub fn early_depth_implied() -> bool {
+    early_depth_level() >= 2
+}
+
+/// `DB_SHADER_CONTROL.KILL_ENABLE`: the program may kill pixels.
+const KILL_ENABLE: u32 = 1 << 6;
+/// `DB_SHADER_CONTROL.COVERAGE_TO_MASK_ENABLE`.
+const COVERAGE_TO_MASK: u32 = 1 << 7;
+
+/// For [`early_depth_implied`]: whether a pixel program that does not ask
+/// for the early test ([`EarlyDepth::NotAsked`]) cannot tell it from the
+/// late one, by its `db_shader_control`, its outputs and whether its console
+/// code writes memory (`title_writes`; LDS and scratch are its own). The
+/// console's Z order must test early (anything but late Z alone): it is
+/// what the console's hardware runs it with. Pure, for testing.
+pub(crate) fn early_depth_unseen(db_shader_control: u32, outputs: &[container::SigElement], title_writes: bool) -> bool {
+    let z_order = (db_shader_control >> 4) & 3;
+    z_order != 0
+        && db_shader_control & (DEPTH_BEFORE_SHADER | DEPTH_STENCIL_COVERAGE_EXPORT | KILL_ENABLE | COVERAGE_TO_MASK) == 0
+        // SV_Coverage, SV_Depth, SV_DepthLessEqual, SV_DepthGreaterEqual, SV_StencilRef.
+        && !outputs.iter().any(|o| matches!(o.kind, 14 | 17..=20))
+        && !title_writes
 }
 
 /// What a pixel program gets of its console code's early depth test.
@@ -255,15 +306,18 @@ pub(crate) fn early_depth_of(db_shader_control: u32, outputs: &[container::SigEl
     }
 }
 
-static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Pixel programs translated since the start whose console code tests depth
 /// before them ([`early_depth`]): given D3D12's early test, left with the
 /// late one because the switch is off, left with it because they write
-/// depth, stencil or coverage. (Translations served from the shader cache are not
-/// counted: a first run with the switch on translates every program anew.)
-pub fn early_depth_counts() -> [u64; 3] {
+/// depth, stencil or coverage. Then, with [`early_depth_implied`], the
+/// programs that do not ask for it: given the early test, and those it
+/// suited until their translation discarded or read coverage (left late).
+/// (Translations served from the shader cache are not counted: a first run
+/// with the switch on translates every program anew.)
+pub fn early_depth_counts() -> [u64; 5] {
     EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -1979,6 +2033,12 @@ fn emit_program_plain(
     if let Some(n) = counted {
         EARLY_DEPTH_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    // (`VICTORY_EARLY_DEPTH=2`)
+    match l.implied_early {
+        1 => EARLY_DEPTH_COUNTS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        2 => EARLY_DEPTH_COUNTS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        _ => 0,
+    };
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -2466,7 +2526,7 @@ mod tests {
     #[test]
     fn the_consoles_early_depth_test_is_declared_with_the_switch() {
         let translate = |db_shader_control: u32, on: bool| {
-            EARLY_DEPTH_FOR_TESTS.with(|c| c.set(Some(on)));
+            EARLY_DEPTH_FOR_TESTS.with(|c| c.set(Some(u8::from(on))));
             let words = [
                 0x7E00_02F2u32, // v_mov_b32 v0, 1.0
                 0xF800_180F,
@@ -2549,6 +2609,127 @@ mod tests {
             Err(_) => {}
         }
         let _ = dxil;
+    }
+
+    /// `VICTORY_EARLY_DEPTH=2`: a pixel program the console tests early on
+    /// its own (its Z order), that cannot tell the early test from the late
+    /// one, gets the early test; one that kills, exports depth, stencil or
+    /// coverage, writes the title's memory or is tested late alone does not.
+    #[test]
+    fn early_depth_is_implied_only_where_the_program_cannot_tell() {
+        let el = |kind| SigElement {
+            name: "X".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let target = [el(16)];
+        // Early Z then late Z, Re-Z, early Z then Re-Z: tested early by the console.
+        for z in [0x10, 0x20, 0x30] {
+            assert!(early_depth_unseen(z, &target, false), "{z:#x}");
+            // Its own memory writes would show the test's place.
+            assert!(!early_depth_unseen(z, &target, true), "{z:#x} writing memory");
+        }
+        // Late Z alone: as the console runs it.
+        assert!(!early_depth_unseen(0, &target, false));
+        // Kill, coverage to mask, depth before the program (`early_depth`'s), exports.
+        for flag in [1 << 6, 1 << 7, 1 << 12, 1, 2, 4, 1 << 8] {
+            assert!(!early_depth_unseen(0x10 | flag, &target, false), "{flag:#x}");
+        }
+        for kind in [14, 17, 18, 19, 20] {
+            assert!(!early_depth_unseen(0x10, &[el(16), el(kind)], false), "kind {kind}");
+        }
+    }
+
+    /// With `VICTORY_EARLY_DEPTH=2` the translation of a plain pixel program
+    /// tested early by the console declares the early test and is counted;
+    /// at level 1, killing or late alone it does not; and the second
+    /// translation for the console's sample mask, which discards at entry,
+    /// takes it back.
+    #[test]
+    fn the_implied_early_depth_test_is_declared_and_taken_back_on_discard() {
+        let translate = |db_shader_control: u32, level: u8, mask: bool| {
+            EARLY_DEPTH_FOR_TESTS.with(|c| c.set(Some(level)));
+            let words = [
+                0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+                0xF800_180F,
+                0x0000_0000, // exp mrt0, v0, v0, v0, v0 done vm
+                0xBF81_0000,
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 1,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let target = SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let osg1 = container::signature(&[target], false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let outputs = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+            let parts = lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs,
+                prims: vec![],
+                mesh_stride: 0,
+            };
+            let lowered =
+                if mask { lower::with_pixel_mask(|| lower::lower(&parts)) } else { lower::lower(&parts) }.unwrap();
+            let before = early_depth_counts();
+            let out = if mask { None } else { Some(emit(&c, &native, &p, &st, &io, &res).unwrap()) };
+            let after = early_depth_counts();
+            EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
+            (lowered.early_depth, lowered.implied_early, out.map(|o| o.dxil), before, after)
+        };
+        let (on, implied, dxil, before, after) = translate(0x10, 2, false);
+        assert!(on && implied == 1, "tested early by the console, nothing to tell: declared");
+        assert!(after[3] > before[3], "counted as implied");
+        let (on, implied, ..) = translate(0x10, 1, false);
+        assert!(!on && implied == 0, "level 1 alone: the late test, as before");
+        let (on, implied, ..) = translate(0x50, 2, false);
+        assert!(!on && implied == 0, "a program that may kill keeps the late test");
+        let (on, implied, ..) = translate(0, 2, false);
+        assert!(!on && implied == 0, "late Z alone keeps the late test");
+        let (on, implied, ..) = translate(0x10, 2, true);
+        assert!(!on && implied == 2, "the sample mask's discard takes it back");
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut dxil.unwrap()).expect("DXIL validation for the implied early test");
+        }
     }
 
     /// A pixel program with an ordered section, as the console compiler

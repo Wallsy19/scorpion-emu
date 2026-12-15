@@ -1418,13 +1418,20 @@ extern "system" fn present(
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
             // `VICTORY_EARLY_DEPTH`: what became of the console's early depth
             // test in the pixel programs translated so far.
-            let [given, off, exports] = victory_shader::emit::early_depth_counts();
+            let [given, off, exports, implied, implied_late] = victory_shader::emit::early_depth_counts();
             if given + off + exports > 0 {
                 tracing::info!(
                     given,
                     off,
                     exports,
                     "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth, stencil or coverage"
+                );
+            }
+            if implied + implied_late > 0 {
+                tracing::info!(
+                    implied,
+                    implied_late,
+                    "pixel programs translated so far that do not ask for the early depth test and cannot tell it from the late one (VICTORY_EARLY_DEPTH=2): given it, left late as their translation discards or reads coverage"
                 );
             }
         }

@@ -224,14 +224,22 @@ extern "system" fn token_async(
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
-    _body_size: usize,
-    _body: *const c_void,
+    body_size: usize,
+    body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::info!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
+    let url = text(url).unwrap_or_default();
+    // The body to be signed: an achievement update's progress is kept on this PC
+    // (`victory_gpu::achievements`), beside the player's saves.
+    if !body.is_null() && (1..=64 * 1024).contains(&body_size) {
+        let storage = crate::runtime::title().storage;
+        if !storage.as_os_str().is_empty() {
+            // SAFETY: the title passes `body_size` readable bytes at `body`.
+            let bytes = unsafe { std::slice::from_raw_parts(body.cast::<u8>(), body_size) };
+            victory_gpu::achievements::report(&storage.with_file_name("achievements"), &url, bytes);
+        }
+    }
+    tracing::info!(url, "token and signature: offline");
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "system" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {

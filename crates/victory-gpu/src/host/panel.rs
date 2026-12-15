@@ -385,6 +385,8 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
 /// The buffers of a box that size and format.
 struct Buffers {
     shape: Shape,
+    /// Its size in pixels.
+    size: (u32, u32),
     format: DXGI_FORMAT,
     scale: u32,
     pitch: u32,
@@ -401,7 +403,15 @@ unsafe impl Send for Buffers {}
 
 impl Buffers {
     fn new(host: &Host, shape: Shape, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(shape, scale);
+        Buffers::sized(host, shape, size(shape, scale), format, scale)
+    }
+
+    /// Buffers for a picture of `dots` (`super::trophies`), each dot `scale` pixels square.
+    fn picture(host: &Host, (w, h): (u32, u32), format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
+        Buffers::sized(host, Shape { columns: 0, lines: 0, graphs: 0 }, (w * scale, h * scale), format, scale)
+    }
+
+    fn sized(host: &Host, shape: Shape, (width, height): (u32, u32), format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
@@ -426,7 +436,7 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { shape, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
+        Some(Buffers { shape, size: (width, height), format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
     }
 
     fn write(&mut self, lines: &[String], graphs: &[Vec<f32>]) {
@@ -438,10 +448,19 @@ impl Buffers {
         self.fresh = true;
     }
 
+    /// Puts a picture of `super::trophies` in the next upload.
+    fn write_picture(&mut self, picture: &super::trophies::Canvas) {
+        let Some(bytes) = picture.encode(self.format, self.scale, self.pitch as usize) else { return };
+        self.turn = (self.turn + 1) % UPLOADS;
+        // SAFETY: as in `write`: the picture is this buffer's size.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.uploads[self.turn].1, bytes.len()) };
+        self.fresh = true;
+    }
+
     /// Records the copy of the box onto `back` (of `width` x `height`, in the
     /// state to be copied into), its upper left corner at `at`.
     fn copy(&mut self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, at: (u32, u32), (width, height): (u32, u32)) {
-        let (w, h) = size(self.shape, self.scale);
+        let (w, h) = self.size;
         if at.0 >= width || at.1 >= height {
             return;
         }
@@ -970,6 +989,135 @@ impl Notice {
     }
 }
 
+/// F6 was pressed since the last call, with one of our windows in front.
+fn f6_pressed() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F6;
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    // SAFETY: a plain query.
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_F6)) } < 0;
+    if DOWN.swap(down, Ordering::Relaxed) || !down {
+        return false;
+    }
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+}
+
+/// How long an unlock's notice stays, and how long it takes to slide in or out.
+const TROPHY_TOAST_FOR: Duration = Duration::from_secs(7);
+const TROPHY_SLIDE: f32 = 0.3;
+
+/// The achievements kept on this PC (`crate::achievements`, drawn by
+/// `super::trophies`): a notice sliding in at the bottom right for each
+/// unlock, and the list in the middle of the picture, a page at a time: F6
+/// shows the first, each press the next, and the press after the last
+/// hides it.
+pub(super) struct Trophies {
+    page: Option<usize>,
+    pages: usize,
+    /// The page, progress and page count the list's buffers hold.
+    drawn: Option<(usize, u64, usize)>,
+    list: Option<Buffers>,
+    toast: Option<(crate::achievements::Shown, Instant)>,
+    toast_buffers: Option<Buffers>,
+    toast_written: bool,
+    failed: bool,
+}
+
+impl Trophies {
+    pub(super) fn new() -> Trophies {
+        Trophies {
+            page: None,
+            pages: 1,
+            drawn: None,
+            list: None,
+            toast: None,
+            toast_buffers: None,
+            toast_written: false,
+            failed: false,
+        }
+    }
+
+    fn pages() -> usize {
+        crate::achievements::overview().items.len().div_ceil(super::trophies::PER_PAGE).max(1)
+    }
+
+    /// A frame was presented.
+    pub(super) fn frame(&mut self) {
+        if f6_pressed() {
+            if self.page.is_none() {
+                crate::achievements::refresh();
+            }
+            self.pages = Self::pages();
+            self.page = match self.page {
+                None => Some(0),
+                Some(p) if p + 1 < self.pages => Some(p + 1),
+                Some(_) => None,
+            };
+        }
+        if self.toast.as_ref().is_none_or(|(_, at)| at.elapsed() >= TROPHY_TOAST_FOR)
+            && let Some(item) = crate::achievements::take_unlocked()
+        {
+            self.toast = Some((item, Instant::now()));
+            self.toast_written = false;
+        }
+    }
+
+    /// Records the copies of the notice and the list onto `back` (as [`Panel::draw`]).
+    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+        use super::trophies;
+        if self.failed {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        let scale = scale(height);
+        if let Some((item, at)) = &self.toast {
+            let shown = at.elapsed().as_secs_f32();
+            let stay = TROPHY_TOAST_FOR.as_secs_f32();
+            if shown < stay {
+                if self.toast_buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+                    std::mem::forget(self.toast_buffers.take());
+                    self.toast_buffers = Buffers::picture(host, trophies::TOAST, format, scale);
+                    self.toast_written = false;
+                }
+                if let Some(buffers) = &mut self.toast_buffers {
+                    if !std::mem::replace(&mut self.toast_written, true) {
+                        buffers.write_picture(&trophies::toast(item));
+                    }
+                    // In from the right edge, eased; out the same way at the end.
+                    let out = (shown / TROPHY_SLIDE).min((stay - shown) / TROPHY_SLIDE).min(1.0);
+                    let eased = 1.0 - (1.0 - out).powi(3);
+                    let (w, h) = buffers.size;
+                    let rest = width.saturating_sub(w + 24 * scale);
+                    let x = rest + ((width - rest) as f32 * (1.0 - eased)) as u32;
+                    buffers.copy(&list.list, back, (x, height.saturating_sub(h + 64 * scale)), (width, height));
+                }
+            } else {
+                self.toast = None;
+            }
+        }
+        let Some(page) = self.page else { return };
+        if self.list.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+            std::mem::forget(self.list.take());
+            self.list = Buffers::picture(host, trophies::LIST, format, scale);
+            self.failed = self.list.is_none();
+            self.drawn = None;
+        }
+        let Some(buffers) = &mut self.list else { return };
+        let generation = crate::achievements::generation();
+        if self.drawn.is_none_or(|(p, g, _)| (p, g) != (page, generation)) {
+            let view = crate::achievements::overview();
+            self.pages = view.items.len().div_ceil(trophies::PER_PAGE).max(1);
+            let page = page.min(self.pages - 1);
+            buffers.write_picture(&trophies::list(&view, page, self.pages));
+            self.drawn = Some((page, generation, self.pages));
+        }
+        let (w, h) = buffers.size;
+        buffers.copy(&list.list, back, (width.saturating_sub(w) / 2, height.saturating_sub(h) / 2), (width, height));
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

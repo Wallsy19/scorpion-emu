@@ -123,6 +123,16 @@ pub const CLOTHING_LIST: usize = 27;
 pub const CLOTHING_EQUIP: usize = 28;
 /// `[hash, outfit]`: takes off the item (or outfit) `hash`.
 pub const CLOTHING_REMOVE: usize = 29;
+/// `[]`: moves the player (or vehicle) back to where the last teleport (step, saved position,
+/// waypoint, or this) started, so a second undo goes forward again.
+pub const UNDO_TELEPORT: usize = 30;
+
+/// Where the last teleport started ([`UNDO_TELEPORT`]).
+static BEFORE_TELEPORT: std::sync::Mutex<Option<[f32; 3]>> = std::sync::Mutex::new(None);
+
+fn remember_before_teleport(p: [f32; 3]) {
+    *BEFORE_TELEPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+}
 /// `PROOF + kind`, `[on]`: the player takes none (1) or normal (0) damage
 /// of one kind ([`BULLET`] ...).
 pub const PROOF: usize = 0x100;
@@ -1027,6 +1037,15 @@ const GET_GROUND_Z_AND_NORMAL: usize = 0x03E8_5910;
 const FREEZE_ENTITY_POSITION: usize = 0x03C0_8A00;
 /// REQUEST_COLLISION_AT_COORD(Vector3) (corroborated).
 const REQUEST_COLLISION_AT_COORD: usize = 0x0446_9E80;
+/// LOAD_SCENE_START_SPHERE(Vector3, float radius, int flags) -> BOOL and LOAD_SCENE_STOP(): the
+/// streaming of everything around a place, asked for ahead of the camera (the scripthook-vi
+/// NativeDB's handlers for these names' hashes; another trainer asks for them before its waypoint
+/// teleport's ground query, so it finds the terrain rather than the void under the map).
+const LOAD_SCENE_START_SPHERE: usize = 0x0446_0840;
+const LOAD_SCENE_STOP: usize = 0x0446_08B0;
+/// The scene's radius around the waypoint (metres), and how often it is asked for again.
+const WAYPOINT_SCENE_RADIUS: f32 = 300.0;
+const WAYPOINT_SCENE_EVERY_MS: u64 = 2000;
 /// GET_PLAYERS_LAST_VEHICLE() -> Vehicle (verified-medium: the vehicle the player is in, else
 /// the one they were last in).
 const GET_PLAYERS_LAST_VEHICLE: usize = 0x0450_1530;
@@ -1038,11 +1057,17 @@ const SET_PED_INTO_VEHICLE: usize = 0x04BF_8EA0;
 const DRIVER_SEAT: i32 = -1;
 /// The waypoint teleport: the height the player (or vehicle) is held at, frozen, while the ground
 /// under the waypoint loads; the height the ground is looked for down from; how often it is
-/// looked for; and how long before giving up and going back.
+/// looked for; and how long before giving up and going back. Eight seconds was too short at the
+/// emulator's frame rates: three of tonight's four teleports (2026-12-14) gave up.
 const WAYPOINT_HOLD_Z: f32 = 300.0;
 const WAYPOINT_PROBE_Z: f32 = 1000.0;
 const WAYPOINT_PROBE_MS: u64 = 100;
-const WAYPOINT_GIVE_UP_MS: u64 = 8000;
+const WAYPOINT_GIVE_UP_MS: u64 = 25_000;
+/// Ground found this far under the waypoint's own height is taken only after this long: until
+/// the terrain has loaded the query can find a tunnel or the sea bed (run of 2026-12-13 put the
+/// player at -3 m under a waypoint at 7 m).
+const WAYPOINT_TOO_LOW_M: f32 = 8.0;
+const WAYPOINT_TRUST_LOW_AFTER_MS: u64 = 6000;
 /// Metres above the ground found that the teleport puts the player.
 const WAYPOINT_ABOVE_GROUND: f32 = 1.0;
 /// Bounds and fixed values of these actions.
@@ -1112,11 +1137,33 @@ struct WaypointTrip {
     /// What is moved: the vehicle the player was using, else the player.
     target: [u64; 2],
     to: [f32; 2],
+    /// The waypoint's own height (the map's), where the scene and the collision are asked for.
+    map_z: f32,
     /// Where it was, to go back to when the ground never loads.
     from: Option<[f32; 3]>,
     started: std::time::Instant,
     probed: Option<std::time::Instant>,
+    /// When the scene around the waypoint was last asked for.
+    scene: Option<std::time::Instant>,
     probes: u32,
+}
+
+/// Asks for the collision and the whole scene around the waypoint (again), so the ground there
+/// loads instead of only what the frozen player's camera brings in.
+///
+/// # Safety
+/// On the title's script thread between two natives; `base` the mapped image.
+unsafe fn ask_for_waypoint_ground(base: usize, t: &mut WaypointTrip, now: std::time::Instant) {
+    let [x, y] = t.to;
+    let spot = crate::natives::vector_cells(x, y, t.map_z);
+    // SAFETY: the caller's promise; a Vector3's two slots, then the scene's radius and flags.
+    unsafe {
+        crate::natives::call(base, REQUEST_COLLISION_AT_COORD, &[spot[0], spot[1]]);
+        if t.scene.is_none_or(|s| now.duration_since(s).as_millis() >= u128::from(WAYPOINT_SCENE_EVERY_MS)) {
+            crate::natives::call(base, LOAD_SCENE_START_SPHERE, &[spot[0], spot[1], u64::from(WAYPOINT_SCENE_RADIUS.to_bits()), 0]);
+            t.scene = Some(now);
+        }
+    }
 }
 
 static TRIP: std::sync::Mutex<Option<WaypointTrip>> = std::sync::Mutex::new(None);
@@ -1141,10 +1188,17 @@ unsafe fn start_waypoint_trip(base: usize, player: [u64; 2]) -> Option<WaypointT
         }
         let target = using_vehicle(base, player).unwrap_or(player);
         let from = coords(base, target);
+        if let Some(from) = from {
+            remember_before_teleport(from);
+        }
+        let map_z =if z.is_finite() && z.abs() < 2000.0 { z } else { 0.0 };
+        let now = std::time::Instant::now();
+        let mut trip = WaypointTrip { target, to: [x, y], map_z, from, started: now, probed: None, scene: None, probes: 0 };
+        ask_for_waypoint_ground(base, &mut trip, now);
         freeze(base, target, true);
         move_to(base, target, [x, y, WAYPOINT_HOLD_Z]);
-        tracing::info!(to = ?[x, y, z], ?from, in_vehicle = target != player, "trainer: waypoint teleport: holding above it while the ground loads");
-        Some(WaypointTrip { target, to: [x, y], from, started: std::time::Instant::now(), probed: None, probes: 0 })
+        tracing::info!(to = ?[x, y, z], ?from, in_vehicle = target != player, "trainer: waypoint teleport: holding above it while the ground and scene load");
+        Some(trip)
     }
 }
 
@@ -1188,12 +1242,17 @@ pub(crate) unsafe fn waypoint_tick(base: usize, player: [u64; 2]) {
             != 0
     };
     let waited = now.duration_since(t.started).as_millis() as u64;
+    // An exact 0.0 is a failed query's leftover, not a place; ground well under the waypoint's own
+    // height is taken only once the terrain has had time to load.
+    let ground_ok = found && ground.is_finite() && ground.abs() > 0.01;
+    let too_low = ground < t.map_z - WAYPOINT_TOO_LOW_M && waited < WAYPOINT_TRUST_LOW_AFTER_MS;
     // SAFETY: the caller's promise; `t.target` was live when the trip started (a handle that
     // went since resolves to nothing in these natives).
     unsafe {
-        if found && ground.is_finite() {
+        if ground_ok && !too_low {
             freeze(base, t.target, false);
             move_to(base, t.target, [x, y, ground + WAYPOINT_ABOVE_GROUND]);
+            crate::natives::call(base, LOAD_SCENE_STOP, &[]);
             tracing::info!(at = ?[x, y, ground + WAYPOINT_ABOVE_GROUND], probes = t.probes, waited_ms = waited, "trainer: waypoint teleport done");
             *trip = None;
         } else if waited >= WAYPOINT_GIVE_UP_MS {
@@ -1201,11 +1260,14 @@ pub(crate) unsafe fn waypoint_tick(base: usize, player: [u64; 2]) {
             if let Some(from) = t.from {
                 move_to(base, t.target, from);
             }
+            crate::natives::call(base, LOAD_SCENE_STOP, &[]);
             tracing::warn!(probes = t.probes, waited_ms = waited, back = ?t.from, "trainer: waypoint teleport gave up: no ground loaded under the waypoint; moved back");
             *trip = None;
         } else {
-            let hold = crate::natives::vector_cells(x, y, WAYPOINT_HOLD_Z);
-            crate::natives::call(base, REQUEST_COLLISION_AT_COORD, &[hold[0], hold[1]]);
+            if ground_ok && t.probes % 10 == 0 {
+                tracing::debug!(ground, map_z = t.map_z, waited_ms = waited, "trainer: waypoint teleport: ground found well under the waypoint; waiting for the terrain");
+            }
+            ask_for_waypoint_ground(base, t, now);
         }
     }
 }
@@ -1300,6 +1362,7 @@ unsafe fn run_native_action(base: usize, player: [u64; 2], id: usize, arg: u64) 
                     },
                 };
                 let to = [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+                remember_before_teleport(p);
                 move_to(base, t, to);
                 if note() {
                     tracing::info!(id, from = ?p, to = ?to, "trainer: teleport step");
@@ -1323,6 +1386,9 @@ unsafe fn run_native_action(base: usize, player: [u64; 2], id: usize, arg: u64) 
                     tracing::info!(slot = arg, at = ?p, heading = f32::from_bits(heading), "trainer: position saved");
                 } else if let Some((cells, heading)) = saved[slot] {
                     drop(saved);
+                    if let Some(p) = coords(base, t) {
+                        remember_before_teleport(p);
+                    }
                     move_to(base, t, crate::natives::vector_from_cells(cells));
                     crate::natives::call(base, SET_ENTITY_HEADING, &[t[0], t[1], u64::from(heading)]);
                     tracing::info!(slot = arg, at = ?crate::natives::vector_from_cells(cells), "trainer: went to a saved position");
@@ -1385,6 +1451,20 @@ unsafe fn run_native_action(base: usize, player: [u64; 2], id: usize, arg: u64) 
             // Started at the end of this same hook call ([`waypoint_tick`]).
             TELEPORT_WAYPOINT => victory_gpu::native_asks::teleport_waypoint(),
             WARP_LAST_VEHICLE => warp_into_last_vehicle(base, player),
+            UNDO_TELEPORT => {
+                let t = target();
+                let back = BEFORE_TELEPORT.lock().unwrap_or_else(|e| e.into_inner()).take();
+                match (back, coords(base, t)) {
+                    (Some(back), now) => {
+                        if let Some(now) = now {
+                            remember_before_teleport(now);
+                        }
+                        move_to(base, t, back);
+                        tracing::info!(to = ?back, from = ?now, "trainer: teleport undone");
+                    }
+                    (None, _) => tracing::info!("trainer: no teleport to undo yet"),
+                }
+            }
             _ => {
                 set_velocity(base, player, [0.0, 0.0, LAUNCH_PLAYER_MS]);
                 tracing::info!("trainer: player launched");
@@ -1400,7 +1480,7 @@ unsafe fn run_native_action(base: usize, player: [u64; 2], id: usize, arg: u64) 
 pub unsafe fn run(base: usize, size: usize, player: [u64; 2], id: usize, extra: &[u64]) {
     static LOGGED: AtomicUsize = AtomicUsize::new(0);
     let first = |n: usize| LOGGED.fetch_add(1, Ordering::Relaxed) < n;
-    if (STEP_FORWARD..=WARP_LAST_VEHICLE).contains(&id) {
+    if (STEP_FORWARD..=WARP_LAST_VEHICLE).contains(&id) || id == UNDO_TELEPORT {
         // Natives only, no Z-ROX site: the natives hook already refuses another build.
         // SAFETY: the caller's promise (the script thread, the mapped image).
         unsafe { run_native_action(base, player, id, extra.first().copied().unwrap_or(0)) };
@@ -1593,13 +1673,14 @@ mod tests {
             CLOTHING_LIST,
             CLOTHING_EQUIP,
             CLOTHING_REMOVE,
+            UNDO_TELEPORT,
             PROOF + FALL,
         ];
         for (i, id) in ids.iter().enumerate() {
             assert_eq!(id & (ENGINE | (1 << 63)), 0);
             assert!(!ids[..i].contains(id), "action {id} named twice");
         }
-        const { assert!(CLOTHING_REMOVE < PROOF) };
+        const { assert!(UNDO_TELEPORT < PROOF) };
     }
 
     #[test]

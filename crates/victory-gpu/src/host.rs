@@ -7796,6 +7796,7 @@ mod menu;
 mod plugin;
 pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
+mod trophies;
 pub(crate) mod place;
 mod pacing;
 mod recycle;
@@ -16371,6 +16372,8 @@ struct Presenter {
     /// What the card does for frame generation, for the first seconds.
     notice: panel::Notice,
     advisor: panel::Advisor,
+    /// The achievements kept on this PC: unlock notices and the list (F6).
+    trophies: panel::Trophies,
     /// The F1 settings menu.
     menu: menu::Menu,
     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
@@ -17626,6 +17629,7 @@ impl Host {
             p.panel.draw(self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
+            p.trophies.draw(self, copy, &back, (width, height), format);
             p.menu.draw(self, copy, &back, (width, height), format);
             plugin::draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
@@ -17744,6 +17748,7 @@ impl Host {
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.advisor.frame();
+            p.trophies.frame();
             p.menu.frame();
             p.meter.frame(p.hwnd, shown.0, retry);
             showing.end();
@@ -17924,6 +17929,7 @@ impl Host {
                 panel: panel::Panel::new(),
                 notice: panel::Notice::new(),
                 advisor: panel::Advisor::new(),
+                trophies: panel::Trophies::new(),
                 menu: menu::Menu::new(),
                 tearing,
                 presents_tearing: tearing,

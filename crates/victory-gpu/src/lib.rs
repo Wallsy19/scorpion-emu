@@ -328,6 +328,7 @@ mod tiles;
 #[cfg(windows)]
 mod ui_half;
 pub mod signature;
+pub mod achievements;
 #[cfg(windows)]
 pub mod start_notice;
 #[cfg(windows)]

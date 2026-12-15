@@ -355,6 +355,14 @@ pub(crate) struct Shader {
     /// Root `RaytracingAccelerationStructure` SRVs ([`SLOT_TLAS_BASE`]), likewise.
     pub root_tlas: Vec<(u8, V)>,
     pub flags: u64,
+    /// The early depth-stencil test in `flags` is `VICTORY_EARLY_DEPTH=2`'s
+    /// (`super::early_depth_implied`), which the lowering takes back if
+    /// [`Self::shows_test_order`].
+    pub early_implied: bool,
+    /// An op whose effect or result shows whether the depth test ran before
+    /// the program was emitted: a discard (a discarded pixel must not write
+    /// depth), coverage or inner coverage.
+    pub shows_test_order: bool,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
     /// A compute shader with this thread-group size.
@@ -415,6 +423,8 @@ impl Shader {
             root_uavs: Vec::new(),
             root_tlas: Vec::new(),
             flags: 0,
+            early_implied: false,
+            shows_test_order: false,
             nonuniform_handles: 0,
             threads: None,
             wave_size: None,
@@ -448,6 +458,10 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        // Discard, Coverage, InnerCoverage.
+        if matches!(opcode, 82 | 91 | 92) {
+            self.shows_test_order = true;
+        }
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);

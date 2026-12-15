@@ -176,6 +176,15 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // `VICTORY_EARLY_DEPTH=2`: the early test also where the console
+        // leaves its place to the hardware and the program cannot tell.
+        if victory_shader::emit::early_depth_implied() {
+            tracing::info!(
+                "VICTORY_EARLY_DEPTH=2: pixel programs the console tests early on its own, that cannot tell an early test from a late one, get the host's early depth-stencil test too"
+            );
+            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=2");
+            bytes.push(0);
+        }
         // And the NaN scrub (`VICTORY_NAN_SCRUB=1`), only while it is on, as above.
         if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");

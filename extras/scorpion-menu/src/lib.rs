@@ -50,7 +50,8 @@ pub struct Calls {
 const SPLASH: Duration = Duration::from_secs(5);
 const SPLASH_TEXT: &str = "LET'S FUCK SOME SHIT UP";
 const CREDIT: &str = "Proudly produced by Claude Code";
-const REPO: &str = "github.com/Wallsy19/scorpion-emu";
+/// The credit NOTICE asks every copy and fork to keep (GPL section 7(b)).
+const REPO: &str = "Scorpion EMU by Wallsy - github.com/Wallsy19/scorpion-emu";
 
 struct State {
     ctx: imgui::Context,
@@ -235,7 +236,7 @@ fn draw_ui(ui: &imgui::Ui, fonts: [FontId; 3], m: &menu::Menu, splash: Option<f3
     let crw = ui.calc_text_size(CREDIT)[0];
     dl.add_text([x + (width - crw) / 2.0, y + 10.0 * s + ui.text_line_height()], col(217, 119, 87, 1.0), CREDIT);
     let rw = ui.calc_text_size(REPO)[0];
-    dl.add_text([x + (width - rw) / 2.0, y + 14.0 * s + 2.0 * ui.text_line_height()], col(110, 170, 255, 1.0), REPO);
+    dl.add_text([x + (width - rw).max(0.0) / 2.0, y + 14.0 * s + 2.0 * ui.text_line_height()], col(110, 170, 255, 1.0), REPO);
     y += foot;
 
     // A note after an action, for three seconds.
