@@ -580,6 +580,11 @@ pub fn run(
         None => images,
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // Mods load before the title is mapped, as the other ports' do
+    // (`victory_hle::mods`).
+    if execute {
+        victory_hle::mods::load();
+    }
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -841,6 +846,8 @@ pub fn run(
         println!("display        the power plan's own screen timeout (VICTORY_KEEP_AWAKE=0)");
         None
     };
+    // Mods are told where the title is, after our own hooks and before its code runs.
+    victory_hle::mods::title_mapped(image.base(), image.info().size_of_image as usize, exe, hash.as_str());
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

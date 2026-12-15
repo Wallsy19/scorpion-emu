@@ -84,7 +84,9 @@ one PC's results, not checked by anyone else.
 | Sessions of 2 h and more | 🟡 most close normally; a few end with the card lost after 2 h or more |
 | Card memory in long sessions | 🟡 grows past the budget of a 6 GB card (see Known bugs) |
 | Ray tracing (F1, RAY TRACING) | 🟡 slow and unfinished |
-| Online play, Xbox network sign-in, paid add-ons | ❌ not supported |
+| Mods and scripts (`.dll`/`.asi`, ViceHook and its Lua scripts, VISE and its Luau scripts, Script Hook VI, proxy DLLs), loaded as on LarpCity and vodka, and mods installed for larp, VODKA or another VIctory build | 🟡 new: not yet tried with every mod ([docs/mods.md](docs/mods.md)) |
+| Multiplayer mods that use the game's own network | 🟡 opt-in: Game network in the launcher (`VICTORY_NET=1`) |
+| Xbox network sign-in, paid add-ons | ❌ not supported |
 
 ### Known bugs
 
@@ -333,7 +335,7 @@ spawned vehicle stays still until you touch it.
 | Hour | Left/Right move the clock an hour and set it |
 | Time: Morning, Noon, Evening, Night | 08:00, 12:00, 19:00, 00:00 |
 | Clock +15 Minutes / +1 Hour / -1 Hour | Moves the clock |
-| Clock: Match This PC | The game's clock to this PC's time |
+| Clock: Match This PC | The game's clock to your PC's time |
 | Freeze Time | Pauses or resumes the clock |
 | Weather: Sunny, Fog, Overcast, Thunderstorm, Hurricane | Sets that weather |
 | Weather: Random / Clear Override / Clear All | Lets the game pick / clears the overrides so the game's own weather comes back |
@@ -374,8 +376,8 @@ spawned vehicle stays still until you touch it.
 <details>
 <summary><b>Achievements (F6)</b></summary>
 
-Built into the emulator, not the menu. The title's achievement progress is
-kept on this PC, in an `achievements` folder beside the title's save data. F6
+Built into the emulator, not the menu. Your achievement progress is kept on
+your own PC, in an `achievements` folder beside your save data. F6
 shows the list, page by page, and a pop-up slides in at the bottom right when
 one unlocks. Names and descriptions come from an optional `names.tsv` (id,
 name, description) in that folder; none are shipped, so everyone starts with an
@@ -403,6 +405,21 @@ building it never touches the shader cache:
     copy target\release\scorpion_menu.dll ..\..\target\release\scorpion-menu.dll
 
 </details>
+
+## Mods and scripts
+
+Mods made for LarpCity, vodka and VIctory load here the same way: put a
+mod's `.dll` or `.asi` files in a `mods` folder (the launcher's **Open
+mods folder** opens `%LOCALAPPDATA%\victory\mods`, where ViceHook's and
+Kerosene's installers put them). Scripts run on their script hooks:
+ViceHook's `.asi` and Lua scripts, VISE's Luau scripts, Script Hook VI.
+Mods you already installed for larp, VODKA or another VIctory build load
+here too, where they are: the launcher finds those emulators on your PC.
+Files in `mods\game` replace the game's own. The launcher's **Mods** and
+**Scripts** sections list the community's work from
+[PortWatch](https://portwatch-vi.xyz/mods/), with each one's authors, its
+PortWatch page and its source. Where everything goes, and the exports a mod
+can use: [docs/mods.md](docs/mods.md). Only install mods you trust.
 
 ## What your card runs
 
@@ -662,7 +679,11 @@ the ReVictory-RDNA3 and SandBar forks, and, for the mod menu, the
 scripthook-vi project (its NativeDB data is licensed
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), the
 [Z-ROX mod menu](https://git.gtahub.st/recklessfish/Z-ROX--mod-menu) and the
-jaxe project; their notices are kept in the source. DLSS, FSR 3 and XeSS are
+jaxe project; their notices are kept in the source. Mods load by the rules of
+LarpCity's and vodka's mod loader, the VIctory host ABI of larp and ReVIctory,
+and VIctory-MA's mod exports (written anew here). The launcher's mod list is
+[PortWatch](https://portwatch-vi.xyz/mods/)'s, with each mod's authors and
+links. DLSS, FSR 3 and XeSS are
 loaded at run time from NVIDIA's, AMD's and Intel's own files and are not part
 of this repository.
 

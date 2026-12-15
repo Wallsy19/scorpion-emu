@@ -1,4 +1,5 @@
-//! A console without a network cable: the title reaches loopback only.
+//! A console without a network cable: the title reaches loopback only, unless
+//! `VICTORY_NET=1` opens its network (see `open`).
 //!
 //! Every way out of Winsock and WinHTTP a title can import or look up by
 //! name is vetted here; the rest of both DLLs is the host's own.
@@ -139,6 +140,22 @@ fn loopback(ip: IpAddr) -> bool {
     ip.to_canonical().is_loopback()
 }
 
+/// Scorpion EMU: `VICTORY_NET=1` opens the title's own network, as VIctory's
+/// switch of that name does (multiplayer mods such as Kerosene's ask for it):
+/// connects, datagrams, lookups, binds and HTTP go to the host unchanged,
+/// except that HTTP still takes no proxy. Off unless set: the title stays on
+/// loopback.
+fn open() -> bool {
+    static OPEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OPEN.get_or_init(|| {
+        let open = std::env::var("VICTORY_NET").is_ok_and(|v| v.trim() == "1");
+        if open {
+            tracing::warn!("VICTORY_NET=1: the title's own network is open (connects, lookups, binds and HTTP reach the network)");
+        }
+        open
+    })
+}
+
 /// `localhost` or a loopback literal (bracketed IPv6 too).
 fn loopback_name(name: &str) -> bool {
     let bare = name.trim_start_matches('[').trim_end_matches(']');
@@ -154,6 +171,7 @@ fn shown(addr: Option<impl ToString>) -> String {
 fn reachable(what: &'static str, addr: *const u8, len: i32) -> bool {
     match socket_addr(addr, len) {
         Some(a) if loopback(a.ip()) => true,
+        _ if open() => true,
         a => {
             once(what, shown(a));
             wsa_error(WSAENETUNREACH);
@@ -166,7 +184,7 @@ fn reachable(what: &'static str, addr: *const u8, len: i32) -> bool {
 /// (`WSAHOST_NOT_FOUND`), an address a route (`WSAENETUNREACH`).
 fn reachable_name(name: Option<String>) -> bool {
     match name {
-        Some(name) if !loopback_name(&name) => {
+        Some(name) if !loopback_name(&name) && !open() => {
             let literal = name.parse::<IpAddr>().is_ok();
             once("network connect blocked", name);
             wsa_error(if literal {
@@ -188,7 +206,8 @@ fn resolvable(name: Option<String>) -> bool {
         Some(name)
             if !(name.is_empty()
                 || name.eq_ignore_ascii_case("localhost")
-                || name.parse::<IpAddr>().is_ok()) =>
+                || name.parse::<IpAddr>().is_ok()
+                || open()) =>
         {
             once("network name lookup blocked", name);
             wsa_error(WSAHOST_NOT_FOUND);
@@ -202,6 +221,7 @@ fn resolvable(name: Option<String>) -> bool {
 fn reverse_resolvable(ip: Option<IpAddr>) -> bool {
     match ip {
         Some(ip) if loopback(ip) => true,
+        _ if open() => true,
         ip => {
             once("network reverse lookup blocked", shown(ip));
             false
@@ -542,6 +562,9 @@ fn dual_stack(s: Socket) -> bool {
 // all interfaces would reach the network.
 pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
     let host_bind = host!("ws2_32.dll", "bind": extern "system" fn(Socket, *const u8, i32) -> i32);
+    if open() {
+        return host_bind(s, name, len);
+    }
     match socket_addr(name, len) {
         Some(a) if loopback(a.ip()) => host_bind(s, name, len),
         Some(a) if a.ip().is_unspecified() => {
@@ -765,6 +788,7 @@ pub extern "system" fn WinHttpConnect(
 ) -> Handle {
     if let Some(name) = wide(server)
         && !loopback_name(&name)
+        && !open()
     {
         once("HTTP connection blocked", format!("{name}:{port}"));
         // SAFETY: no pointers.

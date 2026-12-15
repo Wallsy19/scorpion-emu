@@ -46,6 +46,7 @@ pub mod audiomix;
 #[cfg(windows)]
 pub mod slotlock;
 pub mod modules;
+pub mod mods;
 #[cfg(windows)]
 pub mod cheatunlock;
 #[cfg(windows)]

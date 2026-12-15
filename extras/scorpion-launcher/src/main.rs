@@ -2,6 +2,8 @@
 //! fetches what the emulator needs and starts it. Source in extras/scorpion-launcher of the emulator repository (GPL-3.0-or-later).
 #![windows_subsystem = "windows"]
 
+mod install;
+mod mods;
 mod report;
 mod specs;
 mod uninstall;
@@ -36,10 +38,13 @@ static EMULATOR: &[u8] = include_bytes!("../emulator/victory.exe");
 static MOD_MENU: &[u8] = include_bytes!("../emulator/scorpion-menu.dll");
 const MENU_DLL: &str = "scorpion-menu.dll";
 /// What this version brings, shown under "What's new" (open the first time it starts).
-const NEWS: [&str; 3] = [
-    "Fixed: car headlights, tail lights, light bars and their glare no longer turn neon green at night. Also fixed: copies the graphics card refuses no longer end the game, and a crash closes the game at once instead of freezing the PC.",
-    "Fixes from other projects: a race in the game that could hang or crash it, and NVIDIA shader fixes for black or flashing objects. Test sessions of over two hours in the city closed normally.",
-    "New shaders: press Preload, then PLAY once (about 30 minutes) for smooth play after.",
+const NEWS: [&str; 6] = [
+    "New Mods and Scripts sections: the community's mods and script hooks as PortWatch lists them, each with its authors, its PortWatch page and its GitHub. Thank you, PortWatch, and every author.",
+    "One-click Install on every mod and script: its latest release is downloaded from GitHub, checked, and put where the emulator loads it. What its author says it needs (VISE, for example) is installed first, in the version asked for, and anything that can't be installed from here is shown before you agree. Remove takes it out again.",
+    "Mods load as on LarpCity and vodka: put a mod's .dll or .asi files in the mods folder (Open mods folder). ViceHook and its Lua scripts, VISE and its Luau scripts, and Script Hook VI work too.",
+    "Mods you installed for larp, VODKA or another VIctory build load here too, where they are: the launcher finds those emulators on your PC (Mods, Mods you installed for other emulators).",
+    "New setting, Game network: for multiplayer mods that use the game's own connection. Off by default, so the game stays offline.",
+    "The F4 menu has more options (teleport to the waypoint, and more player, vehicle and world options), and F6 shows your achievements, kept on your own PC.",
 ];
 
 /// Puts the carried emulator where it runs from (again if it changed). Returns its path.
@@ -90,10 +95,83 @@ struct Choice {
     fps: u32,
     hair: bool,
     mod_menu: bool,
+    /// The game's own network open (`VICTORY_NET=1`), for multiplayer mods that use it.
+    net: bool,
     display: String,
 }
 
-const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
+/// How the Mods section orders PortWatch's list.
+#[derive(Clone, Copy, PartialEq)]
+enum ModSort {
+    Popular,
+    Trending,
+    Newest,
+}
+
+impl ModSort {
+    const ALL: [ModSort; 3] = [ModSort::Popular, ModSort::Trending, ModSort::Newest];
+    fn name(self) -> &'static str {
+        match self {
+            ModSort::Popular => "Most stars",
+            ModSort::Trending => "Trending",
+            ModSort::Newest => "Newest",
+        }
+    }
+}
+
+/// A mod's Install, between its click and its end.
+enum Inst {
+    /// Asking GitHub for its latest release.
+    Checking,
+    /// Waiting for the player's OK to this plan.
+    Ready(install::Plan),
+    /// Downloading and installing.
+    Working,
+}
+
+/// Mods shown at a time in the Mods section ("Show more" adds as many).
+const MODS_PAGE: usize = 12;
+
+/// One list's filters: the Mods section's (every category but script hooks)
+/// or the Scripts section's (script hooks).
+struct ListView {
+    category: Option<&'static str>,
+    query: String,
+    sort: ModSort,
+    shown: usize,
+}
+
+impl ListView {
+    fn new() -> Self {
+        ListView { category: None, query: String::new(), sort: ModSort::Popular, shown: MODS_PAGE }
+    }
+}
+
+/// A colour per PortWatch category, for its tag.
+fn category_color(id: &str) -> Color32 {
+    match id {
+        "launchers" => Color32::from_rgb(90, 150, 230),
+        "menus" => Color32::from_rgb(170, 120, 230),
+        "multiplayer" => Color32::from_rgb(60, 190, 160),
+        "hooks" => Color32::from_rgb(230, 170, 70),
+        "graphics" => Color32::from_rgb(230, 110, 160),
+        "fixes" => Color32::from_rgb(120, 200, 90),
+        "fun" => Color32::from_rgb(240, 120, 80),
+        _ => Color32::from_rgb(150, 150, 160),
+    }
+}
+
+/// `text` cut to about `max` characters at a word, with an ellipsis.
+fn short(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max).collect();
+    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(a, _)| a);
+    format!("{}\u{2026}", cut.trim_end_matches([',', '.', ';', ':', ' ']))
+}
+
+const DLSS_MODES: [&str; 6] =["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const FPS_CAPS: [u32; 4] = [30, 60, 120, 1000];
@@ -199,7 +277,7 @@ fn recommend(s: &Specs) -> (Choice, Vec<(Level, String)>) {
     let res = if !series_s && s.disp_h >= 2160 { "4k" } else { "1440" };
     let hair = vram >= 12 && matches!(kind, GpuKind::NvidiaRtx(g) if g >= 40);
     let display = if s.disp_w > 0 { format!("{}x{}", s.disp_w, s.disp_h) } else { "1920x1080".into() };
-    (Choice { series_s, res, dlss, framegen, fg_type, fps: 1000, hair, mod_menu: true, display }, notes)
+    (Choice { series_s, res, dlss, framegen, fg_type, fps: 1000, hair, mod_menu: true, net: false, display }, notes)
 }
 
 /// The emulator's settings folder (`VICTORY_HOME`, else %LOCALAPPDATA%\victory).
@@ -249,7 +327,7 @@ fn write_menu(c: &Choice) -> std::io::Result<()> {
 }
 
 /// The start's command line after `victory.exe`.
-fn play_args(game: &Path, c: &Choice, preload: bool) -> Vec<String> {
+fn play_args(game: &Path, c: &Choice, preload: bool, bridge: &[PathBuf]) -> Vec<String> {
     let mut a = vec!["play".to_string(), game.to_string_lossy().into_owned()];
     if c.series_s {
         a.push("--series-s".into());
@@ -270,6 +348,14 @@ fn play_args(game: &Path, c: &Choice, preload: bool) -> Vec<String> {
     ];
     if c.hair {
         sets.push("VICTORY_THIN=0".into());
+    }
+    if c.net {
+        sets.push("VICTORY_NET=1".into());
+    }
+    // Other emulators whose mods load in ours, where they are.
+    let from: Vec<String> = bridge.iter().filter(|p| p.is_file()).map(|p| p.display().to_string()).collect();
+    if !from.is_empty() {
+        sets.push(format!("VICTORY_MODS_FROM={}", from.join(";")));
     }
     let dll = launcher_file().with_file_name("emulator").join(MENU_DLL);
     if !c.mod_menu {
@@ -304,19 +390,44 @@ fn load_paths() -> (Option<PathBuf>, Option<PathBuf>) {
     (get("game"), get("emulator"))
 }
 
-fn save_paths(game: &Option<PathBuf>, emu: &Option<PathBuf>) {
+/// Rewrites launcher.txt's `keys` with `lines`, keeping its other lines.
+fn save_keys(keys: &[&str], lines: Vec<String>) {
     let f = launcher_file();
     if let Some(d) = f.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let mut t = String::new();
-    if let Some(g) = game {
-        t += &format!("game={}\r\n", g.display());
-    }
-    if let Some(e) = emu {
-        t += &format!("emulator={}\r\n", e.display());
+    let old = std::fs::read_to_string(&f).unwrap_or_default();
+    let mut t: String = old
+        .lines()
+        .filter(|l| !l.split_once('=').is_some_and(|(k, _)| keys.contains(&k)))
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| format!("{l}\r\n"))
+        .collect();
+    for l in lines {
+        t += &format!("{l}\r\n");
     }
     let _ = std::fs::write(f, t);
+}
+
+fn save_paths(game: &Option<PathBuf>, emu: &Option<PathBuf>) {
+    let mut lines = Vec::new();
+    if let Some(g) = game {
+        lines.push(format!("game={}", g.display()));
+    }
+    if let Some(e) = emu {
+        lines.push(format!("emulator={}", e.display()));
+    }
+    save_keys(&["game", "emulator"], lines);
+}
+
+/// launcher.txt's paths under `key` (one line each).
+fn load_list(key: &str) -> Vec<PathBuf> {
+    let text = std::fs::read_to_string(launcher_file()).unwrap_or_default();
+    text.lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| *k == key).map(|(_, v)| PathBuf::from(v.trim())).collect()
+}
+
+fn save_list(key: &str, list: &[PathBuf]) {
+    save_keys(&[key], list.iter().map(|p| format!("{key}={}", p.display())).collect());
 }
 
 fn here() -> PathBuf {
@@ -335,6 +446,14 @@ enum Msg {
     /// Its setup is downloaded and its SHA-256 checked.
     UpdateReady(PathBuf),
     UpdateFailed(String),
+    /// PortWatch's mod list, or why it could not be fetched.
+    Mods(Result<Vec<mods::Mod>, String>),
+    /// Other emulators found on this PC.
+    Others(Vec<mods::Other>),
+    /// What Install would do for a mod, or why it can't.
+    Plan(String, Result<install::Plan, String>),
+    /// A mod installed (or removed), or why not.
+    Installed(String, Result<String, String>),
 }
 
 /// Looks for the game on every fixed drive, a few folders deep (folder names only).
@@ -546,6 +665,25 @@ struct App {
     updating: bool,
     /// The first start of this version: What's new opens.
     news_open: bool,
+    /// The Mods section: PortWatch's list (fetched when the section first opens), its filters.
+    mods: Vec<mods::Mod>,
+    mods_started: bool,
+    mods_loading: bool,
+    mods_note: Option<String>,
+    mods_view: ListView,
+    scripts_view: ListView,
+    /// Other emulators found on this PC, whose mods load in ours (`bridge`) unless turned off
+    /// (`bridge_off`); both saved in launcher.txt.
+    others: Vec<mods::Other>,
+    others_started: bool,
+    others_searching: bool,
+    bridge: Vec<PathBuf>,
+    bridge_off: Vec<PathBuf>,
+    /// Installs under way, by mod id, and the mods installed from here (id, release tag).
+    inst: std::collections::HashMap<String, Inst>,
+    /// Each mod's last Install or Remove result: worked, and what it says.
+    inst_note: std::collections::HashMap<String, (bool, String)>,
+    installed: std::collections::HashMap<String, String>,
     log: Vec<String>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -591,6 +729,20 @@ impl App {
             release_hidden: false,
             updating: false,
             news_open: first_start_of_version(),
+            mods: Vec::new(),
+            mods_started: false,
+            mods_loading: false,
+            mods_note: None,
+            mods_view: ListView::new(),
+            scripts_view: ListView::new(),
+            others: Vec::new(),
+            others_started: false,
+            others_searching: false,
+            bridge: load_list("bridge"),
+            bridge_off: load_list("bridge_off"),
+            inst: std::collections::HashMap::new(),
+            inst_note: std::collections::HashMap::new(),
+            installed: install::installed(),
             log: first,
             tx,
             rx,
@@ -675,7 +827,7 @@ impl App {
             return;
         }
         save_paths(&self.game, &self.emu);
-        let args = play_args(&game, &self.choice, preload);
+        let args = play_args(&game, &self.choice, preload, &self.bridge);
         let dir = game.parent().map(Path::to_path_buf).unwrap_or_default();
         match Command::new(&emu).args(&args).current_dir(&dir).creation_flags(NEW_CONSOLE).spawn() {
             Ok(c) => {
@@ -733,6 +885,67 @@ impl App {
                 Msg::UpdateFailed(e) => {
                     self.updating = false;
                     self.log.push(format!("Update not installed: {e}."));
+                }
+                Msg::Mods(Ok(list)) => {
+                    self.mods_loading = false;
+                    self.mods_note = None;
+                    self.log.push(format!("Mod list: {} mods from PortWatch.", list.len()));
+                    self.mods = list;
+                }
+                Msg::Mods(Err(e)) => {
+                    self.mods_loading = false;
+                    self.log.push(format!("Mod list not updated: {e}."));
+                    self.mods_note = Some(if self.mods.is_empty() {
+                        format!("Could not get the list from PortWatch: {e}.")
+                    } else {
+                        format!("Showing the list saved last time ({e}).")
+                    });
+                }
+                Msg::Others(list) => {
+                    self.others_searching = false;
+                    // One found for the first time, with mods or VISE, is used unless turned off.
+                    let mut added = false;
+                    for o in list.iter().filter(|o| o.mods > 0 || o.vise) {
+                        if !self.bridge.contains(&o.exe) && !self.bridge_off.contains(&o.exe) {
+                            self.log.push(format!(
+                                "Found {} at {} with {} mod(s){}: they load in ours too (untick it under Mods to stop).",
+                                o.kind,
+                                o.exe.display(),
+                                o.mods,
+                                if o.vise { " and VISE" } else { "" }
+                            ));
+                            self.bridge.push(o.exe.clone());
+                            added = true;
+                        }
+                    }
+                    if added {
+                        save_list("bridge", &self.bridge);
+                    }
+                    self.log.push(format!("Other emulators on this PC: {} found.", list.len()));
+                    self.others = list;
+                }
+                Msg::Plan(id, Ok(p)) => {
+                    self.inst.insert(id, Inst::Ready(p));
+                }
+                Msg::Plan(id, Err(e)) => {
+                    self.inst.remove(&id);
+                    self.log.push(format!("Install {id}: {e}."));
+                    self.inst_note.insert(id, (false, format!("Not installed: {e}.")));
+                }
+                Msg::Installed(id, r) => {
+                    self.inst.remove(&id);
+                    self.installed = install::installed();
+                    match r {
+                        Ok(done) => {
+                            self.log.push(format!("{id}: {done}."));
+                            let head = if self.installed.contains_key(&id) { "Installed" } else { "Done" };
+                            self.inst_note.insert(id, (true, format!("{head}: {done}.")));
+                        }
+                        Err(e) => {
+                            self.log.push(format!("{id}: not done: {e}."));
+                            self.inst_note.insert(id, (false, format!("Not done: {e}.")));
+                        }
+                    }
                 }
                 Msg::JobDone(j, ok) => {
                     self.log.push(format!("{j}: {}", if ok { "all done" } else { "something failed" }));
@@ -804,14 +1017,20 @@ impl App {
         ui.add_space(10.0);
         self.hero(ui);
         ui.add_space(12.0);
-        egui::CollapsingHeader::new(RichText::new(format!("What's new in {VERSION}")).size(16.0)).default_open(self.news_open).show(ui, |ui| {
-            for n in NEWS {
-                ui.label(format!("\u{2022} {n}"));
-            }
+        egui::CollapsingHeader::new(RichText::new(format!("What's new in {VERSION}")).size(22.0).strong()).default_open(self.news_open).show(ui, |ui| {
+            egui::Frame::group(ui.style()).fill(Level::Note.color().gamma_multiply(0.12)).inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for n in NEWS {
+                    ui.label(RichText::new(format!("\u{2022} {n}")).size(16.0));
+                    ui.add_space(6.0);
+                }
+            });
         });
         let need_game = self.game.is_none() && !self.searching;
         egui::CollapsingHeader::new(RichText::new("Game and emulator").size(16.0)).default_open(need_game).show(ui, |ui| self.sec_game(ui));
         egui::CollapsingHeader::new(RichText::new("Settings (already tuned for your PC)").size(16.0)).show(ui, |ui| self.sec_settings(ui));
+        egui::CollapsingHeader::new(RichText::new("Mods (list from PortWatch)").size(16.0)).show(ui, |ui| self.sec_mods(ui));
+        egui::CollapsingHeader::new(RichText::new("Scripts and script hooks (list from PortWatch)").size(16.0)).show(ui, |ui| self.sec_scripts(ui));
         egui::CollapsingHeader::new(RichText::new("Your PC").size(16.0)).show(ui, |ui| self.sec_pc(ui));
         egui::CollapsingHeader::new(RichText::new("Requirements").size(16.0)).show(ui, |ui| self.sec_req(ui));
         egui::CollapsingHeader::new(RichText::new("Links and more").size(16.0)).show(ui, |ui| self.sec_more(ui));
@@ -1200,6 +1419,13 @@ impl App {
             ui.checkbox(&mut c.hair, "hair and every head drawn (~18% fewer fps)");
             ui.label(tag(c.hair == r.hair));
             ui.end_row();
+
+            ui.label("Game network");
+            let text = if c.net { "on: the game itself reaches the internet (for multiplayer mods)" } else { "off: the game stays offline" };
+            ui.checkbox(&mut c.net, text)
+                .on_hover_text("VICTORY_NET=1. Only multiplayer mods that use the game's own connection need it; mods with their own connection work without it.");
+            ui.label(tag(c.net == r.net));
+            ui.end_row();
         });
         if c.dlss == "off" && c.framegen > 0 {
             ui.label(RichText::new("Frame generation needs DLSS on: it will stay off.").color(Level::Warn.color()));
@@ -1251,6 +1477,515 @@ impl App {
             }
         });
         ui.label(RichText::new("Known: up to ~2,000 skipped draws outdoors, a speckled shiny bed indoors in daylight, a white flash on the neck now and then. Fixes are in progress.").color(Level::Note.color()));
+    }
+
+    /// The mods folder the community's installers use for VIctory and its forks (ViceHook's,
+    /// Kerosene's): `%LOCALAPPDATA%\victory\mods`. It outlives launcher updates; the emulator also
+    /// reads `mods` beside victory.exe.
+    fn mods_folder(&self) -> Option<PathBuf> {
+        std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("victory").join("mods"))
+    }
+
+    /// The folder of the victory.exe in use: where VISE and proxy DLLs go.
+    fn emulator_folder(&self) -> Option<PathBuf> {
+        self.emu.as_ref().or(self.builtin.as_ref()).and_then(|e| e.parent()).map(Path::to_path_buf)
+    }
+
+    fn open_folder(&mut self, dir: Option<PathBuf>, what: &str) {
+        match dir {
+            Some(dir) => {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = Command::new("explorer").arg(&dir).spawn();
+                self.log.push(format!("{what}: {}", dir.display()));
+            }
+            None => self.log.push("Locate victory.exe first (Game and emulator).".into()),
+        }
+    }
+
+    /// The first time a list section opens: PortWatch's list (the saved copy, then a fresh one)
+    /// and the other emulators on this PC.
+    fn start_lists(&mut self) {
+        if !self.mods_started {
+            self.mods_started = true;
+            self.mods = mods::cached().unwrap_or_default();
+            self.fetch_mods();
+        }
+        if !self.others_started {
+            self.others_started = true;
+            self.find_others();
+        }
+    }
+
+    /// Fetches PortWatch's mod list in the background (`Msg::Mods`).
+    fn fetch_mods(&mut self) {
+        if self.mods_loading {
+            return;
+        }
+        self.mods_loading = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Mods(mods::fetch()));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Looks for other emulators on this PC in the background (`Msg::Others`), ours left out.
+    fn find_others(&mut self) {
+        if self.others_searching {
+            return;
+        }
+        self.others_searching = true;
+        let mut skip: Vec<PathBuf> = launcher_file().parent().map(Path::to_path_buf).into_iter().collect();
+        skip.extend(self.emulator_folder());
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Others(mods::find_others(specs::fixed_drives(), &skip)));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Where a list comes from, credited first.
+    fn credit(ui: &mut egui::Ui, what: &str) {
+        egui::Frame::group(ui.style()).fill(Level::Note.color().gamma_multiply(0.15)).inner_margin(10.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("{what} list from")).strong());
+                if ui.link(RichText::new("PortWatch").strong()).on_hover_text(mods::SOURCE).clicked() {
+                    open_link(mods::SOURCE);
+                }
+                ui.label("(portwatch-vi.xyz). Thank you to PortWatch, and to every author below.");
+            });
+            ui.label(
+                RichText::new("Each one is its authors' own work, with its own licence. Open its page to read how to install it, and only install what you trust.")
+                    .color(Color32::GRAY),
+            );
+        });
+    }
+
+    fn sec_mods(&mut self, ui: &mut egui::Ui) {
+        self.start_lists();
+        Self::credit(ui, "Mod");
+        ui.add_space(6.0);
+        let mut open_mods = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Mods load here as on LarpCity and vodka: put a mod's .dll or .asi files in the mods folder.");
+            open_mods = ui.button("\u{1F4C2} Open mods folder").clicked();
+        });
+        if open_mods {
+            self.open_folder(self.mods_folder(), "Mods folder");
+        }
+        ui.label(
+            RichText::new("Files that replace the game's own go in mods\\game. A multiplayer mod may ask for Game network (Settings). Script hooks and their scripts: the next section.")
+                .color(Color32::GRAY),
+        );
+        ui.add_space(6.0);
+        self.others_box(ui);
+        ui.add_space(6.0);
+        self.mod_list(ui, false);
+    }
+
+    /// Other emulators on this PC: their mods load in ours where they are, each one on or off.
+    fn others_box(&mut self, ui: &mut egui::Ui) {
+        // Those found with something to load, then saved ones this search has not reached.
+        let mut rows: Vec<mods::Other> = self.others.iter().filter(|o| o.mods > 0 || o.vise).cloned().collect();
+        for p in &self.bridge {
+            if !rows.iter().any(|o| &o.exe == p)
+                && p.is_file()
+                && let Some(o) = mods::describe(p)
+            {
+                rows.push(o);
+            }
+        }
+        let quiet = self.others.iter().filter(|o| o.mods == 0 && !o.vise).count();
+        let (mut look, mut toggles, mut open) = (false, Vec::new(), None);
+        egui::Frame::group(ui.style()).inner_margin(10.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Mods you installed for other emulators").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    look = ui.add_enabled(!self.others_searching, egui::Button::new("\u{27F3} Look again")).clicked();
+                    if self.others_searching {
+                        ui.spinner();
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "larp, VODKA and other VIctory builds on this PC: their mods load in ours where they are, nothing copied, and VISE beside one of them too. A mod of the same name in our own mods folder wins; a mod made for one emulator only may not run here.",
+                )
+                .color(Color32::GRAY),
+            );
+            if rows.is_empty() {
+                let text = if self.others_searching {
+                    "Looking for larp, VODKA and other VIctory builds on your drives..."
+                } else if self.others.is_empty() {
+                    "None found on this PC."
+                } else {
+                    "Found, but with no mods in them yet."
+                };
+                ui.label(RichText::new(text).color(Color32::GRAY));
+            }
+            for o in &rows {
+                ui.horizontal(|ui| {
+                    let mut on = self.bridge.contains(&o.exe);
+                    if ui.checkbox(&mut on, RichText::new(o.kind).strong()).on_hover_text("Load its mods in ours").changed() {
+                        toggles.push((o.exe.clone(), on));
+                    }
+                    ui.label(RichText::new(o.exe.display().to_string()).monospace().size(12.0));
+                    let mut facts = vec![format!("{} mod(s)", o.mods)];
+                    if o.vise {
+                        facts.push("VISE".into());
+                    }
+                    ui.label(RichText::new(facts.join("  \u{00B7}  ")).color(Color32::GRAY));
+                    if ui.small_button("\u{1F4C2}").on_hover_text("Open its folder").clicked() {
+                        open = o.exe.parent().map(Path::to_path_buf);
+                    }
+                });
+            }
+            if quiet > 0 && !rows.is_empty() {
+                ui.label(RichText::new(format!("{quiet} more found with no mods in them.")).size(12.0).color(Color32::GRAY));
+            }
+        });
+        if look {
+            self.find_others();
+        }
+        if !toggles.is_empty() {
+            for (exe, on) in toggles {
+                self.bridge.retain(|p| p != &exe);
+                self.bridge_off.retain(|p| p != &exe);
+                self.log.push(format!("{} {}: its mods {} in ours.", if on { "Using" } else { "Not using" }, exe.display(), if on { "load" } else { "no longer load" }));
+                if on {
+                    self.bridge.push(exe);
+                } else {
+                    self.bridge_off.push(exe);
+                }
+            }
+            save_list("bridge", &self.bridge);
+            save_list("bridge_off", &self.bridge_off);
+        }
+        if open.is_some() {
+            self.open_folder(open, "Folder");
+        }
+    }
+
+    fn sec_scripts(&mut self, ui: &mut egui::Ui) {
+        self.start_lists();
+        Self::credit(ui, "Script hook");
+        ui.add_space(6.0);
+        let (mut open_mods, mut open_emu) = (false, false);
+        egui::Grid::new("script_hooks").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label(RichText::new("ViceHook").strong());
+            ui.vertical(|ui| {
+                ui.label("ViceHook.dll and its .asi scripts go in the mods folder, its Lua scripts in mods\\scripts\\<name>. Its install.bat finds that folder by itself.");
+                open_mods = ui.button("\u{1F4C2} Open mods folder").clicked();
+            });
+            ui.end_row();
+            ui.label(RichText::new("VISE").strong());
+            ui.vertical(|ui| {
+                ui.label("Its files go beside victory.exe: Luau scripts in its scripts folder, plugins in plugins. VISE already beside larp or VODKA loads from there when that emulator is ticked under Mods.");
+                open_emu = ui.button("\u{1F4C2} Open emulator folder").clicked();
+            });
+            ui.end_row();
+            ui.label(RichText::new("Others").strong());
+            ui.label("Audacity's mod loader, the modding SDK's runtime and other .dll or .asi script mods go in the mods folder too. Script Hook VI's shvi_core.dll loads when VICTORY_LOAD_DLLS names it.");
+            ui.end_row();
+        });
+        ui.label(RichText::new("ViceMenu opens with F4, as our mod menu does: if both open, turn ours off in Settings (Mod menu).").color(Level::Warn.color()));
+        if open_mods {
+            self.open_folder(self.mods_folder(), "Mods folder");
+        }
+        if open_emu {
+            self.open_folder(self.emulator_folder(), "Emulator folder");
+        }
+        ui.add_space(6.0);
+        self.mod_list(ui, true);
+    }
+
+    /// PortWatch's list with its filters: the script hooks (`scripts`), or every other category.
+    fn mod_list(&mut self, ui: &mut egui::Ui, scripts: bool) {
+        // Mods: every category but launchers and script hooks; Scripts: the script hooks.
+        let in_list = |m: &mods::Mod| if scripts { m.category == "hooks" } else { m.category != "hooks" && m.category != "launchers" };
+        let (mut refresh, mut open): (bool, Option<String>) = (false, None);
+        /// A card's Install buttons, done after the list is drawn.
+        enum Act {
+            Check(mods::Mod),
+            Go(String),
+            Cancel(String),
+            Remove(String),
+        }
+        let mut acts: Vec<Act> = Vec::new();
+        let running = self.running();
+        let view = if scripts { &mut self.scripts_view } else { &mut self.mods_view };
+        let (all_mods, loading) = (&self.mods, self.mods_loading);
+        let (inst, installed, notes) = (&self.inst, &self.installed, &self.inst_note);
+
+        // Filters.
+        if !scripts {
+            ui.horizontal_wrapped(|ui| {
+                let all = all_mods.iter().filter(|m| in_list(m)).count();
+                if ui.selectable_label(view.category.is_none(), format!("All {all}")).clicked() {
+                    view.category = None;
+                    view.shown = MODS_PAGE;
+                }
+                for (id, name) in mods::CATEGORIES {
+                    if id == "hooks" || id == "launchers" {
+                        continue;
+                    }
+                    let n = all_mods.iter().filter(|m| m.category == id || (id == "other" && !mods::CATEGORIES.iter().any(|(k, _)| *k == m.category))).count();
+                    if n == 0 {
+                        continue;
+                    }
+                    let on = view.category == Some(id);
+                    let text = RichText::new(format!("{name} {n}")).color(if on { Color32::WHITE } else { category_color(id) });
+                    if ui.selectable_label(on, text).clicked() {
+                        view.category = if on { None } else { Some(id) };
+                        view.shown = MODS_PAGE;
+                    }
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label("\u{1F50D}");
+            let search = ui.add(egui::TextEdit::singleline(&mut view.query).hint_text("Search name, author or text").desired_width(260.0));
+            if search.changed() {
+                view.shown = MODS_PAGE;
+            }
+            egui::ComboBox::from_id_salt(if scripts { "scripts_sort" } else { "mods_sort" }).selected_text(view.sort.name()).show_ui(ui, |ui| {
+                for s in ModSort::ALL {
+                    ui.selectable_value(&mut view.sort, s, s.name());
+                }
+            });
+            refresh = ui.add_enabled(!loading, egui::Button::new("\u{27F3} Refresh")).clicked();
+            if loading {
+                ui.spinner();
+                ui.label("Getting the list...");
+            }
+        });
+        if let Some(note) = &self.mods_note {
+            ui.label(RichText::new(note).color(Level::Warn.color()));
+        }
+        ui.add_space(4.0);
+
+        // The list.
+        let query = view.query.trim().to_lowercase();
+        let mut list: Vec<&mods::Mod> = all_mods
+            .iter()
+            .filter(|m| in_list(m))
+            .filter(|m| match view.category {
+                None => true,
+                Some("other") => m.category == "other" || !mods::CATEGORIES.iter().any(|(k, _)| *k == m.category),
+                Some(c) => m.category == c,
+            })
+            .filter(|m| query.is_empty() || [&m.name, &m.author, &m.description].iter().any(|t| t.to_lowercase().contains(&query)))
+            .collect();
+        match view.sort {
+            ModSort::Popular => list.sort_by(|a, b| b.stars.cmp(&a.stars).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))),
+            ModSort::Trending => list.sort_by(|a, b| b.trending.cmp(&a.trending).then(b.stars.cmp(&a.stars))),
+            ModSort::Newest => list.sort_by(|a, b| b.listed.cmp(&a.listed)),
+        }
+        if list.is_empty() && !loading {
+            let what = if scripts { "script hook" } else { "mod" };
+            ui.label(RichText::new(if all_mods.is_empty() { "No list yet: press Refresh.".to_string() } else { format!("No {what} matches.") }).color(Color32::GRAY));
+        }
+        for m in list.iter().take(view.shown) {
+            egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&m.name).size(17.0).strong());
+                    ui.label(RichText::new(format!("by {}", m.author)).color(Color32::GRAY));
+                    if let Some(tag) = installed.get(&m.id) {
+                        ui.label(RichText::new(format!("\u{2714} installed {tag}")).color(Level::Good.color()).strong());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let tag = format!(" {} ", mods::category_name(&m.category));
+                        ui.label(RichText::new(tag).background_color(category_color(&m.category)).color(Color32::BLACK).strong().size(12.0));
+                        if m.stars > 0 {
+                            ui.label(RichText::new(format!("\u{2605} {}", m.stars)).color(Color32::from_rgb(240, 200, 80)));
+                        }
+                    });
+                });
+                if !m.description.is_empty() {
+                    ui.label(short(&m.description, 240));
+                }
+                let mut facts: Vec<String> = Vec::new();
+                for (port, yes, asked) in m.works.iter().take(3) {
+                    facts.push(format!("worked on {port} for {yes} of {asked}"));
+                }
+                if !m.release.is_empty() {
+                    facts.push(format!("release {}", m.release));
+                }
+                if !m.licence.is_empty() {
+                    facts.push(m.licence.clone());
+                }
+                if !m.language.is_empty() {
+                    facts.push(m.language.clone());
+                }
+                if !facts.is_empty() {
+                    ui.label(RichText::new(facts.join("  \u{00B7}  ")).size(12.0).color(Color32::GRAY));
+                }
+                ui.horizontal(|ui| {
+                    let github = install::repo_of(&m.repo_url).is_some();
+                    match inst.get(&m.id) {
+                        Some(Inst::Checking) => {
+                            ui.spinner();
+                            ui.label("Looking at its latest release...");
+                        }
+                        Some(Inst::Working) => {
+                            ui.spinner();
+                            ui.label("Working...");
+                        }
+                        Some(Inst::Ready(_)) => {}
+                        None => {
+                            let have = installed.contains_key(&m.id);
+                            let label = if have { "\u{27F3} Update" } else { "\u{2B07} Install" };
+                            let hover = if running {
+                                "Close the game first: its mods are in use."
+                            } else if !github {
+                                "Only mods published on GitHub install from here: open its page."
+                            } else {
+                                "Downloads its latest release from GitHub, checks it, and puts its files where the emulator loads them."
+                            };
+                            let b = egui::Button::new(RichText::new(label).strong()).fill(Level::Good.color().gamma_multiply(0.35));
+                            if ui.add_enabled(github && !running, b).on_hover_text(hover).on_disabled_hover_text(hover).clicked() {
+                                acts.push(Act::Check(mods::Mod::clone(m)));
+                            }
+                            if have && ui.add_enabled(!running, egui::Button::new("Remove")).on_hover_text("Takes its files out and puts back any it replaced").clicked() {
+                                acts.push(Act::Remove(m.id.clone()));
+                            }
+                        }
+                    }
+                    let pw = m.portwatch_url();
+                    if ui.button("PortWatch page").on_hover_text(&pw).clicked() {
+                        open = Some(pw);
+                    }
+                    let source = if m.repo_url.starts_with("https://github.com/") { "GitHub" } else { "Source" };
+                    if ui.button(source).on_hover_text(&m.repo_url).clicked() {
+                        open = Some(m.repo_url.clone());
+                    }
+                    if ui.small_button("\u{1F4CB}").on_hover_text("Copy the source link").clicked() {
+                        ui.ctx().copy_text(m.repo_url.clone());
+                    }
+                });
+                if inst.get(&m.id).is_none()
+                    && let Some((ok, note)) = notes.get(&m.id)
+                {
+                    let color = if *ok { Level::Good.color() } else { Level::Bad.color() };
+                    ui.label(RichText::new(note).color(color).strong());
+                }
+                if let Some(Inst::Ready(p)) = inst.get(&m.id) {
+                    egui::Frame::group(ui.style()).fill(Level::Note.color().gamma_multiply(0.15)).inner_margin(8.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let what = if p.is_program() {
+                            format!("Download and start {} {}: {}. It is a program or setup of its own, and installs itself.", m.name, p.tag, p.summary())
+                        } else {
+                            format!("Download and install {} {}: {}, from GitHub, checked by its SHA-256.", m.name, p.tag, p.summary())
+                        };
+                        ui.label(what);
+                        if !p.before.is_empty() {
+                            ui.label(RichText::new("It needs these first, so they are installed before it:").strong());
+                            for (line, _) in &p.before {
+                                ui.label(format!("\u{2022} {line}"));
+                            }
+                        }
+                        for (ok, note) in &p.notes {
+                            let (mark, color) = if *ok { ("\u{2714}", Level::Good.color()) } else { ("\u{26A0}", Level::Warn.color()) };
+                            ui.label(RichText::new(format!("{mark} {note}")).color(color));
+                        }
+                        ui.horizontal(|ui| {
+                            let go = if p.is_program() {
+                                "Yes, download and start"
+                            } else if p.before.is_empty() {
+                                "Yes, install"
+                            } else {
+                                "Yes, install them all"
+                            };
+                            if ui.button(RichText::new(go).strong()).clicked() {
+                                acts.push(Act::Go(m.id.clone()));
+                            }
+                            if ui.button("Cancel").clicked() {
+                                acts.push(Act::Cancel(m.id.clone()));
+                            }
+                        });
+                    });
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if list.len() > view.shown {
+            let left = list.len() - view.shown;
+            if ui.button(format!("Show more ({left} more)")).clicked() {
+                view.shown += MODS_PAGE;
+            }
+        }
+        if refresh {
+            self.fetch_mods();
+        }
+        if let Some(url) = open {
+            open_link(&url);
+            self.log.push(format!("Opened {url} in your browser."));
+        }
+        for a in acts {
+            let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+            match a {
+                Act::Check(m) => {
+                    self.inst.insert(m.id.clone(), Inst::Checking);
+                    // What it needs is looked up in the whole list, and against what is beside victory.exe.
+                    let (catalogue, emu) = (self.mods.clone(), self.emulator_folder());
+                    std::thread::spawn(move || {
+                        let plan = install::plan_all(&m, &catalogue, emu.as_deref());
+                        let _ = tx.send(Msg::Plan(m.id, plan));
+                        ctx.request_repaint();
+                    });
+                }
+                Act::Go(id) => {
+                    let Some(Inst::Ready(mut plan)) = self.inst.remove(&id) else { continue };
+                    let (Some(mods), Some(emu)) = (self.mods_folder(), self.emulator_folder()) else {
+                        self.log.push("Locate victory.exe first (Game and emulator).".into());
+                        continue;
+                    };
+                    let first = std::mem::take(&mut plan.before);
+                    for (_, p) in &first {
+                        self.log.push(format!("{}: downloading {} (needed by {id})...", p.id, p.summary()));
+                        self.inst.insert(p.id.clone(), Inst::Working);
+                    }
+                    self.log.push(format!("{id}: downloading {}...", plan.summary()));
+                    self.inst.insert(id.clone(), Inst::Working);
+                    std::thread::spawn(move || {
+                        // What it needs first, in order; it is not installed if one of them fails.
+                        let mut failed = None;
+                        for (_, p) in &first {
+                            if failed.is_some() {
+                                let _ = tx.send(Msg::Installed(p.id.clone(), Err(format!("not installed: {} failed first", failed.as_ref().unwrap_or(&String::new())))));
+                                continue;
+                            }
+                            let r = install::install(p, &mods, &emu);
+                            if r.is_err() {
+                                failed = Some(p.id.clone());
+                            }
+                            let _ = tx.send(Msg::Installed(p.id.clone(), r));
+                            ctx.request_repaint();
+                        }
+                        let r = match &failed {
+                            Some(need) => Err(format!("{need}, which it needs, could not be installed, so it was not installed either")),
+                            None => install::install(&plan, &mods, &emu),
+                        };
+                        let _ = tx.send(Msg::Installed(id, r));
+                        ctx.request_repaint();
+                    });
+                }
+                Act::Cancel(id) => {
+                    self.inst.remove(&id);
+                }
+                Act::Remove(id) => {
+                    self.inst.insert(id.clone(), Inst::Working);
+                    std::thread::spawn(move || {
+                        let r = install::remove(&id);
+                        let _ = tx.send(Msg::Installed(id, r));
+                        ctx.request_repaint();
+                    });
+                }
+            }
+        }
     }
 
     fn sec_log(&mut self, ui: &mut egui::Ui) {

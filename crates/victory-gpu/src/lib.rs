@@ -204,9 +204,24 @@ pub mod native_asks {
         }
     }
 }
-/// Whether a menu of ours has the keyboard and mouse (F1's, the F4 list, or the mod menu DLL).
+/// Scorpion EMU: mods that say when they have the keyboard and mouse (VIctory-MA's
+/// `VictoryModInputCapture` export, `victory_hle::mods`): non-zero while a mod's own menu is open.
+static MOD_INPUT_CAPTURES: std::sync::RwLock<Vec<extern "C" fn() -> u32>> = std::sync::RwLock::new(Vec::new());
+static ANY_MOD_INPUT_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Adds a mod's `VictoryModInputCapture`, asked from then on by [`input_taken`].
+pub fn add_mod_input_capture(capture: extern "C" fn() -> u32) {
+    MOD_INPUT_CAPTURES.write().unwrap_or_else(|e| e.into_inner()).push(capture);
+    ANY_MOD_INPUT_CAPTURE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a menu of ours has the keyboard and mouse (F1's, the F4 list, or the mod menu DLL),
+/// or a mod's own menu does.
 pub fn input_taken() -> bool {
-    SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || MOD_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+    SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+        || MOD_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+        || (ANY_MOD_INPUT_CAPTURE.load(std::sync::atomic::Ordering::Relaxed)
+            && MOD_INPUT_CAPTURES.read().unwrap_or_else(|e| e.into_inner()).iter().any(|capture| capture() != 0))
 }
 /// The shader translator's fingerprint (BLAKE3 of its sources, `build.rs`): the translations,
 /// and so the pipelines made from them, last as long as it does.

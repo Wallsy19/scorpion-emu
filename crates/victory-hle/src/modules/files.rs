@@ -196,6 +196,11 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
+    if letter == u16::from(b'G')
+        && let Some(out) = replaced::find(tail)
+    {
+        return Some(out);
+    }
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
@@ -235,6 +240,116 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     }));
     out.push(0);
     Some(out)
+}
+
+/// Scorpion EMU: game files replaced by mods. A file in a mods folder's `game`
+/// folder (`crate::mods::own_folders`: ours, not other emulators') at the path a file of the title's package
+/// has (`mods\game\x64\audio\foo.rpf` for `G:\x64\audio\foo.rpf`) is opened in
+/// its place; an earlier mods folder wins. The folders are read once, at the
+/// first package path; without such files nothing changes, and
+/// `VICTORY_NO_MODS=1` turns it off.
+mod replaced {
+    use std::collections::HashMap;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
+
+    type Table = HashMap<String, Vec<u16>>;
+
+    fn table() -> &'static Table {
+        static TABLE: OnceLock<Table> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            let mut t = Table::new();
+            if crate::mods::off() {
+                return t;
+            }
+            for dir in crate::mods::own_folders() {
+                let root = dir.join("game");
+                gather(&root, &root, &mut t);
+            }
+            if !t.is_empty() {
+                tracing::info!(files = t.len(), "mods: game files replaced from mods\\game");
+            }
+            t
+        })
+    }
+
+    /// Every file under `dir` by its path below `root`, lower-cased with `\`
+    /// separators, to its absolute host path; a key already there is kept.
+    pub(super) fn gather(root: &Path, dir: &Path, t: &mut Table) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let path = e.path();
+            match e.file_type() {
+                Ok(kind) if kind.is_dir() => gather(root, &path, t),
+                Ok(kind) if kind.is_file() => {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        let key = rel.to_string_lossy().replace('/', "\\").to_lowercase();
+                        t.entry(key).or_insert_with(|| std::path::absolute(&path).unwrap_or(path.clone()).as_os_str().encode_wide().collect());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The table key of a package path's tail (after `G:`): its parts
+    /// lower-cased and joined by `\`, `.` dropped, `..` stopping at the root.
+    pub(super) fn key(tail: &[u16]) -> String {
+        let text = String::from_utf16_lossy(tail);
+        let mut parts: Vec<&str> = Vec::new();
+        for part in text.split(['\\', '/']) {
+            match part {
+                "" | "." => {}
+                ".." => drop(parts.pop()),
+                _ => parts.push(part),
+            }
+        }
+        parts.join("\\").to_lowercase()
+    }
+
+    /// The file replacing the package's `tail`, as a NUL-terminated host path.
+    pub(super) fn find(tail: &[u16]) -> Option<Vec<u16>> {
+        find_in(table(), tail)
+    }
+
+    pub(super) fn find_in(t: &Table, tail: &[u16]) -> Option<Vec<u16>> {
+        if t.is_empty() {
+            return None;
+        }
+        let key = key(tail);
+        let host = t.get(&key)?;
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&key) {
+            tracing::info!(file = %key, by = %String::from_utf16_lossy(host), "mods: game file replaced");
+            seen.push(key);
+        }
+        let mut out = if host.len() >= super::LONG && !host.starts_with(&super::VERBATIM) {
+            [&super::VERBATIM[..], &host[..]].concat()
+        } else {
+            host.clone()
+        };
+        out.push(0);
+        Some(out)
+    }
+
+    #[test]
+    fn a_file_in_mods_game_replaces_the_packages_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game");
+        std::fs::create_dir_all(root.join("x64").join("Audio")).unwrap();
+        std::fs::write(root.join("x64").join("Audio").join("Radio.rpf"), b"m").unwrap();
+        let mut t = Table::new();
+        gather(&root, &root, &mut t);
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let found = find_in(&t, &w(r"\X64/audio\.\radio.RPF")).expect("replaced");
+        let found = String::from_utf16_lossy(&found[..found.len() - 1]);
+        assert!(found.ends_with(r"game\x64\Audio\Radio.rpf"), "{found}");
+        assert!(find_in(&t, &w(r"\x64\audio\other.rpf")).is_none());
+        assert!(find_in(&t, &w(r"\x64\audio")).is_none(), "folders are the package's");
+        assert_eq!(key(&w(r"\a\..\..\b\C.rpf")), r"b\c.rpf");
+    }
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else
