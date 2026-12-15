@@ -489,6 +489,9 @@ pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
         };
         preload.status()
     });
+    // What its warm processes kept, once in the game's library (the preload has it open
+    // until it ends).
+    crate::warm::drop_stored_parts();
     finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
 }
 

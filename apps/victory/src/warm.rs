@@ -23,7 +23,24 @@ const SLOW_MS: f64 = 1000.0;
 /// The library step ends when none of its threads has finished a pipeline for
 /// this long (more than [`LONGEST`], one pipeline's most), with this exit code.
 const STALL_SECS: u64 = 300;
+/// What the library step expects a pipeline with no time written down to take (ms): about the
+/// warm-up's median (438 ms on an RTX 2060).
+const QUICK_MS: f64 = 400.0;
 const STALLED: i32 = 3;
+/// The warm processes' own libraries (`known::keep_part`), in the pipelines folder, and the
+/// mark the last step leaves once the game's library holds what they had.
+const PARTS: &str = "warm-parts";
+const PARTS_STORED: &str = "stored";
+
+/// Removes the warm processes' parts once the last step stored them (it cannot itself: it
+/// has them open until it ends).
+pub fn drop_stored_parts() {
+    if let Ok(dir) = folder().map(|d| d.join(PARTS))
+        && dir.join(PARTS_STORED).is_file()
+    {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
@@ -140,6 +157,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let began = Instant::now();
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    drop_stored_parts();
+    // Each process's part: by this warm's start and a count, beside those of a warm that was
+    // stopped before its last step (still to be loaded from).
+    let parts = dir.join(PARTS);
+    let _ = std::fs::create_dir_all(&parts);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let next_part = AtomicUsize::new(0);
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     // The driver keeps what is made here by program path and card: made by
     // another copy of this program, or on the other card of a PC with two, a
@@ -231,7 +255,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                     while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let mut rest = chunk;
                         while !rest.is_empty() {
-                            let (made, ended) = child(rest, |n, ms, there| {
+                            let part = parts.join(format!("{stamp}-{}.bin", next_part.fetch_add(1, Ordering::Relaxed)));
+                            let (made, ended) = child(rest, &part, |n, ms, there| {
                                 if ms >= SLOW_MS {
                                     let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                                 }
@@ -450,6 +475,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
+    let in_parts = known::use_parts(&dir.join(PARTS));
     let keys = known::keys(&dir);
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
@@ -473,6 +499,10 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     println!("into the pipeline library: {} pipelines (loading and slow ones, the slowest first), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made, total) = (AtomicUsize::new(0), AtomicUsize::new(0), all.len());
+    // The bar goes by each pipeline's expected time, not by count: with the slowest first,
+    // a count makes the first minutes look like hours (2 h shown for a step of 25 min).
+    let weight = |n: usize| (ms(n).max(QUICK_MS)) as u64;
+    let (weight_all, weight_done) = (all.iter().map(|&n| weight(n)).sum::<u64>(), std::sync::atomic::AtomicU64::new(0));
     let finished = AtomicBool::new(false);
     std::thread::scope(|s| {
         // A step that stops moving is ended, not waited on: on 2026-12-15 one
@@ -499,13 +529,14 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                 }
             }
         });
-        known::make_shared(&dir, &all, threads, |_, came| {
+        known::make_shared(&dir, &all, threads, |which, came| {
             let Some((_, there)) = came else { return };
             made.fetch_add(usize::from(there), Ordering::Relaxed);
             let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+            let done = weight_done.fetch_add(weight(which), Ordering::Relaxed) + weight(which);
             if crate::progress::on() {
                 let detail = format!("{} of {} pipelines", crate::progress::thousands(n as u64), crate::progress::thousands(total as u64));
-                crate::progress::update(n as u64, total as u64, &detail);
+                crate::progress::update(done, weight_all, &detail);
             } else if n.is_multiple_of(500) {
                 println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
             }
@@ -513,11 +544,15 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         finished.store(true, Ordering::Relaxed);
     });
     known::keep_library();
+    if in_parts > 0 {
+        let _ = std::fs::write(dir.join(PARTS).join(PARTS_STORED), "");
+    }
     println!(
-        "{} of {} in the pipeline library in {:.0} s",
+        "{} of {} in the pipeline library in {:.0} s ({} loaded from what the warm-up kept, of {in_parts} it had)",
         made.load(Ordering::Relaxed),
         all.len(),
-        began.elapsed().as_secs_f64()
+        began.elapsed().as_secs_f64(),
+        known::from_parts()
     );
     Ok(())
 }
@@ -527,13 +562,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+fn child(these: &[usize], part: &Path, mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
         Command::new(exe)
             .args(["warm", "--these", &list.join(",")])
+            .env("VICTORY_WARM_PART", part)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -588,6 +624,9 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    if let Some(part) = std::env::var_os("VICTORY_WARM_PART") {
+        known::keep_part(part.into());
+    }
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
         let told = match came {
@@ -599,7 +638,9 @@ fn make(dir: &Path, these: &str) -> Result<()> {
             std::process::exit(1);
         }
     });
-    // Without what a run's end does (nothing to save, the host's threads).
+    // Without what a run's end does (nothing to save, the host's threads), but with its part:
+    // the last step loads these from it instead of making them again.
+    let _ = known::write_part();
     let _ = out.flush();
     std::process::exit(0)
 }

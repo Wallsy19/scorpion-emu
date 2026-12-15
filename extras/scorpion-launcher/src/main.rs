@@ -39,13 +39,11 @@ static EMULATOR: &[u8] = include_bytes!("../emulator/victory.exe");
 static MOD_MENU: &[u8] = include_bytes!("../emulator/scorpion-menu.dll");
 const MENU_DLL: &str = "scorpion-menu.dll";
 /// What this version brings, shown under "What's new" (open the first time it starts).
-const NEWS: [&str; 6] = [
-    "Fixed: the shader preload could stop moving in its last step and wait forever (the graphics driver stopped answering). It now notices after 5 minutes, keeps what it made and starts the game.",
-    "Fixed: mods loaded through VISE ran inside every preload process too and kept a CPU core busy each, slowing the preload down. They now load only when the game starts.",
-    "New preload screen: a progress bar with the step it is on, how far it is and the time left, over a picture: ours, or one of your own (Settings, Pick your own picture). Its window shows just the bar; the details go to its own log.",
-    "Report a problem saves the log as a .txt file to attach to the issue, instead of pasting log lines that did not fit.",
-    "One-click Install on every mod and script: what its author says it needs (VISE, for example) is installed first, in the version asked for.",
-    "Mods load as on LarpCity and vodka, and mods you installed for larp, VODKA or another VIctory build load here too.",
+const NEWS: [&str; 4] = [
+    "Faster preload: its last step loads the shaders the warm-up already built instead of building them all again (20 minutes and more on an RTX 2060, now a few).",
+    "The preload's time left is right from the start: it went by the first, slowest shaders and showed hours for a step of minutes.",
+    "No more console window: the emulator runs without one, and the launcher shows the preload. Stop ends a preload or the game; Settings, Show the emulator's console window brings it back for troubleshooting.",
+    "From 0.1.6: a preload that could stop moving in its last step, VISE mods slowing the preload down, the preload screen, and Report a problem saving the log as a .txt file.",
 ];
 
 /// Puts the carried emulator where it runs from (again if it changed). Returns its path.
@@ -693,6 +691,10 @@ struct App {
     picture: Option<PathBuf>,
     picture_tex: Option<egui::TextureHandle>,
     picture_note: Option<String>,
+    /// The emulator's console window shown (console=1 in launcher.txt; hidden by default),
+    /// and a stop the player asked for (not reported as a crash).
+    show_console: bool,
+    stopped_by_user: bool,
     log: Vec<String>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -758,6 +760,8 @@ impl App {
             picture: load_list("preload_picture").into_iter().next(),
             picture_tex: None,
             picture_note: None,
+            show_console: std::fs::read_to_string(launcher_file()).unwrap_or_default().lines().any(|l| l.trim() == "console=1"),
+            stopped_by_user: false,
             log: first,
             tx,
             rx,
@@ -844,7 +848,17 @@ impl App {
         save_paths(&self.game, &self.emu);
         let args = play_args(&game, &self.choice, preload, &self.bridge);
         let dir = game.parent().map(Path::to_path_buf).unwrap_or_default();
-        match Command::new(&emu).args(&args).current_dir(&dir).creation_flags(NEW_CONSOLE).spawn() {
+        // Hidden unless asked for: its log is in the logs folder, and the launcher shows the preload.
+        // With no window it has no one to answer its questions either, so its input is empty.
+        let mut start = Command::new(&emu);
+        start.args(&args).current_dir(&dir);
+        if self.show_console {
+            start.creation_flags(NEW_CONSOLE);
+        } else {
+            start.creation_flags(NO_WINDOW).stdin(std::process::Stdio::null());
+        }
+        self.stopped_by_user = false;
+        match start.spawn() {
             Ok(c) => {
                 self.child = Some(c);
                 self.crashed = None;
@@ -980,7 +994,9 @@ impl App {
         {
             let code = status.code().unwrap_or(0) as u32;
             self.child = None;
-            if code != 0 {
+            if std::mem::take(&mut self.stopped_by_user) {
+                self.log.push("Stopped. What it made is kept.".into());
+            } else if code != 0 {
                 self.crashed = Some(code);
                 self.log.push(format!("The emulator ended with code {code:#x}."));
             } else {
@@ -1177,6 +1193,14 @@ impl App {
                     ui.spinner();
                 }
                 ui.add_space(8.0);
+                if self.running()
+                    && ui
+                        .button("Stop")
+                        .on_hover_text("Ends the preload or the game at once. In the game, closing it from its own menu keeps the shaders it made that session.")
+                        .clicked()
+                {
+                    self.stop_child();
+                }
                 if ui.button("Report a problem").on_hover_text("Opens a GitHub issue with your PC and settings filled in, and saves the log as a .txt file to attach").clicked() {
                     self.send_report();
                 }
@@ -1278,6 +1302,14 @@ impl App {
             };
             self.preload_card(ui, &sample);
         });
+    }
+
+    /// Ends the emulator and what it started (the preload and its helpers): `taskkill /T`.
+    fn stop_child(&mut self) {
+        if let Some(c) = &self.child {
+            self.stopped_by_user = true;
+            let _ = Command::new("taskkill").args(["/PID", &c.id().to_string(), "/T", "/F"]).creation_flags(NO_WINDOW).status();
+        }
     }
 
     fn send_report(&mut self) {
@@ -1553,6 +1585,13 @@ impl App {
         ui.label(RichText::new("Saved into the emulator's F1 menu when you press Play; F1 in the game still changes them.").color(Color32::GRAY));
         ui.add_space(8.0);
         self.picture_row(ui);
+        if ui
+            .checkbox(&mut self.show_console, "Show the emulator's console window (for troubleshooting)")
+            .on_hover_text("Off: the emulator runs without a window of its own; its log is in the logs folder, and the preload shows here.")
+            .changed()
+        {
+            save_keys(&["console"], if self.show_console { vec!["console=1".into()] } else { Vec::new() });
+        }
     }
 
     fn sec_more(&mut self, ui: &mut egui::Ui) {

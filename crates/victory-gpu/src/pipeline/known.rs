@@ -530,6 +530,28 @@ pub fn keep_library() {
     super::library::save(true);
 }
 
+/// The preload's warm processes: what this one makes is kept in `file` too, written by
+/// [`write_part`] (`library::use_parts`).
+pub fn keep_part(file: PathBuf) {
+    super::library::keep_part(file);
+}
+
+/// Writes what this warm process made to the file [`keep_part`] named; its bytes.
+pub fn write_part() -> std::io::Result<u64> {
+    super::library::write_part()
+}
+
+/// The preload's last step: pipelines the warm processes kept in `dir` are loaded from
+/// there before they are made again. How many pipelines they hold.
+pub fn use_parts(dir: &Path) -> usize {
+    super::library::use_parts(dir)
+}
+
+/// Pipelines loaded from the warm processes' parts so far.
+pub fn from_parts() -> u64 {
+    super::library::FROM_PARTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether

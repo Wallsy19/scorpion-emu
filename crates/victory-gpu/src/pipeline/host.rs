@@ -2556,6 +2556,22 @@ mod tests {
             let loaded_pso: ID3D12PipelineState =
                 unsafe { lib_in.LoadGraphicsPipeline(PCWSTR(wide.as_ptr()), &desc) }.unwrap();
             assert!(!loaded_pso.as_raw().is_null());
+            // The preload's last step (`library::from_part`): a pipeline loaded from one
+            // library (a warm process's part) is stored in another and loads from that.
+            let lib_next = make_lib(&[]);
+            // SAFETY: a live pipeline loaded above.
+            unsafe { lib_next.StorePipeline(PCWSTR(wide.as_ptr()), &loaded_pso) }.unwrap();
+            // SAFETY: plain size query and serialization into matching buffer.
+            let again = unsafe {
+                let mut buf = vec![0u8; lib_next.GetSerializedSize()];
+                lib_next.Serialize(&mut buf).unwrap();
+                buf
+            };
+            let lib_again = make_lib(&again);
+            // SAFETY: live serialized library and matching shared root signature.
+            let pso_again: ID3D12PipelineState =
+                unsafe { lib_again.LoadGraphicsPipeline(PCWSTR(wide.as_ptr()), &desc) }.unwrap();
+            assert!(!pso_again.as_raw().is_null());
         }
 
         // Execute consecutive dispatches `cs1 -> cs2 -> cs1` AND consecutive draws

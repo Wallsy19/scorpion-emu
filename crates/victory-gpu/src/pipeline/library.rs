@@ -985,7 +985,7 @@ pub(crate) fn pipeline(
             let during_save = SAVING.load(Ordering::Relaxed);
             let _call = call("load", name);
             let loaded = if shard_count() > 1 {
-                load_sharded(library, PCWSTR(wide.as_ptr()), name, load)
+                load_sharded(library, PCWSTR(wide.as_ptr()), name, &load)
             } else {
                 load(&library.library, PCWSTR(wide.as_ptr()))
             };
@@ -1024,20 +1024,30 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
-    let pso = {
-        let Some(_permit) = crate::compilemem::begin(name) else {
-            return Err(crate::memguard::refusal());
+    // A warm process of this preload made it already: loaded from its part, not made again.
+    let pso = if let Some(pso) = from_part(name, PCWSTR(wide.as_ptr()), &load) {
+        FROM_PARTS.fetch_add(1, Ordering::Relaxed);
+        pso
+    } else {
+        // Compiled outside any lock: compiles take up to seconds.
+        let pso = {
+            let Some(_permit) = crate::compilemem::begin(name) else {
+                return Err(crate::memguard::refusal());
+            };
+            let _call = call("make", name);
+            create()?
         };
-        let _call = call("make", name);
-        create()?
+        MADE.fetch_add(1, Ordering::Relaxed);
+        MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::host::trail(|| {
+            let label = LABEL.with(|l| l.borrow().clone());
+            format!("pipeline library: made {label} in {:.1} ms ({})", began.elapsed().as_secs_f64() * 1e3, not_loaded(&refused))
+        });
+        pso
     };
-    MADE.fetch_add(1, Ordering::Relaxed);
-    MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    crate::host::trail(|| {
-        let label = LABEL.with(|l| l.borrow().clone());
-        format!("pipeline library: made {label} in {:.1} ms ({})", began.elapsed().as_secs_f64() * 1e3, not_loaded(&refused))
-    });
+    if PART_OUT.get().is_some() {
+        STORED_NAMES.lock().unwrap_or_else(|e| e.into_inner()).push(name.to_owned());
+    }
     note_live(&wide, &pso);
     let _all = one_call();
     match library.saving.try_read() {
@@ -1052,6 +1062,104 @@ pub(crate) fn pipeline(
         }
     }
     Ok(pso)
+}
+
+/// The preload's warm processes (step 2, `warm --these`) each make 40 pipelines in a library
+/// of their own, with no cache folder, that ended with them: the last step then made 9,119
+/// of them again to store them in the game's library, 20 minutes and more on an RTX 2060
+/// (2026-12-15), the driver's cache giving back only some. Each keeps its library now (a
+/// part, [`write_part`]), and the last step loads a pipeline from the part that holds it
+/// ([`use_parts`]) before making it again. The host cannot list a library's pipelines, so a
+/// part's names are written beside it.
+static PART_OUT: OnceLock<PathBuf> = OnceLock::new();
+static STORED_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Pipelines loaded from parts instead of made ([`from_part`]).
+pub(crate) static FROM_PARTS: AtomicU64 = AtomicU64::new(0);
+
+/// A warm process: what it makes is written to `file` when it ends ([`write_part`]).
+pub(crate) fn keep_part(file: PathBuf) {
+    let _ = PART_OUT.set(file);
+}
+
+/// Writes this warm process's library to its part, the names it holds beside it (`.txt`,
+/// written first: a part's `.bin` is only there with its names). Its bytes; 0 if it made none.
+pub(crate) fn write_part() -> std::io::Result<u64> {
+    let Some(file) = PART_OUT.get() else { return Ok(0) };
+    let names = std::mem::take(&mut *STORED_NAMES.lock().unwrap_or_else(|e| e.into_inner()));
+    let Some(library) = library().filter(|_| !names.is_empty()) else { return Ok(0) };
+    let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a plain query.
+    let size = unsafe { library.library.GetSerializedSize() };
+    let tmp = file.with_extension("tmp");
+    serialise(&library.library, &tmp, size)?;
+    std::fs::write(file.with_extension("txt"), names.join("\n"))?;
+    std::fs::rename(&tmp, file)?;
+    Ok(size as u64)
+}
+
+/// The parts the last step loads from: each part's file, opened at its first pipeline.
+struct Parts {
+    files: Vec<PathBuf>,
+    by_name: std::collections::HashMap<String, usize>,
+    open: Vec<OnceLock<Option<Part>>>,
+}
+
+struct Part {
+    library: ID3D12PipelineLibrary1,
+    /// The bytes it was made from: they must outlive it.
+    _blob: Blob,
+}
+// SAFETY: D3D12 objects are free-threaded; the blob is only read.
+unsafe impl Send for Part {}
+// SAFETY: as above.
+unsafe impl Sync for Part {}
+
+static PARTS: OnceLock<Parts> = OnceLock::new();
+
+/// The last step: the parts in `dir` ([`write_part`]) are loaded from. How many pipelines
+/// they name.
+pub(crate) fn use_parts(dir: &Path) -> usize {
+    let (mut files, mut by_name) = (Vec::new(), std::collections::HashMap::new());
+    for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+        if path.extension().is_none_or(|x| x != "bin") {
+            continue;
+        }
+        let Ok(names) = std::fs::read_to_string(path.with_extension("txt")) else { continue };
+        for name in names.lines().filter(|l| !l.is_empty()) {
+            by_name.entry(name.to_owned()).or_insert(files.len());
+        }
+        files.push(path);
+    }
+    let named = by_name.len();
+    let open = files.iter().map(|_| OnceLock::new()).collect();
+    let _ = PARTS.set(Parts { files, by_name, open });
+    named
+}
+
+/// The pipeline `name` from the part that holds it, by `load`.
+fn from_part(
+    name: &str,
+    wide: PCWSTR,
+    load: &impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+) -> Option<ID3D12PipelineState> {
+    let parts = PARTS.get()?;
+    let &n = parts.by_name.get(name)?;
+    let part = parts.open[n].get_or_init(|| open_part(&parts.files[n])).as_ref()?;
+    let _call = call("load from a part", name);
+    load(&part.library, wide).ok()
+}
+
+fn open_part(file: &Path) -> Option<Part> {
+    let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
+    let blob = Blob::read(file).ok()??;
+    match make(&device, blob.bytes()) {
+        Ok(library) => Some(Part { library, _blob: blob }),
+        Err(error) => {
+            // Another driver or card: its pipelines are made again.
+            tracing::info!(%error, part = %file.display(), "a warm process's pipelines could not be opened");
+            None
+        }
+    }
 }
 
 /// Why the library did not give a pipeline, for the trail. A load answers

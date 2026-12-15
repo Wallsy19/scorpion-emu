@@ -172,7 +172,7 @@ pub fn paint_own_art(painter: &egui::Painter, rect: Rect) {
 
 /// `image` stretched to cover `rect` (cropped, never squashed).
 pub fn paint_cover(painter: &egui::Painter, rect: Rect, texture: &egui::TextureHandle) {
-    let [w, h] = texture.size();
+    let [w, h] = texture.resolution();
     let (iw, ih) = (w as f32, h as f32);
     let scale = (rect.width() / iw).max(rect.height() / ih);
     let (sw, sh) = (rect.width() / (iw * scale), rect.height() / (ih * scale));
@@ -192,7 +192,7 @@ pub fn show_text(ui: &mut egui::Ui, p: &Progress) {
     ui.label(RichText::new(format!("{}  ·  {left}", p.detail)).size(15.0).color(Color32::WHITE));
     ui.add_space(6.0);
     ui.label(
-        RichText::new("The game starts by itself when this is done. Stopped (close its window), what is done is kept and the next preload goes on from there.")
+        RichText::new("The game starts by itself when this is done. Stopped (Stop, below), what is done is kept and the next preload goes on from there.")
             .size(13.0)
             .color(Color32::from_gray(225)),
     );
