@@ -10,6 +10,23 @@ mod native_1440p;
 #[path = "heap_budget.rs"]
 mod heap_budget;
 
+/// `xinput1_4.dll`, as the program's import of it did at its start before it
+/// was delay-loaded (build.rs): from beside the program first, so a mod
+/// runtime there under that name (VISE) is loaded before the title is mapped,
+/// as it was, and only in a start of the game, not in a preload's helpers.
+#[cfg(windows)]
+pub(crate) fn load_xinput() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let name: Vec<u16> = "xinput1_4.dll".encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated name; the module stays loaded, as an import's does.
+    if unsafe { LoadLibraryW(name.as_ptr()) }.is_null() {
+        println!("input          xinput1_4.dll did not load: {}", std::io::Error::last_os_error());
+    }
+}
+
 /// The image folder `images` with `suffix` added to its name, made if it is
 /// missing: an image patched further goes beside the others.
 fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
@@ -366,15 +383,18 @@ pub fn run(
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
+    // Room for a 1920x1080 scene on Series S (`heap_budget`, made below).
+    let series_s_1080p = asked.series_s && heap_budget::series_s_1080p();
     // No DLAA on Series S (`Mode::on_console`): the scene stays the title's own 1280x720,
     // also when frame generation alone would keep it at the picture's size.
-    if asked.fit_console() {
+    if !series_s_1080p && asked.fit_console() {
         println!("upscaling      no DLAA on Series S: its 1920x1080 scene stops the game at the start; the game's 1280x720 (quality) instead");
     }
     // A full-size scene fits only where it is no larger than the title's own:
-    // Series X with the 1440p output (below), not its 2160p one nor Series S.
+    // Series X with the 1440p output (below), not its 2160p one, nor Series S
+    // unless it has the room.
     let output_1440p = ["VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P"].iter().any(|v| std::env::var(v).as_deref() == Ok("1"));
-    let full_size_fits = matches!(console, Console::SeriesX) && output_1440p;
+    let full_size_fits = (matches!(console, Console::SeriesX) && output_1440p) || series_s_1080p;
     let mode = asked.mode.for_scene(full_size_fits);
     if mode != asked.mode {
         println!(
@@ -549,15 +569,20 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
-    // Room for a full-size scene on Series X (`heap_budget`): the title's
-    // render-target heap and its scene pool made bigger, each in a folder of
-    // its own beside the others.
-    let series_x = matches!(console, Console::SeriesX);
-    let images = match heap_budget::rt_heap_asked().filter(|_| series_x) {
-        Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, bytes) {
+    // Room for a full-size scene (`heap_budget`): the title's render-target
+    // heap and its scene pool made bigger, each in a folder of its own beside
+    // the others. On Series X when asked; on Series S with
+    // `VICTORY_SERIES_S_1080P=1`, which has sizes of its own unless they are set.
+    let series_s = matches!(console, Console::SeriesS);
+    let (stock_heap, stock_pool) = if series_s { (1277, 297) } else { (2199, 710) };
+    let rt_heap = heap_budget::rt_heap_asked(series_s)
+        .or(series_s_1080p.then_some(heap_budget::SERIES_S_1080P_RT_HEAP_MB << 20))
+        .filter(|_| !series_s || series_s_1080p);
+    let images = match rt_heap {
+        Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, bytes, series_s) {
             Ok(()) => {
-                println!("memory         render-target heap {} MB (stock 2199 MB)", bytes >> 20);
-                image_folder_with(&images, &format!("rtheap{}", bytes >> 20))?
+                println!("memory         render-target heap {} MB (stock {stock_heap} MB)", bytes >> 20);
+                image_folder_with(&images, &format!("{}rtheap{}", if series_s { "s-" } else { "" }, bytes >> 20))?
             }
             Err(e) => {
                 println!("memory         the render-target heap was not made bigger: {e:#}");
@@ -566,11 +591,15 @@ pub fn run(
         },
         None => images,
     };
-    let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
-        Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
+    let scene_pool = heap_budget::scene_pool_asked(series_s)
+        .or(series_s_1080p.then_some(heap_budget::SERIES_S_1080P_UNITS))
+        .filter(|_| !series_s || series_s_1080p);
+    let images = match scene_pool {
+        Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units, series_s) {
             Ok(array) => {
-                println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
-                image_folder_with(&images, &format!("scenepool{}", units / 16))?
+                let moved = array.map_or_else(|| ", the title's own array of units".to_owned(), |at| format!(", its array of units in a new section at +{at:#x}"));
+                println!("memory         scene pool {} MB (stock {stock_pool} MB){moved}", units / 16);
+                image_folder_with(&images, &format!("{}scenepool{}", if series_s { "s-" } else { "" }, units / 16))?
             }
             Err(e) => {
                 println!("memory         the scene pool was not made bigger: {e:#}");
@@ -583,6 +612,7 @@ pub fn run(
     // Mods load before the title is mapped, as the other ports' do
     // (`victory_hle::mods`).
     if execute {
+        load_xinput();
         victory_hle::mods::load();
     }
     let image = victory_loader::load(&prepared, &images)?;

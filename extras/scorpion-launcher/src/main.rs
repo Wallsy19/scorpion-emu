@@ -4,6 +4,7 @@
 
 mod install;
 mod mods;
+mod preload;
 mod report;
 mod specs;
 mod uninstall;
@@ -39,12 +40,12 @@ static MOD_MENU: &[u8] = include_bytes!("../emulator/scorpion-menu.dll");
 const MENU_DLL: &str = "scorpion-menu.dll";
 /// What this version brings, shown under "What's new" (open the first time it starts).
 const NEWS: [&str; 6] = [
-    "New Mods and Scripts sections: the community's mods and script hooks as PortWatch lists them, each with its authors, its PortWatch page and its GitHub. Thank you, PortWatch, and every author.",
-    "One-click Install on every mod and script: its latest release is downloaded from GitHub, checked, and put where the emulator loads it. What its author says it needs (VISE, for example) is installed first, in the version asked for, and anything that can't be installed from here is shown before you agree. Remove takes it out again.",
-    "Mods load as on LarpCity and vodka: put a mod's .dll or .asi files in the mods folder (Open mods folder). ViceHook and its Lua scripts, VISE and its Luau scripts, and Script Hook VI work too.",
-    "Mods you installed for larp, VODKA or another VIctory build load here too, where they are: the launcher finds those emulators on your PC (Mods, Mods you installed for other emulators).",
-    "New setting, Game network: for multiplayer mods that use the game's own connection. Off by default, so the game stays offline.",
-    "The F4 menu has more options (teleport to the waypoint, and more player, vehicle and world options), and F6 shows your achievements, kept on your own PC.",
+    "Fixed: the shader preload could stop moving in its last step and wait forever (the graphics driver stopped answering). It now notices after 5 minutes, keeps what it made and starts the game.",
+    "Fixed: mods loaded through VISE ran inside every preload process too and kept a CPU core busy each, slowing the preload down. They now load only when the game starts.",
+    "New preload screen: a progress bar with the step it is on, how far it is and the time left, over a picture: ours, or one of your own (Settings, Pick your own picture). Its window shows just the bar; the details go to its own log.",
+    "Report a problem saves the log as a .txt file to attach to the issue, instead of pasting log lines that did not fit.",
+    "One-click Install on every mod and script: what its author says it needs (VISE, for example) is installed first, in the version asked for.",
+    "Mods load as on LarpCity and vodka, and mods you installed for larp, VODKA or another VIctory build load here too.",
 ];
 
 /// Puts the carried emulator where it runs from (again if it changed). Returns its path.
@@ -684,6 +685,14 @@ struct App {
     /// Each mod's last Install or Remove result: worked, and what it says.
     inst_note: std::collections::HashMap<String, (bool, String)>,
     installed: std::collections::HashMap<String, String>,
+    /// The preload's progress while one runs (read twice a second), and the picture behind it:
+    /// one the player picked (preload_picture in launcher.txt), else ours, drawn.
+    preload: Option<preload::Progress>,
+    preload_read: std::time::Instant,
+    preload_focused: bool,
+    picture: Option<PathBuf>,
+    picture_tex: Option<egui::TextureHandle>,
+    picture_note: Option<String>,
     log: Vec<String>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -743,6 +752,12 @@ impl App {
             inst: std::collections::HashMap::new(),
             inst_note: std::collections::HashMap::new(),
             installed: install::installed(),
+            preload: None,
+            preload_read: std::time::Instant::now(),
+            preload_focused: false,
+            picture: load_list("preload_picture").into_iter().next(),
+            picture_tex: None,
+            picture_note: None,
             log: first,
             tx,
             rx,
@@ -973,7 +988,19 @@ impl App {
             }
         }
         if self.child.is_some() {
-            self.ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            if self.preload_read.elapsed() >= std::time::Duration::from_millis(450) {
+                self.preload_read = std::time::Instant::now();
+                self.preload = preload::Progress::read(&victory_home());
+                // In front of the preload's console window once, for its bar.
+                if self.preload.is_some() && !self.preload_focused {
+                    self.preload_focused = true;
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            }
+            let every = if self.preload.is_some() { 500 } else { 1000 };
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(every));
+        } else if self.preload.take().is_some() {
+            self.preload_focused = false;
         }
         if self.log.len() > 2000 {
             self.log.drain(..self.log.len() - 2000);
@@ -990,6 +1017,11 @@ impl eframe::App for App {
             if ui.add(coffee).on_hover_text(format!("Support Scorpion EMU on Ko-fi: {KOFI}")).clicked() {
                 open_link(KOFI);
                 self.log.push(format!("Opened {KOFI} in your browser. Thank you!"));
+            }
+            if let Some(p) = self.preload.clone() {
+                ui.add_space(6.0);
+                self.preload_card(ui, &p);
+                ui.add_space(6.0);
             }
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.body(ui));
         });
@@ -1145,7 +1177,7 @@ impl App {
                     ui.spinner();
                 }
                 ui.add_space(8.0);
-                if ui.button("Report a problem").on_hover_text("Filled out for you: PC, settings and the error log").clicked() {
+                if ui.button("Report a problem").on_hover_text("Opens a GitHub issue with your PC and settings filled in, and saves the log as a .txt file to attach").clicked() {
                     self.send_report();
                 }
             });
@@ -1160,6 +1192,91 @@ impl App {
             }
             ui.add_space(6.0);
             ui.label(RichText::new("New to this build? Press \"Preload, then PLAY\" once: smooth play after. In game: F1 settings, F4 mod menu.").color(Level::Note.color()));
+        });
+    }
+
+    /// The picture the player picked, made a texture the first time it is needed
+    /// (a picture Windows cannot open is said once, and ours is drawn instead).
+    fn picture_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        if self.picture_tex.is_none()
+            && self.picture_note.is_none()
+            && let Some(path) = self.picture.clone()
+        {
+            match preload::load_picture(&path, 1920) {
+                Ok(image) => self.picture_tex = Some(ctx.load_texture("preload-picture", image, egui::TextureOptions::LINEAR)),
+                Err(e) => {
+                    self.log.push(format!("The preload picture {} could not be shown: {e}.", path.display()));
+                    self.picture_note = Some(e);
+                }
+            }
+        }
+        self.picture_tex.clone()
+    }
+
+    /// The preload screen: the picture, and over it how far the preload is.
+    fn preload_card(&mut self, ui: &mut egui::Ui, p: &preload::Progress) {
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 300.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        match self.picture_texture(ui.ctx()) {
+            Some(tex) => preload::paint_cover(&painter, rect, &tex),
+            None => preload::paint_own_art(&painter, rect),
+        }
+        // A dark band behind the text, so it reads over any picture.
+        let band = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 190.0), rect.right_bottom());
+        painter.rect_filled(band, 0.0, Color32::from_black_alpha(170));
+        let inner = band.shrink2(egui::vec2(18.0, 12.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| preload::show_text(ui, p));
+    }
+
+    /// Settings: the picture behind the preload screen.
+    fn picture_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Preload screen picture:");
+            let now = match &self.picture {
+                Some(p) => p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()),
+                None => "ours (a sunset, drawn by the launcher)".to_owned(),
+            };
+            ui.label(RichText::new(now).strong());
+            if ui.button("Pick your own picture...").on_hover_text("Any picture on this PC: PNG, JPG, BMP (WebP, HEIF or AVIF where Windows can open them). It stays on your PC.").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Pictures", &["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp", "heic", "heif", "avif"])
+                    .pick_file()
+            {
+                self.picture = Some(path.clone());
+                self.picture_tex = None;
+                self.picture_note = None;
+                match self.picture_texture(ui.ctx()) {
+                    Some(_) => {
+                        save_list("preload_picture", std::slice::from_ref(&path));
+                        self.log.push(format!("Preload screen picture: {}.", path.display()));
+                    }
+                    None => self.picture = None,
+                }
+            }
+            if self.picture.is_some() && ui.button("Use ours").clicked() {
+                self.picture = None;
+                self.picture_tex = None;
+                self.picture_note = None;
+                save_list("preload_picture", &[]);
+            }
+        });
+        if let Some(note) = &self.picture_note {
+            ui.label(RichText::new(note).color(Level::Warn.color()));
+        }
+        // A look at it now, smaller.
+        egui::CollapsingHeader::new("Show the preload screen").show(ui, |ui| {
+            let sample = preload::Progress {
+                step: 2,
+                steps: 3,
+                title: "Building the pipelines".into(),
+                done: 2468,
+                total: 5000,
+                detail: "2,468 of 5,000 pipelines".into(),
+                elapsed: 600.0,
+                updated: 0,
+            };
+            self.preload_card(ui, &sample);
         });
     }
 
@@ -1434,7 +1551,8 @@ impl App {
             self.choice = self.rec.clone();
         }
         ui.label(RichText::new("Saved into the emulator's F1 menu when you press Play; F1 in the game still changes them.").color(Color32::GRAY));
-
+        ui.add_space(8.0);
+        self.picture_row(ui);
     }
 
     fn sec_more(&mut self, ui: &mut egui::Ui) {

@@ -20,6 +20,10 @@ const LONGEST: Duration = Duration::from_secs(180);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
+/// The library step ends when none of its threads has finished a pipeline for
+/// this long (more than [`LONGEST`], one pipeline's most), with this exit code.
+const STALL_SECS: u64 = 300;
+const STALLED: i32 = 3;
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
@@ -236,7 +240,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 state.0.push(ms);
                                 state.1 += usize::from(!there);
                                 let count = state.0.len();
-                                if count.is_multiple_of(1000) {
+                                if crate::progress::on() {
+                                    let detail = format!("{} of {} pipelines", crate::progress::thousands(count as u64), crate::progress::thousands(total as u64));
+                                    crate::progress::update(count as u64, total as u64, &detail);
+                                } else if count.is_multiple_of(1000) {
                                     println!("{count} of {}, {:.0} s", total, began.elapsed().as_secs_f64());
                                 }
                                 drop(state);
@@ -256,7 +263,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             match (ended, rest.split_first()) {
                                 (Some(why), Some((&n, after))) => {
                                     // The one it was at.
-                                    println!("pipeline {n} {}: {why}", keys[n]);
+                                    crate::progress::say(&format!("pipeline {n} {}: {why}", keys[n]));
                                     let _ = writeln!(lock(&bad_out), "{} fp={fingerprint} {why}", keys[n]);
                                     lock(&answered).insert(n);
                                     lock(&state).2 += 1;
@@ -274,17 +281,18 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         todo.retain(|n| !answered.contains(n));
         if todo.is_empty() {
             if round > 1 {
-                println!("every pipeline to make answered after {round} rounds");
+                crate::progress::say(&format!("every pipeline to make answered after {round} rounds"));
             }
             break;
         }
         if todo.len() == before || round == ROUNDS {
-            println!("{} pipelines were not made (their processes ended early); the next preload tries them again", todo.len());
+            crate::progress::say(&format!("{} pipelines were not made (their processes ended early); the next preload tries them again", todo.len()));
             break;
         }
-        println!("{} pipelines were not made (their processes ended early); making them again, round {} of {ROUNDS}", todo.len(), round + 1);
+        crate::progress::say(&format!("{} pipelines were not made (their processes ended early); making them again, round {} of {ROUNDS}", todo.len(), round + 1));
     }
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    crate::progress::before_text();
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
@@ -412,6 +420,20 @@ fn fill_library(
     Ok(())
 }
 
+/// `slow-pipelines.txt` ("key milliseconds" a line, written as `run` goes):
+/// each key's longest time.
+fn slow_times(text: &str) -> std::collections::HashMap<&str, f64> {
+    let mut slow = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let Some(key) = words.next() else { continue };
+        let ms = words.next().and_then(|m| m.parse::<f64>().ok()).filter(|m| m.is_finite()).unwrap_or(0.0);
+        let at = slow.entry(key).or_insert(ms);
+        *at = at.max(ms);
+    }
+    slow
+}
+
 fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
     let requested = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3);
     requested.max(1).min(pipelines)
@@ -435,33 +457,60 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     // driver or card was tried again there.
     let bad = bad_keys(&bad, &fingerprint().0);
     let early: HashSet<&str> = early.lines().collect();
-    let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
+    let slow = slow_times(&slow);
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (early.contains(key) || slow.contains(key))
+            !bad.contains(key) && (early.contains(key) || slow.contains_key(key))
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    // The slowest first: the threads share one queue, so the long ones start
+    // early and the quick ones fill in around them, instead of a thread or two
+    // ending alone on slow ones while the rest wait.
+    let ms = |n: usize| slow.get(keys[n].as_str()).copied().unwrap_or(0.0);
+    all.sort_by(|&a, &b| ms(b).total_cmp(&ms(a)).then_with(|| keys[a].cmp(&keys[b])));
     let threads = library_workers(jobs, all.len());
-    println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
+    println!("into the pipeline library: {} pipelines (loading and slow ones, the slowest first), {threads} threads", all.len());
     let began = Instant::now();
-    let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (count, made, total) = (AtomicUsize::new(0), AtomicUsize::new(0), all.len());
+    let finished = AtomicBool::new(false);
     std::thread::scope(|s| {
-        for t in 0..threads {
-            let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
-            let (count, made, total, dir) = (&count, &made, all.len(), &dir);
-            s.spawn(move || {
-                known::make(dir, &these, |_, came| {
-                    let Some((_, there)) = came else { return };
-                    made.fetch_add(usize::from(there), Ordering::Relaxed);
-                    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_multiple_of(500) {
-                        println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
-                    }
-                });
-            });
-        }
+        // A step that stops moving is ended, not waited on: on 2026-12-15 one
+        // thread spun in the NVIDIA driver's shader cache (NvMemMapStoragex.dll)
+        // while the seven others waited for it, at 1,217 of 9,119, for half an
+        // hour. Its threads cannot be called back from the driver, so the
+        // process ends; what the warm-up made is kept, and the start goes on.
+        s.spawn(|| {
+            let (mut seen, mut since) = (0, Instant::now());
+            while !finished.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let now = count.load(Ordering::Relaxed);
+                if now != seen {
+                    (seen, since) = (now, Instant::now());
+                } else if since.elapsed().as_secs() >= STALL_SECS {
+                    crate::progress::before_text();
+                    println!(
+                        "Nothing has been finished for {} minutes, at {now} of {total}: the graphics driver stopped answering. \
+                         This last step is skipped; everything before it is kept.",
+                        STALL_SECS / 60
+                    );
+                    let _ = std::io::stdout().flush();
+                    std::process::exit(STALLED);
+                }
+            }
+        });
+        known::make_shared(&dir, &all, threads, |_, came| {
+            let Some((_, there)) = came else { return };
+            made.fetch_add(usize::from(there), Ordering::Relaxed);
+            let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+            if crate::progress::on() {
+                let detail = format!("{} of {} pipelines", crate::progress::thousands(n as u64), crate::progress::thousands(total as u64));
+                crate::progress::update(n as u64, total as u64, &detail);
+            } else if n.is_multiple_of(500) {
+                println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
+            }
+        });
+        finished.store(true, Ordering::Relaxed);
     });
     known::keep_library();
     println!(
@@ -575,6 +624,16 @@ mod tests {
         // A fingerprint is compared without case; a word that is not one is a reason.
         assert!(bad_keys(&format!("{current} fp=1234567890ABCDEF x"), fp).contains(current.as_str()));
         assert!(bad_keys(&format!("{current} fp=nothex x"), other).contains(current.as_str()));
+    }
+
+    #[test]
+    fn slow_times_keep_each_keys_longest() {
+        let slow = slow_times("\naaaa 1179\nbbbb 1131\naaaa 2400\ncccc\ndddd x\n");
+        assert_eq!(slow.get("aaaa"), Some(&2400.0));
+        assert_eq!(slow.get("bbbb"), Some(&1131.0));
+        assert_eq!(slow.get("cccc"), Some(&0.0));
+        assert_eq!(slow.get("dddd"), Some(&0.0));
+        assert_eq!(slow.len(), 4);
     }
 
     #[test]

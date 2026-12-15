@@ -22,6 +22,11 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
+            // XInput is loaded on the game's first use, or by `run` before the
+            // title is mapped: a mod runtime beside the program as
+            // `xinput1_4.dll` (VISE) loaded in every helper of a preload too,
+            // and its thread kept a core busy there (2026-12-15).
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:xinput1_4.dll");
             println!("cargo:rustc-link-arg-bins=delayimp.lib");
         }
         _ => {

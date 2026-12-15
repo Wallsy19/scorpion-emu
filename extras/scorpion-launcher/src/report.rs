@@ -57,6 +57,21 @@ fn url_encode(s: &str) -> String {
     o
 }
 
+/// The issue's text: what happened (for the user to fill in), the PC and its
+/// settings, and where the log is (`file`, to attach), with how many errors and
+/// warnings it holds. No lines of the log itself.
+fn body(pc: &str, file: Option<&str>, errors: usize) -> String {
+    let log = match file {
+        Some(name) => format!(
+            "**Log:** attach **{name}**: drag it from the folder the launcher opened into this box \
+             (GitHub uploads it as a file). It holds {errors} error and warning lines, the last ones at the top. \
+             Your user and PC names are taken out."
+        ),
+        None => "**Log:** none yet (the game has not been started with the launcher).".to_owned(),
+    };
+    format!("**What happened** (crash, what drew wrong, where):\n\n\n**PC and settings**\n```\n{pc}```\n{log}\n")
+}
+
 /// Makes the report file and opens the issue page. Returns what to tell the user.
 pub fn make(home: &Path, pc_info: &str, repo: &str) -> Result<String, String> {
     let log = newest_log(home);
@@ -75,21 +90,25 @@ pub fn make(home: &Path, pc_info: &str, repo: &str) -> Result<String, String> {
     let dir = std::env::temp_dir().join("ScorpionReport");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let file = dir.join(format!("scorpion-report-{stamp}.txt"));
+    let name = format!("scorpion-log-{stamp}.txt");
+    let file = dir.join(&name);
     let pc = scrub(pc_info);
-    std::fs::write(&file, format!("{pc}\n---- play log ----\n{clean}")).map_err(|e| e.to_string())?;
-
+    // The log goes in the file only: pasted into the issue it was cut off at the
+    // address's length, and a long one does not fit in a post at all. Its errors
+    // come first in the file, the whole log after them.
     let errors: Vec<&str> = clean.lines().filter(|l| l.contains("ERROR") || l.contains(" WARN ") || l.contains("panicked")).collect();
-    let mut shown = String::new();
-    for l in errors.iter().rev().take(25).rev() {
-        let l: String = l.chars().take(220).collect();
-        shown.push_str(&l);
-        shown.push('\n');
-    }
-    let body = format!(
-        "**What happened** (crash, what drew wrong, where):\n\n\n**PC and settings**\n```\n{pc}```\n**Last errors in the log**\n```\n{}```\n\n_The full log is in the file the launcher showed you (user and PC names taken out): drag it into this box._\n",
-        if shown.is_empty() { "(none found)\n" } else { &shown }
-    );
+    let last: Vec<&str> = errors.iter().rev().take(60).rev().copied().collect();
+    std::fs::write(
+        &file,
+        format!(
+            "{pc}\n---- last errors and warnings ({} of {}) ----\n{}\n---- play log ----\n{clean}",
+            last.len(),
+            errors.len(),
+            last.join("\n")
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let body = body(&pc, log.is_some().then_some(name.as_str()), errors.len());
     let mut body_enc = url_encode(&body);
     if body_enc.len() > 7000 {
         body_enc.truncate(7000);
@@ -101,7 +120,20 @@ pub fn make(home: &Path, pc_info: &str, repo: &str) -> Result<String, String> {
     let _ = Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", &url]).spawn();
     let _ = Command::new("explorer.exe").arg(format!("/select,{}", file.display())).spawn();
     Ok(match log {
-        Some(_) => format!("Report ready: a GitHub issue opened in your browser (sign in to post it). Drag {} into it.", file.display()),
+        Some(_) => format!("Report ready: a GitHub issue opened in your browser (sign in to post it). Attach the log: drag {} from the folder that opened into the issue.", file.display()),
         None => "No play log yet (start the game once). A GitHub issue opened with your PC info.".into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_issue_names_the_log_file_and_holds_none_of_it() {
+        let b = body("GPU: X\n", Some("scorpion-log-1.txt"), 12);
+        assert!(b.contains("scorpion-log-1.txt") && b.contains("12 error and warning lines"));
+        assert!(b.contains("GPU: X"));
+        assert!(body("GPU: X\n", None, 0).contains("none yet"));
+    }
 }

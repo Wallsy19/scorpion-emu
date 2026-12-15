@@ -565,6 +565,54 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     }
 }
 
+/// As [`make`], on `threads` threads that share one queue: each takes the next
+/// of `which` (in its order) as soon as it is free. The driver compiles a
+/// pipeline on one thread, so with lists dealt out at the start the thread
+/// that drew the most slow ones ends last while the others wait.
+/// `each` is called from those threads.
+pub fn make_shared(dir: &Path, which: &[usize], threads: usize, each: impl Fn(usize, Option<(f64, bool)>) + Sync) {
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        places.insert(hash, (stage, at, len));
+    });
+    let wanted: HashSet<usize> = which.iter().copied().collect();
+    let mut entries = HashMap::new();
+    if walk_pipelines(dir, |n, bytes| {
+        if wanted.contains(&n) {
+            entries.insert(n, bytes.to_vec());
+        }
+    })
+    .is_err()
+    {
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (places, entries, next, each) = (&places, &entries, &next, &each);
+    std::thread::scope(|s| {
+        for _ in 0..threads.clamp(1, which.len().max(1)) {
+            s.spawn(move || {
+                let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+                let mut read = |hash: &[u8; 32]| {
+                    let &(_, at, len) = places.get(hash)?;
+                    let mut bytes = vec![0; len as usize];
+                    file.seek(SeekFrom::Start(at)).ok()?;
+                    file.read_exact(&mut bytes).ok()?;
+                    Some(bytes)
+                };
+                while let Some(n) = which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let Some(entry) = entries.get(n) else { continue };
+                    each(*n, None);
+                    let began = std::time::Instant::now();
+                    let made = parse(entry, &mut read)
+                        .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+                        .is_some();
+                    each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+                }
+            });
+        }
+    });
+}
+
 /// The shaders and graphics states of the pipelines known in `dir` whose keys
 /// `wanted` holds (as the early list writes them), in the file's order.
 #[allow(clippy::type_complexity)]

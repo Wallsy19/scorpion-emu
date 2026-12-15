@@ -8,6 +8,10 @@
 //! `VICTORY_LOG_FILE=<path>`: every line is added to that file too, without
 //! colours (`victory play` names one for each start).
 //!
+//! `VICTORY_LOG_CONSOLE=<level>` (`warn`, `error`...): the console shows only
+//! lines of that level and above; the file still gets them all. A preload's
+//! window keeps to its progress bar so (`victory play` sets it for it).
+//!
 //! Lines are written by a thread of their own: the thread that logs only
 //! hands its formatted line over. Written where they were logged, every line
 //! was a write to the console's pipe on that thread, which a launcher that
@@ -24,8 +28,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+
+/// The console's own level (`VICTORY_LOG_CONSOLE`): everything the filter lets
+/// through when it is not set or not a level.
+fn console_level() -> LevelFilter {
+    std::env::var("VICTORY_LOG_CONSOLE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(LevelFilter::TRACE)
+}
 
 /// The most verbose level this build can log.
 const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
@@ -160,7 +171,12 @@ pub fn init(default_level: &str) {
             let _ = tracing_subscriber::registry()
                 .with(CAP)
                 .with(filter)
-                .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(Queued { to: To::Console, queue }))
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_target(true)
+                        .with_writer(Queued { to: To::Console, queue })
+                        .with_filter(console_level()),
+                )
                 .with(file_layer)
                 .try_init();
             return;
@@ -185,7 +201,7 @@ fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(std::io::stderr))
+        .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(std::io::stderr).with_filter(console_level()))
         .with(file)
         .try_init();
 }

@@ -473,15 +473,30 @@ fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
 pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
+    // The start's log is the title's: the preload's lines go to a log of their own
+    // beside it, and this window shows its progress bar and warnings only (the
+    // thousands of lines it made before hid how far it was).
+    let log = std::env::var_os("VICTORY_LOG_FILE").map(|l| preload_log(Path::new(&l)));
+    if let Some(log) = &log {
+        println!("The preload's full log: {}", log.display());
+    }
     let done = std::env::current_exe().and_then(|program| {
-        std::process::Command::new(program)
-            .arg("preload")
-            .arg(&folder)
-            // Its own lines in this window; the start's log is the title's.
-            .env_remove("VICTORY_LOG_FILE")
-            .status()
+        let mut preload = std::process::Command::new(program);
+        preload.arg("preload").arg(&folder).env("VICTORY_LOG_CONSOLE", "warn");
+        match &log {
+            Some(log) => preload.env("VICTORY_LOG_FILE", log),
+            None => preload.env_remove("VICTORY_LOG_FILE"),
+        };
+        preload.status()
     });
     finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
+}
+
+/// The preload's log beside the start's: `...-play-...` named `...-preload-...`.
+fn preload_log(start_log: &Path) -> PathBuf {
+    let name = start_log.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = if name.contains("-play-") { name.replacen("-play-", "-preload-", 1) } else { format!("preload-{name}") };
+    start_log.with_file_name(name)
 }
 
 fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: Option<&Path>, minutes: f64) {
@@ -1647,6 +1662,13 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_preload_log_lies_beside_the_starts() {
+        let dir = Path::new("E:\\logs");
+        assert_eq!(preload_log(&dir.join("victory-play-20261215-1.log")), dir.join("victory-preload-20261215-1.log"));
+        assert_eq!(preload_log(&dir.join("other.log")), dir.join("preload-other.log"));
+    }
 
     #[test]
     fn clearing_the_shader_cache_leaves_the_translated_title() {

@@ -7,6 +7,7 @@ mod census;
 mod inspect;
 #[cfg(windows)]
 mod play;
+mod progress;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -634,6 +635,9 @@ fn main() -> Result<()> {
                 play::preload(&ready.exe, mark.as_deref());
             }
             victory_core::logging::init("info");
+            // A mod runtime beside the program as `xinput1_4.dll` (VISE), first, as when the
+            // program imported it at its start; not in the preload's processes (build.rs).
+            run::load_xinput();
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
             // Other mods, each in its own place: after MFG's slot, before the title runs.
@@ -715,31 +719,10 @@ fn main() -> Result<()> {
                 println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
             }
             play::explain_preload();
-            let recorded = warm::used_pipelines_recorded()?;
-            // Scorpion EMU (2026-12-01): `VICTORY_PRELOAD_QUICK=1` skips translating every
-            // shader in the title's folder (~25,800, about 30 min on an RTX 2060) when an earlier
-            // run left a used-pipeline list: the warm-up below translates the shaders of the
-            // pipelines it makes as it makes them, so only those are done. For A/B builds of
-            // the translator; what a later run meets first is made in play.
-            let quick = recorded && std::env::var_os("VICTORY_PRELOAD_QUICK").is_some_and(|v| v == "1");
-            if quick {
-                println!("Quick preload: only the shaders of pipelines earlier runs used (VICTORY_PRELOAD_QUICK=1).");
-            } else {
-                translate::precompile(paths, jobs)?;
-            }
-            let used = preload_used(used, all, recorded);
-            println!(
-                "Pipeline warm-up: {}",
-                if used {
-                    "only pipelines used by earlier runs (--all warms every known pipeline)"
-                } else if recorded {
-                    "every known pipeline (--all)"
-                } else {
-                    "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
-                }
-            );
-            warm::run(jobs, None, false, used, None)?;
-            warm::into_library(jobs)
+            progress::start();
+            let done = preload(paths, jobs, used, all);
+            progress::finish();
+            done
         }
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),
@@ -876,6 +859,42 @@ fn report_policy_violations<P: AsRef<Path>>(
         "configuration has {violations} policy violation(s)"
     );
     Ok(())
+}
+
+/// `victory preload`'s three steps: every shader translated, the pipelines
+/// made (by processes of their own), and those a start loads first stored
+/// for it (`progress` shows each one's bar).
+#[cfg(windows)]
+fn preload(paths: Vec<std::path::PathBuf>, jobs: Option<usize>, used: bool, all: bool) -> Result<()> {
+    let recorded = warm::used_pipelines_recorded()?;
+    // Scorpion EMU (2026-12-01): `VICTORY_PRELOAD_QUICK=1` skips translating every
+    // shader in the title's folder (~25,800, about 30 min on an RTX 2060) when an earlier
+    // run left a used-pipeline list: the warm-up below translates the shaders of the
+    // pipelines it makes as it makes them, so only those are done. For A/B builds of
+    // the translator; what a later run meets first is made in play.
+    let quick = recorded && std::env::var_os("VICTORY_PRELOAD_QUICK").is_some_and(|v| v == "1");
+    if quick {
+        println!("Quick preload: only the shaders of pipelines earlier runs used (VICTORY_PRELOAD_QUICK=1).");
+    } else {
+        progress::begin(1, "Translating the game's shaders");
+        translate::precompile(paths, jobs)?;
+    }
+    let used = preload_used(used, all, recorded);
+    progress::before_text();
+    println!(
+        "Pipeline warm-up: {}",
+        if used {
+            "only pipelines used by earlier runs (--all warms every known pipeline)"
+        } else if recorded {
+            "every known pipeline (--all)"
+        } else {
+            "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
+        }
+    );
+    progress::begin(2, "Building the pipelines");
+    warm::run(jobs, None, false, used, None)?;
+    progress::begin(3, "Storing the ones the game loads first");
+    warm::into_library(jobs)
 }
 
 #[cfg(windows)]

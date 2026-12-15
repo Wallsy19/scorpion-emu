@@ -6,8 +6,14 @@
 //! constants of the image, so telling the title of more memory changes
 //! nothing. The two switches below make them bigger before the image is
 //! mapped. Every place is checked against the stock image first: another
-//! build is refused, not patched. Series S has budgets of its own (the
-//! first table, the other immediate) and is left alone.
+//! build is refused, not patched.
+//!
+//! Series S has budgets of its own beside them (the first table, the other
+//! immediate), sized for its 1280x720 scene: a 1920x1080 one (DLAA on its
+//! 1080p picture) stops at the same break, asking 0x882000 bytes of heap 2
+//! (#663, #707, #710). `VICTORY_SERIES_S_1080P=1` makes both bigger there
+//! (the two switches below, or [`SERIES_S_1080P_RT_HEAP_MB`] and the Series
+//! X's scene pool unless they are set).
 //!
 //! 1. The render-target heap (`VICTORY_RT_HEAP_MB=<MB>`). The title makes
 //!    nine heaps at start from one of two tables of sizes in its read-only
@@ -37,64 +43,100 @@ use victory_loader::PreparedImage;
 
 use super::native_1440p::{RETAIL_BUILD, same};
 
-/// The Series X's table: its total, then nine heap sizes.
-const SERIES_X_TABLE: u32 = 0x0618_6250 + 0x50;
-/// Heap 2's size in it.
-const RT_HEAP: u32 = SERIES_X_TABLE + 8 + 2 * 8;
+/// The Series S's table: its total, then nine heap sizes (8,572 MB in all).
+const SERIES_S_TABLE: u32 = 0x0618_6250;
+/// The Series X's, right after it.
+const SERIES_X_TABLE: u32 = SERIES_S_TABLE + 0x50;
 const STOCK_TOTAL: u64 = 13_312 << 20;
 const STOCK_RT_HEAP: u64 = 2_199 << 20;
+const STOCK_S_TOTAL: u64 = 8_572 << 20;
+const STOCK_S_RT_HEAP: u64 = 1_277 << 20;
+/// Heap 2 for a 1920x1080 Series S scene when `VICTORY_RT_HEAP_MB` does not
+/// say: the Series X's 2,199 MB is for a 2560x1440 one, and a bigger scene
+/// took more than its share of pixels there (8,000 MB for 2.25 times them).
+pub(super) const SERIES_S_1080P_RT_HEAP_MB: u64 = 3_072;
 
-/// The size asked for (`VICTORY_RT_HEAP_MB`), if it is more than the stock
-/// one and no more than 24 GB.
-pub(super) fn rt_heap_asked() -> Option<u64> {
-    let mb: u64 = std::env::var("VICTORY_RT_HEAP_MB").ok()?.trim().parse().ok()?;
-    let bytes = mb.checked_mul(1 << 20)?;
-    (bytes > STOCK_RT_HEAP && mb <= 24 * 1024).then_some(bytes)
+/// Each console's table, its stock total and its stock heap 2.
+fn table(series_s: bool) -> (u32, u64, u64) {
+    if series_s { (SERIES_S_TABLE, STOCK_S_TOTAL, STOCK_S_RT_HEAP) } else { (SERIES_X_TABLE, STOCK_TOTAL, STOCK_RT_HEAP) }
 }
 
-/// Patches `image`: heap 2 is `bytes` long and the total grows by as much.
-pub(super) fn prepare_rt_heap(image: &mut PreparedImage, bytes: u64) -> Result<()> {
+/// Heap 2's size in a table.
+const fn rt_heap(table: u32) -> u32 {
+    table + 8 + 2 * 8
+}
+
+/// `VICTORY_SERIES_S_1080P=1`: room for a 1920x1080 scene on Series S.
+pub(super) fn series_s_1080p() -> bool {
+    std::env::var("VICTORY_SERIES_S_1080P").as_deref() == Ok("1")
+}
+
+/// The size asked for (`VICTORY_RT_HEAP_MB`), if it is more than this
+/// console's stock one and no more than 24 GB.
+pub(super) fn rt_heap_asked(series_s: bool) -> Option<u64> {
+    let mb: u64 = std::env::var("VICTORY_RT_HEAP_MB").ok()?.trim().parse().ok()?;
+    let bytes = mb.checked_mul(1 << 20)?;
+    (bytes > table(series_s).2 && mb <= 24 * 1024).then_some(bytes)
+}
+
+/// Patches `image`: this console's heap 2 is `bytes` long and its total
+/// grows by as much.
+pub(super) fn prepare_rt_heap(image: &mut PreparedImage, bytes: u64, series_s: bool) -> Result<()> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "the render-target heap is only known for the retail build {RETAIL_BUILD}"
     );
-    let total = u64::from_le_bytes(*field::<8>(image, SERIES_X_TABLE)?);
-    let heap = u64::from_le_bytes(*field::<8>(image, RT_HEAP)?);
+    let (at, stock_total, stock_heap) = table(series_s);
+    let total = u64::from_le_bytes(*field::<8>(image, at)?);
+    let heap = u64::from_le_bytes(*field::<8>(image, rt_heap(at))?);
     ensure!(
-        total == STOCK_TOTAL && heap == STOCK_RT_HEAP,
-        "the Series X heap table is not the stock one (total {total:#x}, heap 2 {heap:#x})"
+        total == stock_total && heap == stock_heap,
+        "the {} heap table is not the stock one (total {total:#x}, heap 2 {heap:#x})",
+        if series_s { "Series S" } else { "Series X" }
     );
     ensure!(bytes > heap, "the render-target heap asked for is not bigger than the stock one");
-    *field::<8>(image, RT_HEAP)? = bytes.to_le_bytes();
-    *field::<8>(image, SERIES_X_TABLE)? = (total + (bytes - heap)).to_le_bytes();
+    *field::<8>(image, rt_heap(at))? = bytes.to_le_bytes();
+    *field::<8>(image, at)? = (total + (bytes - heap)).to_le_bytes();
     Ok(())
 }
 
 /// The two loads of the pool's unit count (`mov eax, <Series S>; mov esi,
-/// <Series X>`, 10 bytes): the Series X count is its last four bytes.
+/// <Series X>`, 10 bytes): the Series S count is bytes 1 to 4, the Series X
+/// count its last four.
 const SCENE_POOL_UNITS: u32 = 0x01d4_88ac;
 const STOCK_SCENE_POOL: &str = "24ee573f2d52472e3a964bcf583618cb9f02f00ec4d9d98735fdab6bd3034a88";
+/// The Series X's count (710 MB), which the per-unit array is sized for.
 const STOCK_UNITS: u32 = 0x2c60;
+/// The Series S's (297 MB).
+const STOCK_S_UNITS: u32 = 0x1290;
 
 /// `VICTORY_SCENE_POOL_MB=<MB>`: the pool's size, as its count of 64 KiB
-/// units (more than the stock 710 MB, less than 4,096 MB).
-pub(super) fn scene_pool_asked() -> Option<u32> {
+/// units (more than this console's stock one, less than 4,096 MB).
+pub(super) fn scene_pool_asked(series_s: bool) -> Option<u32> {
     let mb: u32 = std::env::var("VICTORY_SCENE_POOL_MB").ok()?.trim().parse().ok()?;
     let units = mb.checked_mul(16)?;
-    (units > STOCK_UNITS && units <= 0xffff).then_some(units)
+    (units > if series_s { STOCK_S_UNITS } else { STOCK_UNITS } && units <= 0xffff).then_some(units)
 }
 
-/// Patches `image`: the Series X's scene pool is `units` of 64 KiB, and its
-/// per-unit array lies in a section of its own, whose RVA is returned.
-pub(super) fn prepare_scene_pool(image: &mut PreparedImage, units: u32) -> Result<u32> {
+/// The Series S's scene pool for a 1920x1080 scene when
+/// `VICTORY_SCENE_POOL_MB` does not say: the Series X's 710 MB, which the
+/// title's own array already has room for.
+pub(super) const SERIES_S_1080P_UNITS: u32 = STOCK_UNITS;
+
+/// Patches `image`: this console's scene pool is `units` of 64 KiB. Past the
+/// Series X's count its per-unit array moves to a section of its own, whose
+/// RVA is returned; up to it, the title's own array has room (the Series X
+/// runs with that many), and nothing moves.
+pub(super) fn prepare_scene_pool(image: &mut PreparedImage, units: u32, series_s: bool) -> Result<Option<u32>> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "the scene pool is only known for the retail build {RETAIL_BUILD}"
     );
-    ensure!(units > STOCK_UNITS && units <= 0xffff, "the scene pool asked for is not bigger than the stock one");
+    let (stock, count) = if series_s { (STOCK_S_UNITS, 1..5) } else { (STOCK_UNITS, 6..10) };
+    ensure!(units > stock && units <= 0xffff, "the scene pool asked for is not bigger than the stock one");
     ensure!(same(&field::<10>(image, SCENE_POOL_UNITS)?[..], STOCK_SCENE_POOL), "unexpected scene pool unit counts");
-    let array = relocate_unit_array(image, units)?;
-    field::<10>(image, SCENE_POOL_UNITS)?[6..10].copy_from_slice(&units.to_le_bytes());
+    let array = if units > STOCK_UNITS { Some(relocate_unit_array(image, units)?) } else { None };
+    field::<10>(image, SCENE_POOL_UNITS)?[count].copy_from_slice(&units.to_le_bytes());
     Ok(array)
 }
 
@@ -192,18 +234,38 @@ mod tests {
     #[test]
     fn grows_the_render_target_heap() {
         let Some(bytes) = retail() else { return };
-        let mut image = victory_loader::prepare(&bytes).unwrap();
-        prepare_rt_heap(&mut image, 8_000 << 20).unwrap();
-        assert_eq!(u64::from_le_bytes(*field::<8>(&mut image, RT_HEAP).unwrap()), 8_000 << 20);
-        assert_eq!(u64::from_le_bytes(*field::<8>(&mut image, SERIES_X_TABLE).unwrap()), STOCK_TOTAL + (8_000 << 20) - STOCK_RT_HEAP);
-        // The other eight heaps are as they were.
-        let fresh = victory_loader::prepare(&bytes).unwrap();
-        let (mut fresh, mut patched) = (fresh, image);
-        for heap in (0..9).filter(|&h| h != 2) {
-            let at = SERIES_X_TABLE + 8 + heap * 8;
-            assert_eq!(field::<8>(&mut fresh, at).unwrap(), field::<8>(&mut patched, at).unwrap());
+        for series_s in [false, true] {
+            let (at, stock_total, stock_heap) = table(series_s);
+            let mut image = victory_loader::prepare(&bytes).unwrap();
+            prepare_rt_heap(&mut image, 8_000 << 20, series_s).unwrap();
+            assert_eq!(u64::from_le_bytes(*field::<8>(&mut image, rt_heap(at)).unwrap()), 8_000 << 20);
+            assert_eq!(u64::from_le_bytes(*field::<8>(&mut image, at).unwrap()), stock_total + (8_000 << 20) - stock_heap);
+            // The other eight heaps, and the other console's table, are as they were.
+            let mut fresh = victory_loader::prepare(&bytes).unwrap();
+            let other = table(!series_s).0;
+            for place in (0..10).filter(|&n| n != 0 && n != 3).map(|n| at + n * 8).chain((0..10).map(|n| other + n * 8)) {
+                assert_eq!(field::<8>(&mut fresh, place).unwrap(), field::<8>(&mut image, place).unwrap());
+            }
+            assert!(prepare_rt_heap(&mut image, 9_000 << 20, series_s).is_err());
         }
-        assert!(prepare_rt_heap(&mut patched, 9_000 << 20).is_err());
+    }
+
+    /// With the retail executable (as above): Series S's stock budgets are
+    /// the ones written down here.
+    #[test]
+    fn series_s_budgets_are_the_stock_ones() {
+        let Some(bytes) = retail() else { return };
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        assert_eq!(u64::from_le_bytes(*field::<8>(&mut image, SERIES_S_TABLE).unwrap()), STOCK_S_TOTAL);
+        assert_eq!(u64::from_le_bytes(*field::<8>(&mut image, rt_heap(SERIES_S_TABLE)).unwrap()), STOCK_S_RT_HEAP);
+        assert_eq!(field::<10>(&mut image, SCENE_POOL_UNITS).unwrap()[1..5], STOCK_S_UNITS.to_le_bytes());
+        // Up to the Series X's count nothing moves, and only the Series S count changes.
+        let before = image.info.size_of_image;
+        assert_eq!(prepare_scene_pool(&mut image, SERIES_S_1080P_UNITS, true).unwrap(), None);
+        assert_eq!(image.info.size_of_image, before);
+        let now = *field::<10>(&mut image, SCENE_POOL_UNITS).unwrap();
+        assert_eq!(now[1..5], SERIES_S_1080P_UNITS.to_le_bytes());
+        assert_eq!(now[6..], STOCK_UNITS.to_le_bytes());
     }
 
     /// With the retail executable (as above): the scene pool's count is the
@@ -217,7 +279,7 @@ mod tests {
         let before = image.info.size_of_image;
         let stock = *field::<10>(&mut image, SCENE_POOL_UNITS).unwrap();
         let units = 1_600 * 16;
-        assert_eq!(prepare_scene_pool(&mut image, units).unwrap(), before);
+        assert_eq!(prepare_scene_pool(&mut image, units, false).unwrap(), Some(before));
         let now = *field::<10>(&mut image, SCENE_POOL_UNITS).unwrap();
         assert_eq!(now[..6], stock[..6]);
         assert_eq!(now[6..], units.to_le_bytes());
@@ -228,7 +290,7 @@ mod tests {
             assert_eq!(rva.wrapping_add(7).wrapping_add_signed(disp), before);
         }
         // Patched once, the image is no longer the stock one: refused.
-        assert!(prepare_scene_pool(&mut image, units).is_err());
+        assert!(prepare_scene_pool(&mut image, units, false).is_err());
     }
 
     /// With the retail executable (as above): a section is added after the

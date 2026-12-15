@@ -602,7 +602,17 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             match contain_panic(|| victory_hle::modules::d3d12x::precompile(&bytes)) {
                 Ok(_) => {
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_multiple_of(1000) {
+                    if crate::progress::on() {
+                        // By bytes: files differ in size far more than in time per byte.
+                        let (file, files, before, total) = at;
+                        let detail = format!(
+                            "file {} of {}, {} shaders",
+                            crate::progress::thousands(file as u64),
+                            crate::progress::thousands(files as u64),
+                            crate::progress::thousands(n as u64)
+                        );
+                        crate::progress::update(before, total, &detail);
+                    } else if n.is_multiple_of(1000) {
                         println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
                     }
                 }
@@ -614,6 +624,8 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         });
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    crate::progress::update(total_bytes, total_bytes, "all files");
+    crate::progress::before_text();
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
         done.load(Ordering::Relaxed),
