@@ -294,12 +294,13 @@ fn recommend(s: &Specs) -> (Choice, Vec<(Level, String)>) {
             let fg = if generation >= 40 { "auto" } else { "fsr" };
             (series_s, dlss, 2, fg)
         }
-        GpuKind::NvidiaGtx | GpuKind::Other => (true, "off", 0, "auto"),
+        GpuKind::NvidiaGtx | GpuKind::NvidiaGtxOld | GpuKind::Other => (true, "off", 0, "auto"),
     };
     match kind {
         GpuKind::NvidiaRtx(g) if g >= 40 => notes.push((Level::Good, "RTX 40/50: DLSS upscaling and DLSS frame generation.".into())),
         GpuKind::NvidiaRtx(_) => notes.push((Level::Good, "RTX card: DLSS upscaling, with AMD FSR 3 frame generation (DLSS frame generation needs RTX 40 or later).".into())),
-        GpuKind::NvidiaGtx => notes.push((Level::Warn, "GTX card: no DLSS, so no frame generation either. Expect a low frame rate.".into())),
+        GpuKind::NvidiaGtx => notes.push((Level::Warn, "GTX 16 card: it runs, without DLSS, frame generation or ray tracing. Expect a low frame rate.".into())),
+        GpuKind::NvidiaGtxOld => notes.push((Level::Bad, "GTX 10 card or older: it cannot run the game, which draws with mesh shaders these cards lack. A GTX 16 or RTX card is needed.".into())),
         GpuKind::Other => notes.push((Level::Bad, "This build is made for NVIDIA cards. Other cards may not start it or may draw wrong.".into())),
     }
     match vram {

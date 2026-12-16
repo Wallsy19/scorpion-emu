@@ -176,13 +176,13 @@ Tell us if you still get one:
 2. **20 to 30 real fps in busy places**, by giving the card less work for the
    same picture. Next: what makes the night city slow.
 3. **Ray tracing on a 6 GB card**: it runs, but it is slow (see Known bugs).
-4. **Resizable BAR on RTX 20 cards without flashing the BIOS** (below).
+4. **Resizable BAR on RTX 20 and GTX 16 cards without flashing the BIOS** (below).
 
 ### Resizable BAR without flashing the BIOS (planned)
 
 Without Resizable BAR the processor sees only 256 MB of an RTX 2060's memory, so
-game data has to be copied over or read across the slower PCIe link. RTX 20 cards
-can get the full window, but so far only by flashing a modified motherboard BIOS:
+game data has to be copied over or read across the slower PCIe link. RTX 20 and
+GTX 16 cards (both Turing) can get the full window, but so far only by flashing a modified motherboard BIOS:
 that is the original idea,
 [NvStrapsReBar](https://github.com/terminatorul/NvStrapsReBar).
 
@@ -191,7 +191,7 @@ card's window at each start, then starts Windows. The card forgets it at
 power-off. **It is not built yet, so there is nothing to try**, and we know of
 nobody who has published one.
 
-It would need an RTX 20 card, UEFI boot with CSM off, Above 4G Decoding on, Secure
+It would need an RTX 20 or GTX 16 card, UEFI boot with CSM off, Above 4G Decoding on, Secure
 Boot off, Windows 11 24H2 or newer, and a driver that offers GPU upload heaps on
 that card, which nobody has confirmed yet.
 
@@ -463,6 +463,8 @@ can use: [docs/mods.md](docs/mods.md). Only install mods you trust.
 | --- | --- | --- |
 | RTX 20 and RTX 30 (tested: RTX 2060) | DLSS | AMD FSR 3, 2x at most |
 | RTX 40 and RTX 50 | DLSS | DLSS frame generation (more than 2x on RTX 50) |
+| GTX 16 (GTX 1650, 1660; not tested here) | the title's own | AMD FSR 3, 2x, Series S profile only |
+| GTX 10 and older | cannot run the game: no mesh shaders | |
 | Other cards | the title's own | AMD FSR 3, 2x, Series S profile only (not tested here) |
 
 Frame generation feels best when the title renders at least ~8 frames a

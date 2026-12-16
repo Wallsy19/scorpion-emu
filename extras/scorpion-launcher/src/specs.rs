@@ -26,7 +26,11 @@ pub struct Specs {
 pub enum GpuKind {
     /// An RTX card and its generation (20, 30, 40, 50).
     NvidiaRtx(u32),
+    /// Another NVIDIA card: a GTX 16 (Turing: mesh shaders and bindless resources, without RT
+    /// cores or DLSS; a fork measured a GTX 1650 4 GB at 5-7 fps) or one we cannot tell.
     NvidiaGtx,
+    /// A GTX 10 card or older: no mesh shaders, which the game draws with, so it cannot run it.
+    NvidiaGtxOld,
     Other,
 }
 
@@ -62,14 +66,43 @@ impl Specs {
         if self.vendor != 0x10DE {
             return GpuKind::Other;
         }
-        let up = self.gpu.to_uppercase();
-        let Some(i) = up.find("RTX") else { return GpuKind::NvidiaGtx };
-        let digits: String = up[i + 3..].trim_start().chars().take_while(char::is_ascii_digit).collect();
-        let generation = match digits.len() {
-            4 => digits[..2].parse().unwrap_or(30),
-            _ => 30, // workstation RTX (A4000, 2000 Ada...): treat as RTX 30
-        };
-        GpuKind::NvidiaRtx(generation)
+        gpu_kind_of(&self.gpu)
+    }
+}
+
+/// [`Specs::gpu_kind`] of an NVIDIA card's name.
+fn gpu_kind_of(name: &str) -> GpuKind {
+    let up = name.to_uppercase();
+    let Some(i) = up.find("RTX") else {
+        // GTX 970 or 1080 Ti: three digits, or four from 10. GTX 1650/1660 go on.
+        let older = up.find("GTX").is_some_and(|g| {
+            let digits: String = up[g + 3..].trim_start().chars().take_while(char::is_ascii_digit).collect();
+            digits.len() == 3 || (digits.len() == 4 && digits.starts_with("10"))
+        });
+        return if older { GpuKind::NvidiaGtxOld } else { GpuKind::NvidiaGtx };
+    };
+    let digits: String = up[i + 3..].trim_start().chars().take_while(char::is_ascii_digit).collect();
+    let generation = match digits.len() {
+        4 => digits[..2].parse().unwrap_or(30),
+        _ => 30, // workstation RTX (A4000, 2000 Ada...): treat as RTX 30
+    };
+    GpuKind::NvidiaRtx(generation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GpuKind, gpu_kind_of};
+
+    #[test]
+    fn gtx_16_cards_are_told_from_older_ones() {
+        for gtx16 in ["NVIDIA GeForce GTX 1650", "NVIDIA GeForce GTX 1660 SUPER", "NVIDIA GeForce GTX 1660 Ti", "Quadro T1000"] {
+            assert!(gpu_kind_of(gtx16) == GpuKind::NvidiaGtx, "{gtx16}");
+        }
+        for old in ["NVIDIA GeForce GTX 1080 Ti", "NVIDIA GeForce GTX 1060 6GB", "NVIDIA GeForce GTX 970"] {
+            assert!(gpu_kind_of(old) == GpuKind::NvidiaGtxOld, "{old}");
+        }
+        assert!(gpu_kind_of("NVIDIA GeForce RTX 2060") == GpuKind::NvidiaRtx(20));
+        assert!(gpu_kind_of("NVIDIA GeForce RTX 4070 Laptop GPU") == GpuKind::NvidiaRtx(40));
     }
 }
 

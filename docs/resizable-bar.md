@@ -1,4 +1,4 @@
-# Resizable BAR on RTX 20 cards without flashing the BIOS
+# Resizable BAR on RTX 20 and GTX 16 cards without flashing the BIOS
 
 **Status, 2026-12-16: an idea we have worked through, not a finished tool.** Nothing
 is built yet and there is nothing to try. This page says what we found, how it would
@@ -20,7 +20,7 @@ across the slower PCIe link.
 
 With Resizable BAR the window covers the whole card. The emulator could then write
 game data straight into the card's memory and skip many of those copies. How much
-speed that would give on an RTX 20 card has not been measured.
+speed that would give on these cards has not been measured.
 
 ## Two ways to get there
 
@@ -52,8 +52,7 @@ version that only reads the layout and changes nothing.
 
 ## What it would need
 
-- An NVIDIA Turing card: RTX 20 series. (NvStrapsReBar also covers the GTX 16
-  series, but those cards cannot run this emulator.)
+- An NVIDIA Turing card: RTX 20 or GTX 16 series (NvStrapsReBar covers both).
 - A motherboard with UEFI and a setting called **Above 4G Decoding**, turned on.
 - **CSM / Legacy boot off**, so Windows starts in UEFI mode from a GPT disk. A Windows
   installed in Legacy mode has to be converted first (Microsoft's `mbr2gpt`), with a
@@ -69,7 +68,7 @@ version that only reads the layout and changes nothing.
 
 ## What we do not know yet
 
-- Whether NVIDIA's driver offers GPU upload heaps on RTX 20 cards at all. Without
+- Whether NVIDIA's driver offers GPU upload heaps on Turing cards (RTX 20, GTX 16) at all. Without
   them the larger window brings the emulator nothing.
 - Whether the window can be moved safely after the BIOS has placed it.
 - How large it gets. In

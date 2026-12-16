@@ -71,12 +71,20 @@ exe reserves the memory range the game's ray tracing needs as soon as it
 starts, so this should not show any more. If it does on the latest release,
 please report it.
 
-### GTX 10 or GTX 16 series card
+### GTX 10 series card or older
 
 The log shows `mesh shader support mesh=false`, or a bindless compute shader
 refused with `E_INVALIDARG`. These cards can't run the game: it draws with mesh
-shaders and bindless resources that they lack. No setting changes that. An RTX
-20 series card or newer is needed.
+shaders and bindless resources that they lack. No setting changes that. A GTX 16
+or RTX card is needed.
+
+### GTX 16 series card (GTX 1650, 1660)
+
+These are Turing cards like the RTX 20 series, with mesh shaders and bindless
+resources, so the game runs. They have no DLSS and no hardware ray tracing, and
+4 GB cards are well below the 6 GB the settings are tuned for: expect a low frame
+rate (a fork measured 5-7 fps on a GTX 1650 4 GB). Not tested here yet: reports
+with a Dev launch log are welcome.
 
 ### AMD and Intel Arc cards
 
@@ -223,4 +231,4 @@ you have, move that folder's contents there first.
 
 - **Linux** (Wine or Proton): not supported, and not planned for this fork
   right now.
-- **GTX 10 and 16 series cards**: see above.
+- **GTX 10 series cards and older**: see above.
