@@ -176,31 +176,28 @@ Tell us if you still get one:
 2. **20 to 30 real fps in busy places**, by giving the card less work for the
    same picture. Next: what makes the night city slow.
 3. **Ray tracing on a 6 GB card**: it runs, but it is slow (see Known bugs).
-4. **Resizable BAR on RTX 20 and GTX 16 cards without flashing the BIOS** (below).
+4. **Resizable BAR on RTX 20 and GTX 16 cards without flashing the BIOS**: works (below).
 
-### Resizable BAR without flashing the BIOS (planned)
+### Resizable BAR without flashing the BIOS: Scorpion's Rebar
 
-Without Resizable BAR the processor sees only 256 MB of an RTX 2060's memory, so
-game data has to be copied over or read across the slower PCIe link. RTX 20 and
-GTX 16 cards (both Turing) can get the full window, but so far only by flashing a modified motherboard BIOS:
-that is the original idea,
-[NvStrapsReBar](https://github.com/terminatorul/NvStrapsReBar).
+Without Resizable BAR the processor sees only 256 MB of an RTX 2060's memory. The original
+way to change that on RTX 20 and GTX 16 cards,
+[NvStrapsReBar](https://github.com/terminatorul/NvStrapsReBar), flashes a modified motherboard
+BIOS. Ours flashes nothing: a small program on a USB stick opens the full window, then starts
+Windows, and a restart without it puts everything back. It works for every game, not only for
+this emulator, so it has a repository of its own:
 
-We have worked out a way that flashes nothing: a small boot loader that sets the
-card's window at each start, then starts Windows. The card forgets it at
-power-off. **It is not built yet, so there is nothing to try**, and we know of
-nobody who has published one.
+**[Scorpion's Rebar](https://github.com/Wallsy19/scorpions-rebar)** (its own, stricter licence)
 
-It would need an RTX 20 or GTX 16 card, UEFI boot with CSM off, Above 4G Decoding on, Secure
-Boot off, Windows 11 24H2 or newer, and a driver that offers GPU upload heaps on
-that card, which nobody has confirmed yet.
+What it gives this emulator (RTX 2060 6 GB, Windows 11, two runs on 2026-12-16): bringing the
+card's copies up to date took 0.4 ms a frame instead of 2.1 to 2.5, but **the frame rate did not
+rise**. Keeping more of the title's memory on the card as well made it slower, because 6 GB are
+full already. So you do not need it to play here.
 
-> **Optional, and at your own risk.** You do not need this to play. Changing
-> firmware settings, using an unsigned boot loader or flashing a modified BIOS can
-> leave a PC that does not start. Anyone who tries it does so at their own
-> discretion.
+> **Optional, and at your own risk.** Changing firmware settings, using an unsigned boot
+> loader or flashing a modified BIOS can leave a PC that does not start.
 
-How it would work, the full requirements and what we do not know yet:
+How the emulator uses the window, and what we measured:
 [docs/resizable-bar.md](docs/resizable-bar.md).
 
 ### The memory settings
@@ -643,9 +640,10 @@ switch, off:
   title's scene is handed over as a copy), but no gain.
 - A leaner translation of the console's lane masks: branches cost at most ~5%,
   measured on the card.
-- Writing title memory straight into card memory: needs Resizable BAR, and the
-  RTX 2060's window is 256 MB (a way to get it without flashing:
-  [docs/resizable-bar.md](docs/resizable-bar.md)).
+- Writing title memory straight into card memory, with an 8 GB Resizable BAR window on
+  an RTX 2060: no gain with `VICTORY_SEND_BAR=1`, 21-27% slower in busy places with
+  `VICTORY_WINDOWS_BAR_MB=1024` on top
+  ([docs/resizable-bar.md](docs/resizable-bar.md)).
 - `VICTORY_SEND_CHANGED=1` (~110 ms a frame slower, 8 -> 4 fps) and
   `VICTORY_PORT_CONSTANTS=1` (13.6 ms slower): both stopped the neon green
   vehicles of older builds, which no longer show in play on the current build.

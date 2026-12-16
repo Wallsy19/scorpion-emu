@@ -2114,6 +2114,7 @@ fn create() -> anyhow::Result<Host> {
             ),
         }
         crate::pipeline::refused::read_caps(&device);
+        nvapi::log(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -7798,6 +7799,7 @@ mod lazy;
 mod membench;
 pub(crate) mod gaps;
 mod menu;
+pub(crate) mod nvapi;
 mod plugin;
 pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
@@ -18696,9 +18698,18 @@ impl Host {
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
+    /// Without GPU upload heaps (Windows 10), `VICTORY_NVAPI_VIDMEM=1` makes the buffers shaders
+    /// only read through NVIDIA's own interface instead ([`nvapi`]).
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
         if !self.mapped_card_memory() {
-            return None;
+            if written || !nvapi::enabled() {
+                return None;
+            }
+            let (buffer, data) = nvapi::upload_buffer(&self.device, size)?;
+            MADE[4].fetch_add(1, Ordering::Relaxed);
+            MADE[5].fetch_add(size, Ordering::Relaxed);
+            crate::residency::placed(&buffer, size);
+            return Some((buffer, data));
         }
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
