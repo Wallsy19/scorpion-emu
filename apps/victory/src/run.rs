@@ -832,6 +832,8 @@ pub fn run(
     unsafe { victory_hle::heap_events::install(image.base(), hash.as_str()) };
     // SAFETY: as above; refused unless the image is the build its table is for.
     unsafe { victory_hle::pieces::install(image.base(), hash.as_str()) };
+    // SAFETY: as above; after the pieces' hooks, which detour the buffers' creation for both.
+    unsafe { victory_hle::wc_final::install(image.base(), hash.as_str()) };
     // SAFETY: as above; refused unless the image is the build its offsets are for.
     unsafe { victory_hle::audiomix::install(image.base(), hash.as_str()) };
     // SAFETY: as above; refused unless the image is the build its offsets are for.

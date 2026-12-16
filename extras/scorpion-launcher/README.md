@@ -53,6 +53,9 @@ cargo build --locked --release -p scorpion-setup
 | --- | --- |
 | `src/main.rs` | The window: PC check, recommended settings, game finder, requirements, PLAY, Preload and Dev launch, mod menu switch, What's new |
 | `src/specs.rs` | Reads the graphics card, video memory, CPU, RAM, Windows version and display |
+| `src/preload.rs` | The preload screen: how far the shader preload is |
+| `src/mods.rs` | The Mods and Scripts sections: PortWatch's list, with each mod's authors, page and source |
+| `src/install.rs` | Installs a mod or script from its own GitHub release, after checking the file's SHA-256 |
 | `src/update.rs` | Looks up the latest release, downloads its setup and checks its SHA-256 |
 | `src/report.rs` | Makes a crash report with user and PC names taken out and opens an issue page |
 | `src/uninstall.rs` | Removes the launcher, its shortcuts and its Windows Apps entry |

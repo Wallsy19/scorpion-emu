@@ -44,10 +44,10 @@ static MOD_MENU: &[u8] = include_bytes!("../emulator/scorpion-menu.dll");
 const MENU_DLL: &str = "scorpion-menu.dll";
 /// What this version brings, shown under "What's new" (open the first time it starts).
 const NEWS: [&str; 4] = [
-    "Dev launch fixed: in 0.1.8 its log grew by about 90 MB a minute, nearly all of it one line, which slowed the game and left little room for what a report needs. PLAY was not affected.",
-    "From 0.1.8: two ways to start. PLAY is for playing: no debugging, no on-screen numbers and no reports. Dev launch is a debug build of the same emulator, for finding a problem and reporting it.",
-    "From 0.1.8: scenery textures cut in and out less at speed, PLAY uses the settings the long test runs used, and the F4 menu's options and vehicle spawner work beside other mods.",
-    "Coming from 0.1.7 or before? Press \"Preload, then PLAY\" once: shaders changed. Dev launch's first start also loads shaders for a few minutes.",
+    "0.2.0 is the most stable build so far, with reflections fixed: no more squares on windscreens and glass, and no daylight blotches on cars at night.",
+    "Press \"Preload, then PLAY\" once: the shaders changed in this version. They also take a little work off the graphics card.",
+    "New under Settings: Ray tracing (RTX cards). It is slow and unfinished, uses about 4 GB more RAM, and stays off unless you turn it on.",
+    "Questions or ideas? The project now has Discussions on GitHub. Something wrong in the game? Start it with Dev launch, then press Report a problem.",
 ];
 
 /// Writes `bytes` to `file` unless it holds them already.
@@ -108,6 +108,9 @@ struct Choice {
     mod_menu: bool,
     /// The game's own network open (`VICTORY_NET=1`), for multiplayer mods that use it.
     net: bool,
+    /// Hardware ray tracing (`VICTORY_HW_RT=1`): the game's ray-traced light and reflections on the
+    /// card's RT cores. Off by default; kept in launcher.txt (`ray_tracing=1`).
+    ray_tracing: bool,
     display: String,
 }
 
@@ -319,7 +322,7 @@ fn recommend(s: &Specs) -> (Choice, Vec<(Level, String)>) {
     let res = if !series_s && s.disp_h >= 2160 { "4k" } else { "1440" };
     let hair = vram >= 12 && matches!(kind, GpuKind::NvidiaRtx(g) if g >= 40);
     let display = if s.disp_w > 0 { format!("{}x{}", s.disp_w, s.disp_h) } else { "1920x1080".into() };
-    (Choice { series_s, res, dlss, framegen, fg_type, fps: 1000, hair, mod_menu: true, net: false, display }, notes)
+    (Choice { series_s, res, dlss, framegen, fg_type, fps: 1000, hair, mod_menu: true, net: false, ray_tracing: false, display }, notes)
 }
 
 /// The emulator's settings folder (`VICTORY_HOME`, else %LOCALAPPDATA%\victory).
@@ -394,6 +397,9 @@ fn play_args(game: &Path, c: &Choice, start: Start, bridge: &[PathBuf]) -> Vec<S
     if c.net {
         sets.push("VICTORY_NET=1".into());
     }
+    if c.ray_tracing {
+        sets.push("VICTORY_HW_RT=1".into());
+    }
     // Other emulators whose mods load in ours, where they are.
     let from: Vec<String> = bridge.iter().filter(|p| p.is_file()).map(|p| p.display().to_string()).collect();
     if !from.is_empty() {
@@ -462,6 +468,11 @@ fn save_paths(game: &Option<PathBuf>, emu: &Option<PathBuf>) {
         lines.push(format!("emulator={}", e.display()));
     }
     save_keys(&["game", "emulator"], lines);
+}
+
+/// Ray tracing as last chosen (`ray_tracing=1` in launcher.txt).
+fn ray_tracing_saved() -> bool {
+    std::fs::read_to_string(launcher_file()).unwrap_or_default().lines().any(|l| l.trim() == "ray_tracing=1")
 }
 
 /// launcher.txt's paths under `key` (one line each).
@@ -778,7 +789,7 @@ impl App {
         let local = here().join(GAME_EXE);
         let game = saved_game.or_else(|| local.is_file().then_some(local));
         let mut app = App {
-            choice: rec.clone(),
+            choice: Choice { ray_tracing: ray_tracing_saved(), ..rec.clone() },
             specs,
             rec,
             notes,
@@ -938,10 +949,11 @@ impl App {
         let s = &self.specs;
         let c = &self.choice;
         format!(
-            "Scorpion AIO Launcher {VERSION}\nTested build: {}\nGPU: {} ({} MB)\nCPU: {} ({} threads)\nRAM: {:.0} GB\nWindows: {} (build {})\nDisplay: {}x{}\nSettings: {} | DLSS {} | frame gen {}x {} | fps cap {} | strand hair {} | mod menu {}\n",
+            "Scorpion AIO Launcher {VERSION}\nTested build: {}\nGPU: {} ({} MB)\nCPU: {} ({} threads)\nRAM: {:.0} GB\nWindows: {} (build {})\nDisplay: {}x{}\nSettings: {} | DLSS {} | frame gen {}x {} | fps cap {} | strand hair {} | mod menu {} | ray tracing {}\n",
             if self.tested.as_ref().is_some_and(|(_, t)| *t) { "yes" } else { "no" },
             s.gpu, s.vram_mb, s.cpu, s.threads, s.ram_gb, s.win_name, s.win_build, s.disp_w, s.disp_h,
-            if c.series_s { "Series S" } else { "Series X" }, c.dlss, c.framegen, c.fg_type, c.fps, if c.hair { "on" } else { "off" }, if c.mod_menu { "on" } else { "off" }
+            if c.series_s { "Series S" } else { "Series X" }, c.dlss, c.framegen, c.fg_type, c.fps, if c.hair { "on" } else { "off" }, if c.mod_menu { "on" } else { "off" },
+            if c.ray_tracing { "on" } else { "off" }
         ) + &format!("Report at: {REPO}/issues
 ")
     }
@@ -1665,12 +1677,25 @@ impl App {
                 .on_hover_text("VICTORY_NET=1. Only multiplayer mods that use the game's own connection need it; mods with their own connection work without it.");
             ui.label(tag(c.net == r.net));
             ui.end_row();
+
+            ui.label("Ray tracing");
+            let text = if c.ray_tracing { "on: ray-traced light and reflections (slower; needs RTX)" } else { "off" };
+            if ui
+                .checkbox(&mut c.ray_tracing, text)
+                .on_hover_text("VICTORY_HW_RT=1: the game's ray tracing on your card's RT cores. Its shaders load once the first time (Preload, then PLAY; about 30 minutes), kept beside the others: turning it off again needs no new preload.")
+                .changed()
+            {
+                save_keys(&["ray_tracing"], if c.ray_tracing { vec!["ray_tracing=1".into()] } else { Vec::new() });
+            }
+            ui.label(tag(c.ray_tracing == r.ray_tracing));
+            ui.end_row();
         });
         if c.dlss == "off" && c.framegen > 0 {
             ui.label(RichText::new("Frame generation needs DLSS on: it will stay off.").color(Level::Warn.color()));
         }
         if ui.button("Back to recommended").clicked() {
             self.choice = self.rec.clone();
+            save_keys(&["ray_tracing"], Vec::new());
         }
         ui.label(RichText::new("Saved into the emulator's F1 menu when you press Play; F1 in the game still changes them.").color(Color32::GRAY));
         ui.add_space(8.0);
@@ -2262,6 +2287,7 @@ mod tests {
             hair: false,
             mod_menu: false,
             net: false,
+            ray_tracing: false,
             display: "2560x1440".into(),
         }
     }

@@ -677,6 +677,21 @@ pub(crate) fn take_left_out() -> u64 {
     LEFT_OUT.swap(0, Ordering::Relaxed)
 }
 
+/// [`LEFT_OUT`]'s draws and dispatches since the start, never taken (for the
+/// panel, which tells them apart from those that could not be made).
+static LEFT_OUT_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// See [`LEFT_OUT_ALL`].
+pub(crate) fn left_out_all() -> u64 {
+    LEFT_OUT_ALL.load(Ordering::Relaxed)
+}
+
+/// Counts a draw or dispatch left out on purpose.
+pub(crate) fn note_left_out() {
+    LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+    LEFT_OUT_ALL.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
@@ -686,7 +701,7 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
-        LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+        note_left_out();
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
@@ -701,11 +716,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if !p.retry_waits() {
-            if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+            if p.graphics.is_none() && compute_waits() && !long_left_to_workers(p) && compute_room(frame) {
                 // Made here, or waited for while a worker makes it.
                 let began = Instant::now();
                 p.make();
-                compute_spent(frame, began.elapsed());
+                let took = began.elapsed();
+                compute_spent(frame, took);
+                if took >= Duration::from_secs(1) {
+                    let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
+                    tracing::info!(
+                        frame,
+                        ms = took.as_millis() as u64,
+                        long = p.long,
+                        shaders = ?hashes,
+                        "compute pipeline: the frame stopped while it was made (met for the first time)"
+                    );
+                }
             } else {
                 let frame = crate::frame::current();
                 wait(p, frame);
@@ -820,6 +846,23 @@ fn compute_waits_most() -> Duration {
         let ms = std::env::var("VICTORY_PIPELINE_COMPUTE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000);
         Duration::from_millis(ms)
     })
+}
+
+/// Whether a dispatch of `p` leaves its pipeline to the workers instead of
+/// stopping the frame until it is made ([`compute_waits`]): the long
+/// ray-tracing programs ([`long_compute`]: the shading of what the rays hit,
+/// the gather of raymarched local lights) while the title's rays find what is
+/// there. Those run every frame, so a dispatch dropped while the pipeline is
+/// made only leaves that frame's ray-traced light out, as it was left out
+/// with no rays at all. Waited for, each one met for the first time stopped
+/// the frame for 3 to 7 s: driving into a new street with ray tracing on, six
+/// frames in a row stopped 3.4 to 5.5 s each (RTX 2060, 2026-12-15).
+/// `VICTORY_RT_RESOLVE_WAIT=1`: waited for, as before.
+fn long_left_to_workers(p: &Pending) -> bool {
+    static WAIT: OnceLock<bool> = OnceLock::new();
+    p.long
+        && !*WAIT.get_or_init(|| std::env::var_os("VICTORY_RT_RESOLVE_WAIT").is_some_and(|v| v == "1"))
+        && crate::pipeline::rays_found()
 }
 
 /// The frame [`compute_spent`] counts for, and what its dispatches waited

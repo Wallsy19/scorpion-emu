@@ -2,13 +2,17 @@
 
 The questions asked most often in the issues, with the answers given there.
 Before opening a new issue, update to the
-[latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest)
-and look for your error below. Many crashes reported on older releases are
-already fixed.
+[latest release](https://github.com/Wallsy19/scorpion-emu/releases/latest)
+and look for your error below, then in the README's
+[Known bugs](../README.md#known-bugs).
 
 ## Before you report a problem
 
-Attach **both** logs from the run that went wrong. Without them we can only
+**With the Scorpion AIO Launcher**, start the game with **Dev launch**, make
+the fault happen, then press **Report a problem**: it fills in your PC, your
+settings and the log. PLAY logs errors only, so its log rarely says enough.
+
+**Without the launcher**, attach **both** logs from the run that went wrong. Without them we can only
 guess. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get
 there.
 
@@ -21,7 +25,8 @@ there.
 
 Also say:
 
-- which release you used (or which commit, if you built it yourself);
+- which release you used (such as 0.2.0), or which commit if you built it
+  yourself;
 - your GPU, driver version, RAM, and Windows version (10 or 11, and its build);
 - when it happens: right at the start, at the menu, while loading, or in play
   (and where).
@@ -40,12 +45,9 @@ Often seen with `D3D12SerializeVersionedRootSignature` in the log. Windows
 refused to start Direct3D 12 because `victory.exe` asked for a version of
 Microsoft's Direct3D 12 runtime that was not there.
 
-- **Update to v2026.11.27.6 or later.** Earlier releases always asked for
-  version 1.614 (the fixes in .4 and .5 did not take effect). From .6 on, the
-  exe asks for the version that is actually there: that of the `D3D12` folder
-  beside it, or Windows' own.
-- A `D3D12` folder from a repack or another guide (1.618, 1.620) is fine with
-  .6 or later.
+- **Update to the latest release.** The exe asks for the version that is
+  actually there: that of the `D3D12` folder beside it, or Windows' own.
+- A `D3D12` folder from another guide (1.618, 1.620) is fine.
 
 ### Crash at `+0xb5a5f8` on Windows 10
 
@@ -54,8 +56,8 @@ the game's shaders, which need 6.6. `victory.exe` uses Microsoft's newer
 runtime (the D3D12 Agility SDK, `D3D12Core.dll`, about 22 MB from nuget.org)
 in a `D3D12` folder beside it.
 
-- With v2026.11.27.6 or later, the first start on Windows 10 offers to fetch
-  it.
+- The launcher fetches it for you. Without the launcher, the first start on
+  Windows 10 offers to.
 - To fetch it by hand, open a command prompt in the folder with `victory.exe`
   (type `cmd` in File Explorer's address bar there) and run
   `victory.exe get-d3d12`.
@@ -64,9 +66,10 @@ Windows 11 uses its own runtime and needs nothing.
 
 ### "Failed to allocate upload buffer" right after the loading screen
 
-The full line is `D3D12 XDXR Error: Failed to allocate upload buffer`. Fixed
-in v2026.11.27.4: the exe now reserves the memory range the game's ray
-tracing needs as soon as it starts. Update to the latest release.
+The full line is `D3D12 XDXR Error: Failed to allocate upload buffer`. The
+exe reserves the memory range the game's ray tracing needs as soon as it
+starts, so this should not show any more. If it does on the latest release,
+please report it.
 
 ### GTX 10 or GTX 16 series card
 
@@ -170,17 +173,28 @@ upscaling.
 ### Faces or objects missing on the first loads
 
 These are shaders not built yet. They appear once the shader cache has them.
-To build them up front, choose **PRELOAD SHADERS** in the F1 menu (it
-restarts the game).
+To build them up front, press **Preload, then PLAY** in the launcher, or
+choose **PRELOAD SHADERS** in the F1 menu (it restarts the game).
 
-### Wrong lighting, neon-green or wrong colours, HUD size
+A head that stays missing, and strand hair that never shows, come from a speed
+setting: start with `VICTORY_THIN=0` to bring them back, for about 18% fewer
+fps.
 
-These are known, and rendering is what's being worked on. No setting fixes
-them yet. Watch the release notes.
+### Wrong lighting or colours
+
+- **Neon-green car lights at night**: fixed in the releases since 2026-12-14.
+- **Squares on windscreens, daylight blotches on cars at night**: fixed in
+  0.2.0.
+- **Blocky light beams in smoke**: known, not fixed yet.
+
+The README's [Known bugs](../README.md#known-bugs) has the current list. Report
+anything that isn't on it.
 
 ### Memory grows during play and the frame rate drops
 
-Fixed in v2026.11.27.4 (PR #58). Update to the latest release.
+On a 6 GB card the card's memory goes over its budget in a long session, and
+each frame then takes 10-25% longer. Starting the game again clears it. It is
+in the README's [Known bugs](../README.md#known-bugs) and being worked on.
 
 ### C: drive full
 

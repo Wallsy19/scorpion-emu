@@ -33,10 +33,10 @@ shared: you need your own dump of a copy you own.
 Also: mod menu on or off (F4 in game), dark mode, uninstall from Windows
 Settings > Apps.
 
-The latest release (0.1.9, 2026-12-15) carries this repository's emulator as it
-is today, as a build for playing and a debug build. Shaders changed since 0.1.7:
-press **Preload, then PLAY** once. Dev launch's first start loads shaders for a
-few minutes more.
+The latest release, **0.2.0 (2026-12-16), is the most stable build so far**. It
+carries this repository's emulator as it was that day, as a build for playing and
+a debug build. Shaders changed since 0.1.9: press **Preload, then PLAY** once. Dev
+launch's first start loads shaders for a few minutes more.
 
 It is a **work in progress**: the settings are a first guess from one PC, and
 every report makes them better. Windows SmartScreen or an antivirus may warn
@@ -46,7 +46,7 @@ not sure, don't use it. The launcher is open source too: its code is in
 [extras/scorpion-launcher](extras/scorpion-launcher), with how to build it, and
 the emulator inside is this repository.
 
-## Where it stands (2026-12-14)
+## Where it stands (2026-12-16)
 
 Boots, menus, the open world and missions are playable (on foot, driving,
 gunfights). Sessions of two hours and more in the city close normally: the
@@ -57,8 +57,8 @@ and recovers from it with no gap in the frame times.
 Real frames a second by how busy the view is. RTX 2060 below, Series S
 profile, 1920x1080 output, DLSS Performance (the title renders 960x540), FSR 3
 frame generation 2x (shown fps about double), with the memory settings below
-listed further down. Average of four sessions with these settings, and the
-range between them:
+listed further down. Average of four sessions up to 2026-12-14, and the range
+between them:
 
 | View (draws a frame) | Real fps | Range | Frame time |
 | --- | --- | --- | --- |
@@ -67,6 +67,8 @@ range between them:
 | City (6,000-8,000) | ~10.1 | 9.3-10.8 | ~99 ms |
 | Busy city (8,000-10,000) | ~8.9 | 8.5-9.4 | ~112 ms |
 | Dense city (10,000-13,000) | ~8.3 | 8.1-8.5 | ~120 ms |
+
+At night, facing the big city, it drops to about 6.5 (2026-12-16).
 
 The light views ran with a 20 fps cap (F1, FRAME RATE CAP), so they can go
 higher; the cap is off in the play settings since 2026-12-14. The same settings differ by 10-15% from one session to the next with
@@ -86,94 +88,125 @@ one PC's results, not checked by anyone else.
 | Shader preload (one pass, then smooth starts) | ✅ |
 | Sessions of 2 h and more | 🟡 most close normally; a few end with the card lost after 2 h or more |
 | Card memory in long sessions | 🟡 grows past the budget of a 6 GB card (see Known bugs) |
-| Ray tracing (F1, RAY TRACING) | 🟡 slow and unfinished |
+| Ray tracing (F1, HARDWARE RAY TRACING) | 🟡 runs on the RTX 2060, slow and unfinished |
 | Mods and scripts (`.dll`/`.asi`, ViceHook and its Lua scripts, VISE and its Luau scripts, Script Hook VI, proxy DLLs), loaded as on LarpCity and vodka, and mods installed for larp, VODKA or another VIctory build | 🟡 new: not yet tried with every mod ([docs/mods.md](docs/mods.md)) |
 | Multiplayer mods that use the game's own network | 🟡 opt-in: Game network in the launcher (`VICTORY_NET=1`) |
 | Xbox network sign-in, paid add-ons | ❌ not supported |
 
 ### Known bugs
 
-- **Card memory grows in long sessions**: about 0.2 GB over the card's
-  budget after 25 minutes, about 1.5 GB over after two hours. Most of it is
-  empty room inside texture blocks that each still hold a few live textures.
-  Over the budget the card takes 10-25% longer per frame at the same draw
-  count.
-- **Textures flicker late in sessions**: from 30-40 minutes in, textures can
-  flash green, white or black for a moment and come back, more slowly as the
-  session goes on; body parts can flash white and a few small objects (the
-  terrarium glass) show white squares. All while the card is over its
-  budget.
-- Character arms can flicker black; a single house can draw black.
-- Effects can look blocky for a moment: a texture shows its small levels
-  until its full ones arrive.
-- The bed indoors is speckled and shiny in daylight.
-- **RAM**: 24-28 GB committed on a 32 GB PC. The emulator's own small
-  allocations still grow by up to half a gigabyte an hour.
-- **Long sessions can still end**: the card was lost once after 2 h 24 min
-  (with shared render-target memory on, now off by default) and hung once
-  after 67 minutes (with two test settings on, now off). The title itself
-  crashed twice after one to two hours of play, reading memory that was never
-  allocated; the cause is open. A crash now ends the game at once, after the
-  title writes its own crash dump.
-- With `VICTORY_SHADER_OPT=447` (wide pass off) bodies flicker black and white.
+Brought up to date on 2026-12-16, from test runs on the RTX 2060 (6 GB).
+
+**Picture**
+
+- **Light beams through smoke or fog are blocky.** In the nightclub the beams
+  break into hard-edged blobs and stay that way. The cause is not found yet.
+- **Textures can come in late**: a surface shows its blurry small levels until
+  there is room for the full ones, mostly while the card's memory is full. The
+  main character's face has done it too.
+- **A head can be missing, and strand hair is not drawn.** That is the price of
+  a speed setting: `VICTORY_THIN=0` brings both back for about 18% fewer fps.
+- **Water is darker and bluer than it should be, and there is no heat haze.**
+  Both passes draw wrongly on NVIDIA cards (dark blocks, smearing), so they are
+  left out.
+
+**Speed and memory**
+
+- **Busy places are slow**: 8-9 real fps in the busy city, and about 6.5 at
+  night facing the big city, where distant lights cost the most.
+- **Card memory goes over its budget** on a 6 GB card: 0.3-0.7 GB over for most
+  of a half-hour city drive, up to 1.5 GB after two hours. Each frame then takes
+  10-25% longer.
+- **RAM**: about 21 GB for the game, about 25 GB with ray tracing. With less
+  than 1 GB of RAM free it can freeze for 1-9 seconds.
+- **Ray tracing is slow and unfinished**: about 120 ms a frame on an ordinary
+  street, and it can still stop for a second or more.
+- **Very long sessions can still end.** The card was lost once after 2 h 24 min
+  and hung once after 67 minutes, both with test settings that are off now. The
+  title itself crashed twice after one to two hours; that cause is open.
+
+**Fixed in 0.2.0**
+
+- Squares on windscreens and other glass, and bright daylight blotches on cars
+  at night.
+- "DRAWS SKIPPED" showing 95 to 2,700 when nothing was missing.
+
+**Older reports we have not seen lately**, and have not gone looking for either.
+Tell us if you still get one:
+
+- Textures flashing green, white or black after 30-40 minutes (our latest runs
+  were shorter than that).
+- Black flicker on the character's arms, or a whole house drawn black.
+- A speckled, shiny bed indoors, and white squares on the terrarium's glass.
+  Both may have been the reflection fault fixed above.
+
+**If something goes wrong**
+
 - "Device hung" (0x887A0006) a minute or so into the world: try
-  `VICTORY_DYNAMIC_SLOTS=262144` and report (it gives the title its
-  descriptor slots back, at the risk of dropped draws where a new area
-  streams in fast).
-- **Close it from the game's own window** (the X, or Alt+F4 with the game's
-  window in front). Alt+F4 on the console window, Task Manager or a script
-  ends it at once and loses the pipelines it compiled that session.
-- Ray tracing is not done (see below).
+  `VICTORY_DYNAMIC_SLOTS=262144` and report it. Some things may then not draw
+  where a new area streams in fast.
+- **Close the game from its own window** (the X, or Alt+F4 with that window in
+  front). Closing the console window or using Task Manager loses the shaders it
+  compiled in that session.
 
 ### Where a frame goes
 
-- **The card is the limit.** In the city the card is about 90% busy, and
-  75-105 ms of each frame is the title's own GPU work; the emulator's own
-  lists on the card take about 3.5 ms. The emulator's submitting thread
-  waits for the card about a third of the time, so cutting its CPU work
-  barely moves the frame rate.
-- **No single slow shader.** Timed pipeline by pipeline, the 30 slowest take
-  20 of 74 ms a frame; the largest is DLSS's own fixed cost. Branches in the
-  translated shaders cost at most ~5% over their math. The time is spread
-  over many passes.
-- **The card's memory over its budget** (above): 8.7-8.9 ms of card time per
-  1,000 draws within the budget, 10.1 at 0.5-1.5 GB over, 11.1 at 2 GB and more.
-- **Skipped draws**: ray tracing is left out on purpose (no structure builder
-  yet). Outdoors that is up to ~3,400 structure-builder stages and ~1,200
-  ray-tracing passes a frame, fewer indoors; they draw nothing on screen and
-  cost no card time. Everything else skipped is ~5 a frame (the water's tiled
-  light, and what `VICTORY_LEAVE_OUT` names).
+- **The card is busy for the whole frame** with ray tracing off, and the
+  emulator's submitting thread waits for it 20-73 ms of each. So what counts is
+  how much work we give the card for the same picture.
+- **The night city is the slowest view found so far.** Facing the big city at
+  night a frame takes up to about 160 ms. The in-game meter puts 38-67 ms of it
+  on six passes (far lights and the lit windows of far buildings), but the same
+  frame replayed spends about 1 ms on them, so what really takes that time is
+  still being looked for (likely work running beside them that the replay does
+  not record).
+- **Elsewhere the time is spread thin.** Timed pipeline by pipeline, the 30
+  slowest take 20 of 74 ms a frame. Branches in the translated shaders cost at
+  most ~5% over their math.
+- **Card memory over its budget**: 8.7-8.9 ms of card time per 1,000 draws
+  within the budget, 10.1 at 0.5-1.5 GB over, 11.1 at 2 GB and more.
+- **Passes left out on purpose**: with ray tracing off, its structure builder
+  and its passes are skipped. They draw nothing on screen and cost no card time.
 
 ### What we are working towards
 
 1. **No lost card in sessions over two hours**: card memory kept near its
    budget late in a session, by emptying texture blocks that hold only a few
    textures.
-2. **Less card time per frame without a worse picture.** Next to test: the
-   faster forms of the console's float minimum, maximum and clamp on NVIDIA
-   cards (`VICTORY_RDNA_FLOAT=7`, one shader preload), and skipping the
-   ray-tracing passes whose results nothing uses while ray tracing is off
-   (`VICTORY_RT_SKIP_DEAD=1`, `VICTORY_RT_SKIP_GATHER_COPY=1`).
-3. **Ray tracing on a 6 GB card**, later.
-4. **Resizable BAR without flashing or modding the BIOS/UEFI.** What we
-   found: writing the title's memory straight into card memory (D3D12 GPU
-   upload heaps) needs Resizable BAR. Without it the RTX 2060 lets the CPU see
-   only 256 MB of its memory (BAR1), and 229 MB of that was already in use on
-   the test PC. RTX 20 cards can get a full-size window, but so far only with
-   a modded motherboard UEFI (NvStrapsReBar), which means flashing it. We are
-   working on a way that leaves the BIOS/UEFI as it is: a small loader started
-   from a USB stick at each boot that sets the card's window size (the card
-   forgets it at power-off), moves the window above 4 GB, then starts Windows.
-   Nobody has published this path yet. It will still need a few BIOS settings
-   (UEFI boot instead of Legacy/CSM, Above 4G Decoding on, Secure Boot off)
-   and Windows 11 24H2 for upload heaps; the emulator already checks for them
-   at start and uses them when the driver offers them. Nothing to try yet:
-   don't flash anything because of this.
+2. **20 to 30 real fps in busy places**, by giving the card less work for the
+   same picture. Next: what makes the night city slow.
+3. **Ray tracing on a 6 GB card**: it runs, but it is slow (see Known bugs).
+4. **Resizable BAR on RTX 20 cards without flashing the BIOS** (below).
+
+### Resizable BAR without flashing the BIOS (planned)
+
+Without Resizable BAR the processor sees only 256 MB of an RTX 2060's memory, so
+game data has to be copied over or read across the slower PCIe link. RTX 20 cards
+can get the full window, but so far only by flashing a modified motherboard BIOS:
+that is the original idea,
+[NvStrapsReBar](https://github.com/terminatorul/NvStrapsReBar).
+
+We have worked out a way that flashes nothing: a small boot loader that sets the
+card's window at each start, then starts Windows. The card forgets it at
+power-off. **It is not built yet, so there is nothing to try**, and we know of
+nobody who has published one.
+
+It would need an RTX 20 card, UEFI boot with CSM off, Above 4G Decoding on, Secure
+Boot off, Windows 11 24H2 or newer, and a driver that offers GPU upload heaps on
+that card, which nobody has confirmed yet.
+
+> **Optional, and at your own risk.** You do not need this to play. Changing
+> firmware settings, using an unsigned boot loader or flashing a modified BIOS can
+> leave a PC that does not start. Anyone who tries it does so at their own
+> discretion.
+
+How it would work, the full requirements and what we do not know yet:
+[docs/resizable-bar.md](docs/resizable-bar.md).
 
 ### The memory settings
 
-On in every start (`--set NAME=0` turns one off), except the last two rows,
-which are off by default:
+On in every start (`--set NAME=0` turns one off), except the last row, which is
+off by default:
 
 | Setting | What it does |
 | --- | --- |
@@ -189,7 +222,8 @@ which are off by default:
 | `VICTORY_FAULT_AHEAD=16` | A write into protected title memory that fills it in order opens up to 16 blocks ahead in one call |
 | `VICTORY_UI_HALF=1` | The title's 4K menu and HUD targets are made 1920x1080, for an output of 1080 lines or fewer: less card memory, no change seen on screen |
 | `VICTORY_INPLACE=1` | Windows of title memory outside buffers are read by the card where they lie instead of copied (11.6 fps against 11.0 at the spawn) |
-| `VICTORY_UNIFORM_LOADS=1`, `VICTORY_LEGACY_MUL=data` | Two shader translation changes: a buffer load all lanes make from one address needs no exchange between the two halves of a 64-lane wave, and a cheaper form of the console's legacy multiply (only where the title's data cannot hold an infinity against a zero). Changing either needs a new shader preload |
+| `VICTORY_LEGACY_MUL=ieee` | The console's legacy multiply as a plain multiply, the cheapest form. Changing it needs a new shader preload |
+| `VICTORY_UNIFORM_LOADS=1` | A buffer load all lanes make from one address needs no exchange between the two halves of a 64-lane wave. Changing it needs a new shader preload |
 
 ## Testers wanted
 
@@ -197,7 +231,8 @@ which are off by default:
 other NVIDIA cards with 6-12 GB), other CPUs, longer sessions, and reports of
 what draws wrong where. Open an issue with your card, CPU, RAM, the scene, the
 fps line from the top-left corner and the F1 "WHAT LIMITS FPS" box, and the
-log from `logs\` if something broke.
+log from `logs\` if something broke. Questions and ideas are welcome in
+[Discussions](https://github.com/Wallsy19/scorpion-emu/discussions).
 
 With the Scorpion AIO Launcher, start the game with **Dev launch**, then press
 **Report a problem**: it fills all of this in for you. (PLAY keeps no debug log.)
@@ -508,8 +543,8 @@ It translates every shader in the title's folder (about 25,800, about
 known pipeline on the first run), then starts the title. It is needed again
 only when the shader translator or a shader setting changes: a build that
 leaves them alone (fixes to input, audio or the menus) starts straight away.
-The translator changed on 2026-12-12 and a shader setting on 2026-12-14, so
-a build from before then needs one preload after updating.
+The translator and three shader settings changed on 2026-12-16, so a build
+from before 0.2.0 needs one preload after updating.
 
 Use the launcher or `PLAY_SCORPION.cmd`, not a bare `victory.exe preload`:
 the shader cache is keyed by the settings a start uses, so a bare preload
@@ -532,7 +567,7 @@ same place.
 | DLSS frame generation (RTX 40 and 50; F1, FRAME GEN TYPE) | Smoother than FSR 3, more than 2x on RTX 50 | Not available on RTX 20 and 30 |
 | Intel's XeSS frame generation in place of FSR 3 (`VICTORY_XESS_FG=2` with `VICTORY_FSR_FRAMEGEN=1`; `VICTORY_XESS_DIR` names the folder with Intel's `libxess_fg.dll` and `libxell.dll`) | Another 2x frame generator (3x and 4x on Intel Arc only); FSR 3 runs if Intel's files do not load | Works here at 2x, with ~0.1 ms of latency wait, but looked no better than FSR 3 on the RTX 2060 |
 | Series X profile (F1, CONSOLE) | Higher internal resolution | Needs more card memory; slower than Series S on 6 GB |
-| Ray tracing (F1, RAY TRACING) | Ray-traced light | Marked slow and unfinished in the menu |
+| Ray tracing (F1, HARDWARE RAY TRACING, then restart) | Ray-traced light and reflections on the card's own ray tracing cores | Slow and unfinished; its shaders are translated first, and it takes about 4 GB more RAM |
 
 **Reporting results**: open an issue in this repository with:
 
@@ -555,7 +590,8 @@ On top of VIctory-NVIDIA (merged up to 2026-12-01), measured on the PC below.
 | Change | What it does |
 | --- | --- |
 | **No white textures on 6 GB cards** | Upstream keeps 512 MB of the card's budget free of texture copies (`VICTORY_TEXTURE_KEEP_FREE_MB`). On a 6 GB card the rest of the card's memory already fills the budget less that reserve, so every new texture was refused: ground, foliage and skin drew white. This fork sets it to 0 |
-| **No green lights at night** | Headlights, tail lights, light bars and their glare drew neon green on the build of 2026-12-12. The cause was a new rounding of reciprocals in the shader translator (`VICTORY_RCP_NEAREST`), now off by default |
+| **No green lights at night** | Headlights, tail lights, light bars and their glare drew neon green on the build of 2026-12-12. The cause was a new rounding of reciprocals in the shader translator (`VICTORY_RCP_NEAREST`), now used in the reflection programs only |
+| **Clean reflections on cars and glass** | The pass that gives a reflection the sky's light where nothing on screen answers it runs again with ray tracing off. Left out since late November, it let old reflections stay: squares on windscreens, and daylight blotches on cars at night (`VICTORY_RAYMISS_KEEP=0` leaves it out again) |
 | **Texel lookups as before** | The title's texel lookup (XG `GetTexelCoordinate`) is refused again for XOR-swizzled textures, as before upstream PR #2468, from which skin turned patchy in a bisect (`VICTORY_XG_XOR_COORDINATES=1` answers them) |
 | **No game-ending texture copies** | Copies Direct3D 12 would refuse are made a way it allows, or left out: into or out of a texture held without its largest levels, between two families of compressed formats, and resolves the card cannot do. Each had ended sessions after an hour or two ("a host command list did not close"). If a list still fails, the crash record names its last copies |
 | **Crashes end at once** | When nothing handles a crash, the game ends as soon as the title's own crash handler has written its dump (which now keeps the title's data). Before, Windows began a full dump of the 26 GB process and nearly froze the PC (`VICTORY_SYSTEM_CRASH_REPORT=1` gives Windows its handling back) |
@@ -576,7 +612,7 @@ On top of VIctory-NVIDIA (merged up to 2026-12-01), measured on the PC below.
 | **Faster at the spawn** | `VICTORY_GUARD_HOT=50` and `VICTORY_AHEAD_GAP_KB=65536`: 7.9 -> 8.6 real fps. The launcher sets them; `PLAY_SCORPION.cmd` does not yet |
 | **~25 ms a frame faster in busy views** | `VICTORY_CARD_BUFFERS_MIN_KB=64`: title buffers under 1 MB are compared on the card instead of copied and compared on the CPU (120 -> 95 ms a frame at the same draw count) |
 | **Fewer memory-protection calls** | Neighbouring write-guarded blocks of title memory are opened in one call (`VICTORY_UNGUARD_RUNS`, on unless `0`) |
-| **Cheaper translated shaders** | Cheaper forms of the console's legacy multiply and four-dword loads, and a wave64 ballot loop that now translates on 32-lane cards |
+| **Cheaper translated shaders** | Cheaper forms of the console's legacy multiply and four-dword loads, and a wave64 ballot loop that now translates on 32-lane cards. Since 2026-12-16 also the card's own minimum, maximum and clamp (`VICTORY_RDNA_FLOAT=15`) and mesh programs that write only what their pixel program reads (`VICTORY_MESH_LINK=all`): about 8% less card time on one captured frame with the same picture, but only 8.4 real fps against 8.2 in busy places |
 | **Clean sound with frame generation** | The audio decoder runs in Windows' "Pro Audio" class at the highest priority (`VICTORY_AUDIO_PRIORITY=0` turns this off) |
 | **Sharper picture, no cost** | Output at the display's size instead of 1920x1080 stretched (the title renders 960x540 either way) |
 | **No shader preload after every rebuild** | The first-start preload is keyed by the translator's fingerprint, so a rebuild that leaves the translator alone starts in seconds. `VICTORY_PRELOAD_QUICK=1` warms only the pipelines earlier sessions used |
@@ -588,8 +624,9 @@ On top of VIctory-NVIDIA (merged up to 2026-12-01), measured on the PC below.
 switch, off:
 
 - `VICTORY_RCP_NEAREST=1` (reciprocals rounded to the nearest float where a
-  rounding reads them, meant for small squares in reflections): lights green
-  at night (above).
+  rounding reads them) in every program: lights green at night (above). It is
+  on for the reflection programs alone.
+- `VICTORY_SHADER_OPT=447` (wide pass off): bodies flicker black and white.
 - `VICTORY_ALIAS_TARGETS=1` (render targets share card memory as the
   console's do): about 0.3 GB less card memory, but the fps gain did not hold
   up in a second session, and that session lost the card after 2 h 24 min.
@@ -599,18 +636,14 @@ switch, off:
   refresh): refreshes 3-10 ms longer.
 - `VICTORY_GUARD_HOT_FRAMES`: at low frame rates it spirals, up to 250 ms
   frames.
-- `VICTORY_SUBMIT_SPLIT=1` (sending on a thread of its own) and
-  `VICTORY_TITLE_FENCE_WAIT=1` (the title's fence wait sleeps instead of
-  spinning): no gain; the second hung once.
+- `VICTORY_SUBMIT_SPLIT=1` (sending on a thread of its own): no gain.
 - `VICTORY_FSR_ASYNC=1` (FSR 3 on the async compute queue): now stable (the
   title's scene is handed over as a copy), but no gain.
-- Letting go of idle render targets: they are the title's working set, back
-  in use within minutes.
 - A leaner translation of the console's lane masks: branches cost at most ~5%,
   measured on the card.
 - Writing title memory straight into card memory: needs Resizable BAR, and the
-  RTX 2060's window is 256 MB (a way to get it without flashing: "What we are
-  working towards", 4).
+  RTX 2060's window is 256 MB (a way to get it without flashing:
+  [docs/resizable-bar.md](docs/resizable-bar.md)).
 - `VICTORY_SEND_CHANGED=1` (~110 ms a frame slower, 8 -> 4 fps) and
   `VICTORY_PORT_CONSTANTS=1` (13.6 ms slower): both stopped the neon green
   vehicles of older builds, which no longer show in play on the current build.
@@ -619,8 +652,7 @@ switch, off:
 - `VICTORY_LIST_PRIORITY=-1`: 7.4 fps against 7.9.
 - `VICTORY_EXACT_MERGE=pc`: right colours, 53 ms a frame slower (kept as a
   diagnostic switch).
-- `VICTORY_SYNC_FINE`, `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`,
-  `VICTORY_CARD_ALL`, and leaving out the slowest compute shader: within noise.
+- Leaving out the slowest compute shader: within noise.
 
 ## The PC it is measured on
 

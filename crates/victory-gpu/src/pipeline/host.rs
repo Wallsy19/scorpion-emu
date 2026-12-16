@@ -477,6 +477,31 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
+/// The mesh program and the pixel program it is drawn with, each translated for the other: the
+/// pixel program without the values it does not read, the mesh program writing the rest (its
+/// position alone where there is no pixel program). `None`, and why in the log, if either cannot be.
+fn linked_pair(
+    mesh: &Shader,
+    pixel: Option<&Shader>,
+    shaders: &[Arc<Shader>],
+) -> Option<(victory_shader::emit::HostShader, Option<victory_shader::emit::HostShader>)> {
+    use crate::shader_cache::{MeshLink, linked_shader};
+    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pixel = pixel
+        .map(|p| linked_shader(&p.container, MeshLink::Pixel { masked: p.masked }))
+        .transpose()
+        .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
+        .ok()?;
+    let read = pixel.as_ref().map(|p| p.dxil.as_slice());
+    let mesh = linked_shader(&mesh.container, MeshLink::Mesh(read))
+        .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
+        .ok()?;
+    let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if made == 1 || made.is_multiple_of(500) {
+        tracing::info!(made, "mesh programs linked to the pixel program they are drawn with (VICTORY_MESH_LINK)");
+    }
+    Some((mesh, pixel))
+}
 /// The dwords of a root signature's 64 these parameters take.
 fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
     params
@@ -855,30 +880,26 @@ impl HostPipeline {
             let linked_ps;
             let mut ms = code(0);
             let mut ps = code(1);
-            if mesh_shader.translated()?.mesh_requires_link {
-                use crate::shader_cache::{linked_shader, MeshLink};
-                linked_ps = stages
-                    .get(1)
-                    .map(|(pixel, _)| {
-                        linked_shader(
-                            &pixel.container,
-                            MeshLink::Pixel { masked: pixel.masked },
-                        )
-                    })
-                    .transpose()
-                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
-                    .ok()?;
-                let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
-                linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
-                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
-                    .ok()?;
-                let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
-                };
-                ms = bytecode(&linked_ms.dxil);
-                if let Some(shader) = &linked_ps {
-                    ps = bytecode(&shader.dxil);
+            let must_link = mesh_shader.translated()?.mesh_requires_link;
+            if must_link || crate::pipeline::mesh_link_all() {
+                let pixel = stages.get(1).map(|(pixel, _)| &***pixel);
+                match linked_pair(mesh_shader, pixel, shaders) {
+                    Some((mesh, pixel)) => {
+                        let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: bytes.as_ptr().cast(),
+                            BytecodeLength: bytes.len(),
+                        };
+                        linked_ms = mesh;
+                        linked_ps = pixel;
+                        ms = bytecode(&linked_ms.dxil);
+                        if let Some(shader) = &linked_ps {
+                            ps = bytecode(&shader.dxil);
+                        }
+                    }
+                    // Too much for the host as it is: no pipeline without the link.
+                    None if must_link => return None,
+                    // It draws as before, with every value written.
+                    None => {}
                 }
             }
             let name = super::library::name(

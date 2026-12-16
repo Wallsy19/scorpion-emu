@@ -21,10 +21,13 @@ go up.
 1. Check [docs/troubleshooting.md](docs/troubleshooting.md), then try the latest release.
 2. Search the open and closed issues. If yours is open, add your logs and
    hardware there instead of opening another.
-3. Otherwise, open one issue per problem, with both logs (see the top of the
-   [README](README.md)), your GPU, Windows version and release.
+3. Otherwise, open one issue per problem, with the logs
+   [docs/troubleshooting.md](docs/troubleshooting.md) names, your GPU, Windows
+   version and release. The launcher's **Dev launch**, then **Report a
+   problem**, fills these in.
 
-Ask questions in [Discussions](https://github.com/trustno1-coder/VIctory-NVIDIA/discussions).
+Ask questions and share ideas in
+[Discussions](https://github.com/Wallsy19/scorpion-emu/discussions). Keep issues for faults.
 
 ## Sending a pull request
 
@@ -34,8 +37,8 @@ Ask questions in [Discussions](https://github.com/trustno1-coder/VIctory-NVIDIA/
    early. A claim only tells others you're working on it; it doesn't reserve the issue.
 3. Make one change per pull request, on a branch from the latest `main`.
 4. Fill in the template. If it fixes an issue, write `Fixes #123`. Start the title
-   with tags such as `[pr-fix][memory]`, which a bot turns into
-   [labels](https://github.com/trustno1-coder/VIctory-NVIDIA/labels).
+   with tags such as `[bug]` or `[documentation]`: a bot turns those that match
+   one of this repository's [labels](https://github.com/Wallsy19/scorpion-emu/labels) into labels.
 5. Say what you tested and what you didn't. For speed claims, give before and
    after numbers from the same scene, settings and hardware.
 6. Before opening another, update or close any of yours that conflict with `main`,

@@ -24,6 +24,28 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCSTR, s, w};
 
+/// Microsoft's newer Direct3D 12 runtime, from `D3D12\` beside this test's
+/// executable in `deps`, with `VICTORY_TEST_AGILITY=1` (build.rs exports
+/// these), as for the unit tests (lib.rs `agility`): Windows 10's own stops
+/// at shader model 6.5 and refuses the 6.6 mesh pipeline below.
+mod agility {
+    #[unsafe(no_mangle)]
+    #[used]
+    #[allow(non_upper_case_globals)]
+    pub static D3D12SDKVersion: u32 = 614;
+
+    /// A pointer to the path, as Direct3D 12 reads it.
+    #[repr(transparent)]
+    pub struct Path(*const u8);
+    // SAFETY: a pointer to a static string, never written.
+    unsafe impl Sync for Path {}
+
+    #[unsafe(no_mangle)]
+    #[used]
+    #[allow(non_upper_case_globals)]
+    pub static D3D12SDKPath: Path = Path(b".\\D3D12\\\0".as_ptr());
+}
+
 const SIZE: u32 = 128;
 
 fn enhanced_barriers(device: &ID3D12Device) -> bool {

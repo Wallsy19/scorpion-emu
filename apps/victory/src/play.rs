@@ -78,13 +78,21 @@ const SETTINGS: &[(&str, &str)] = &[
     // 1,000 draws against 9.10, back to back on the same drive (2026-11-30). The pink flicker seen
     // then was in both runs. Its translations are their own cache entries (one preload).
     ("VICTORY_HOST_RDNA", "1"),
-    ("VICTORY_RDNA_FLOAT", "2"),
-    // Not the reciprocal rounded to nearest where a rounding reads it (VICTORY_RCP_NEAREST, on in
-    // the translator): with it, headlights, tail lights, light bars and their glare drew neon
-    // green at night on an RTX 2060 (runs 100-101, 2026-12-12/13), and without it they were red
-    // again (run 102, 2026-12-14). Set here, not in the translator, so the translations run 102
-    // made are the ones used (no preload). `--set VICTORY_RCP_NEAREST=1` turns it on.
-    ("VICTORY_RCP_NEAREST", "0"),
+    // The host's own minimum, maximum, median and fraction where they differ from the console's
+    // only in a zero's sign or at a tiny negative (VICTORY_RDNA_FLOAT's bits), plain
+    // multiplications for the console's legacy ones (VICTORY_LEGACY_MUL), and every mesh program
+    // linked to the pixel program it is drawn with, so that it writes only what that one reads
+    // (VICTORY_MESH_LINK). One captured frame on an RTX 2060, turn by turn: about 8% less of the
+    // card's time for the three together, and the same picture.
+    ("VICTORY_RDNA_FLOAT", "15"),
+    ("VICTORY_LEGACY_MUL", "ieee"),
+    ("VICTORY_MESH_LINK", "all"),
+    // The reciprocal rounded to nearest where a rounding reads it (VICTORY_RCP_NEAREST) in the
+    // reflections' programs alone, against squares of four texels in the reflections on glass.
+    // In every program (`1`) headlights, tail lights, light bars and their glare drew neon green
+    // at night on an RTX 2060 (runs 100-101, 2026-12-12/13), and without it they were red again
+    // (run 102, 2026-12-14). `0`: in none.
+    ("VICTORY_RCP_NEAREST", "CS_TemporalResolve+CS_SpatialFilter+CS_GenerateRay+CS_DeferredFallbacks"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_UPLOAD_AHEAD", "1"),

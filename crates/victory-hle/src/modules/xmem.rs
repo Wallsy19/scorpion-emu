@@ -5562,8 +5562,9 @@ mod tests {
         }
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let refused = std::sync::Arc::new(AtomicU64::new(0));
+        let read = std::sync::Arc::new(AtomicU64::new(0));
         let apart = {
-            let (stop, refused) = (stop.clone(), refused.clone());
+            let (stop, refused, read) = (stop.clone(), refused.clone(), read.clone());
             std::thread::spawn(move || {
                 let mut reads = 0u64;
                 while reads == 0 || !stop.load(Ordering::Relaxed) {
@@ -5574,6 +5575,7 @@ mod tests {
                     // SAFETY: the view is never changed.
                     assert_eq!(unsafe { (x as *const u8).read_volatile() }, 1);
                     reads += 1;
+                    read.fetch_add(1, Ordering::Relaxed);
                 }
                 reads
             })
@@ -5591,13 +5593,27 @@ mod tests {
                 reads
             })
         };
-        for _ in 0..2000 {
-            assert_eq!(XMemMapPhysicalPages(y as *mut c_void, 3, pages[3..].as_ptr()) as usize, y);
+        // Other tests in this process change the whole of title memory at
+        // once now and then (`map_aliases_by_page` looks at its sources so),
+        // and a read apart waits for those too: 5 of 6 full parallel runs met
+        // one in a single round. So rounds: one in which the reader apart
+        // read and never waited is enough. A read that waits for this test's
+        // own remapping waits in every round.
+        let mut clean = false;
+        for _ in 0..20 {
+            let (refused_before, read_before) = (refused.load(Ordering::Relaxed), read.load(Ordering::Relaxed));
+            for _ in 0..2000 {
+                assert_eq!(XMemMapPhysicalPages(y as *mut c_void, 3, pages[3..].as_ptr()) as usize, y);
+            }
+            if refused.load(Ordering::Relaxed) == refused_before && read.load(Ordering::Relaxed) > read_before {
+                clean = true;
+                break;
+            }
         }
         stop.store(true, Ordering::Relaxed);
         assert!(apart.join().expect("the reader apart never faulted") > 0);
         assert!(meeting.join().expect("the reader of the remapped view never faulted") > 0);
-        assert_eq!(refused.load(Ordering::Relaxed), 0, "a read apart from the remapping had to wait");
+        assert!(clean, "a read apart from the remapping had to wait in every round");
         assert_eq!(XMemMapPhysicalPages(a, 6, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
     }

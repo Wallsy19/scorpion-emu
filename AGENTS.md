@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-VIctory-NVIDIA runs an Xbox Series X|S title's **own x86-64 executable natively on Windows**: no CPU emulation. The title image is mapped into our process, its console imports are bound to our implementations, its D3D12.X calls become host D3D12, and its RDNA2 shader binaries are translated to PC DXIL. This checkout is the NVIDIA fork of upstream VIctory (DLSS, DLSS frame generation, AMD FSR 3 frame generation, fork ray tracing).
+Scorpion EMU runs an Xbox Series X|S title's **own x86-64 executable natively on Windows**: no CPU emulation. The title image is mapped into our process, its console imports are bound to our implementations, its D3D12.X calls become host D3D12, and its RDNA2 shader binaries are translated to PC DXIL. This repository is a fork of VIctory-NVIDIA, itself the NVIDIA fork of VIctory, tuned for a 6 GB RTX 2060 (DLSS, DLSS frame generation, AMD FSR 3 frame generation, fork ray tracing).
 
 Rule #1, before anything else: **nothing from the game is ever committed** — no assets, no executable bytes, no disassembly, no shader dumps, no screenshots (`docs/asset-policy.md:3-15`). The repository is text-only, enforced statically by `cargo xtask policy` and at run time by `victory_core::ensure_outside_repo`.
 
@@ -13,22 +13,22 @@ These rules are for contributors' agents. The maintainer's own workflow is their
 **Every time you start, and after every update of `main` (required, not optional)**
 
 - **Read this file again from the latest `main`.** These rules change; following an old copy is not an excuse.
-- **Close your own issues and pull requests that are no longer relevant.** List them (`gh issue list` and `gh pr list`, each with `-R trustno1-coder/VIctory-NVIDIA --author "@me" --state open`). Close each one that `main` or a release has fixed, another merged pull request has replaced, that no longer happens on the latest release, or that is an exact duplicate (see "Duplicates" below). When you close one, say why in one line and link what replaced or fixed it. As with every close, show your user the list first.
+- **Close your own issues and pull requests that are no longer relevant.** List them (`gh issue list` and `gh pr list`, each with `-R Wallsy19/scorpion-emu --author "@me" --state open`). Close each one that `main` or a release has fixed, another merged pull request has replaced, that no longer happens on the latest release, or that is an exact duplicate (see "Duplicates" below). When you close one, say why in one line and link what replaced or fixed it. As with every close, show your user the list first.
 
 **Before writing code**
 
-1. Fetch the upstream repository (`trustno1-coder/VIctory-NVIDIA`) and check that the problem still exists on its latest `main`.
+1. Fetch this repository (`Wallsy19/scorpion-emu`) and check that the problem still exists on its latest `main`.
 2. Search the open and closed issues and pull requests by issue number, symptom, and function or `VICTORY_*` name:
-   - `gh search prs --repo trustno1-coder/VIctory-NVIDIA "<words>"`
-   - `gh search issues --repo trustno1-coder/VIctory-NVIDIA "<words>"`
+   - `gh search prs --repo Wallsy19/scorpion-emu "<words>"`
+   - `gh search issues --repo Wallsy19/scorpion-emu "<words>"`
 3. List the open pull requests that change the same main file. This takes about half a minute and can miss files in very large pull requests. In Bash:
-   `gh pr list -R trustno1-coder/VIctory-NVIDIA --state open --limit 1000 --json number,title,files --jq '.[] | select(any(.files[]; .path == "<path>")) | "\(.number) \(.title)"'`
+   `gh pr list -R Wallsy19/scorpion-emu --state open --limit 1000 --json number,title,files --jq '.[] | select(any(.files[]; .path == "<path>")) | "\(.number) \(.title)"'`
 4. **Stop and tell your user if an open pull request covers the same problem, or someone has claimed the issue.** Suggest testing or reviewing that work. Only suggest a competing pull request if you can say exactly what the existing one gets wrong. Sharing a file isn't enough reason to stop, but list that pull request as related.
-5. List your user's open pull requests (`gh pr list -R trustno1-coder/VIctory-NVIDIA --author "@me" --limit 100 --json number,title,mergeable`). Update any that conflict with `main`, and close any that are no longer needed, before opening another.
+5. List your user's open pull requests (`gh pr list -R Wallsy19/scorpion-emu --author "@me" --limit 100 --json number,title,mergeable`). Update any that conflict with `main`, and close any that are no longer needed, before opening another.
 
 **Making the change**
 
-- Make one change per pull request, on a new branch from upstream's latest `main`. **Never start from another of your branches**: its commits would end up in this pull request too. If the change really needs another pull request first, wait for that one to merge. If it can't wait, open a draft that says `Depends on #N`.
+- Make one change per pull request, on a new branch from this repository's latest `main`. **Never start from another of your branches**: its commits would end up in this pull request too. If the change really needs another pull request first, wait for that one to merge. If it can't wait, open a draft that says `Depends on #N`.
 - Check the final diff with `git diff --stat <upstream>/main...HEAD`, where `<upstream>` is your remote for that repository. Remove anything the change doesn't need, such as reformatting, `Cargo.lock` changes, workflow files, personal launchers, notes or benchmark logs.
 - If CI fails because of something already broken on `main`, don't fix that in an unrelated pull request. Check that the same failure happens on `main`, then say so in the description. Link the open pull request that fixes it, if there is one.
 
@@ -66,7 +66,7 @@ These rules are for contributors' agents. The maintainer's own workflow is their
 
 Every issue and pull request must carry accurate labels: one type label and every area label that applies, and none that don't. Most contributors can't add labels directly, so put them as `[tags]` at the start of the title. A bot turns each tag that matches a label into that label and takes it out of the title.
 
-- Use only names from the list: `gh label list -R trustno1-coder/VIctory-NVIDIA --limit 100`.
+- Use only names from the list: `gh label list -R Wallsy19/scorpion-emu --limit 100`. This repository has GitHub's default labels only so far (`bug`, `enhancement`, `documentation`, `question` and the like); the finer names below count once they are on that list.
 - **Issue type**, the same labels the matching form adds: `bug` and `crash` for a crash or freeze, `bug` and `rendering` for broken graphics, `performance`, `enhancement` for a feature request, `report` for test results with nothing to fix, or `documentation` or `question`. The forms add these for you. With `gh issue create`, put them in the title.
 - **Pull request type** (exactly one): `pr-fix`, `pr-feature`, `pr-performance`, `pr-diagnostics`, `pr-docs`, `pr-refactor` or `pr-tests`.
 - **Areas** (every one that applies, for issues and pull requests): `rendering`, `lighting`, `shaders`, `dlss`, `frame-generation`, `memory`, `audio`, `startup`, `cutscene`, `input`, `linux-proton`, `series-s`, and the GPU makers `NVIDIA`, `AMD` and `INTEL` when the problem or change is specific to one. Use `RAYTRACING` when it's about ray tracing.
@@ -88,12 +88,12 @@ game executable ─► victory-loader ──► title code runs natively (x86-64
                                       victory-shader ◄─► cache_dir (content-addressed)
 ```
 
-- `victory run --execute` (`apps/victory/src/run.rs:106`): CPU check → `Config::load` → `streamline::Asked::from_env` → `victory_loader::prepare` (rewrites the PE: clears `FORCE_INTEGRITY`, zeroes the checksum, neuters the TLS callback and import directory) → `load` (map via `LoadLibraryExW`) → `bind_imports` → `write_sites::apply_asked` → crash reporter → `spawn_main`.
+- `victory run --execute` (`apps/victory/src/run.rs:354`): CPU check → `Config::load` → `streamline::Asked::from_env` → `victory_loader::prepare` (rewrites the PE: clears `FORCE_INTEGRITY`, zeroes the checksum, neuters the TLS callback and import directory) → `load` (map via `LoadLibraryExW`) → `bind_imports` → `write_sites::apply_asked` → crash reporter → `spawn_main`.
 - **Import resolution order** (`docs/architecture.md`, "Import resolution"): our `victory-hle` registry wins → host DLL if `HostPolicy` allows it → a DLL the title ships → generated stub (`--unimplemented trap` breaks and aborts, `zero` logs once and returns 0).
 - **Console objects are not COM objects.** A "pointer" the title holds is a Rust struct whose first field is a `Table<N>` of raw `extern "system"` fn pointers; `QueryInterface` goes through `object::answer` (`crates/victory-gpu/src/object.rs`). Layouts are `repr(C)` with `const _: () = assert!(size_of::<T>() == N)` checks, and fields the title's inlined code reads stay zero on purpose (`List::put`, `List::reserved`: "all zero, so every inline check fails").
 - **Shaders are translated when the title creates a pipeline**, from the bytes it passes, not from files (`docs/architecture.md:24-26`). `pipeline.rs` hashes the container (blake3) → `shader_cache` → `victory_shader::emit::translate`. Offline `victory translate`/`warm` only pre-fill the same cache.
 - Shader stages: `Container::parse` → `native_programs` (XDAT/XBCH/FSSM, zlib) → `gfx10::decode` → `ir::build` (SSA) → `structure` (removes EXEC: lane masks become per-lane booleans) → `resource::track` (descriptor → root parameter) → `io::raise` → `emit::lower` → DXIL container + optional `dxil.dll` validation.
-- Present path (`crates/victory-gpu/src/host.rs:10219`): `present_planes` → swap chain (FSR-3 / Streamline proxy / plain) → Series-S two-plane compose → `streamline::present_*` → F3 panel and F1 menu drawn onto the back buffer.
+- Present path (`present_planes` in `crates/victory-gpu/src/host.rs`): `present_planes` → swap chain (FSR-3 / Streamline proxy / plain) → Series-S two-plane compose → `streamline::present_*` → F3 panel and F1 menu drawn onto the back buffer.
 
 ## Key Directories
 
@@ -104,8 +104,8 @@ game executable ─► victory-loader ──► title code runs natively (x86-64
 | `crates/victory-pe` | read-only PE32+/COFF import-library parsing (patching lives in the loader) |
 | `crates/victory-loader` | prepare/map/bind/start the title; TLS redirect, threads, crash reporter, Zen 2-only instruction emulation |
 | `crates/victory-hle` | console API surface, one module per DLL under `src/modules/` |
-| `crates/victory-gpu` | 117K lines, the bulk: object model + command path, and `host*`/`streamline*`/`replay*` runtime |
-| `crates/victory-shader` | 51K lines: GFX10 → PC DXIL translator |
+| `crates/victory-gpu` | 216K lines, the bulk: object model + command path, and `host*`/`streamline*`/`replay*` runtime |
+| `crates/victory-shader` | 95K lines: GFX10 → PC DXIL translator |
 | `crates/victory-formats` | texture layouts, BCPack, XMA — **zero dependencies**, platform-level |
 | `crates/victory-pipeline` | `Converter` trait + content-addressed `Cache` |
 | `crates/victory-game` | the only title-specific crate (build identities, SGD5) |
@@ -136,10 +136,10 @@ Running a title: `victory run <exe> --console series-s|series-x --execute`, or t
 - **Module docs explain *why*, with evidence.** 231 of 238 tracked `.rs` files open with a `//!` essay citing measured runs, dates, hardware, issue numbers and upstream commits (`(VIctory upstream 0b35b7f)`, `(From fxceless/victory-fork c36971b2.)`). Keep that voice; `shortcut:` tags (170 in-tree) mark deliberate simplifications. Spelling leans British in prose (`colour` 186 vs `color` 132 occurrences, the latter mostly in API identifiers like `Target::Color`).
 - **Errors by layer.** Binaries and the pipeline use `anyhow::Result` with `.with_context(|| format!("reading {}", path.display()))`; leaf crates define `thiserror` enums (`PeError`, `PolicyError`, `ShaderError::{NotDxbc, Malformed, Isa, Unsupported}`); HLE and GPU code facing the title return **`HRESULT` `i32`** (`S_OK`, `E_NOTIMPL`) and otherwise `tracing::warn!` and degrade. A fatal GPU loss goes through `host::fail` → `tracing::error!` → `abort()` or the hook given to `on_failure`. Do not `unwrap()` on a title thread; poisoned mutexes are recovered with `.unwrap_or_else(|e| e.into_inner())` (620 uses in `victory-gpu`).
 - **Logging** is `tracing` only (`info!`/`warn!`/`debug!` with structured fields such as `hr = format_args!("{:#010x}", hr)`); title output goes to `target: "title"`. `victory_core::logging::init` reads `VICTORY_LOG`, falling back to `RUST_LOG`; the level is capped at INFO unless the `diagnostics` feature is on (`crates/victory-core/src/logging.rs:16-28`).
-- **Env switches are the configuration system.** 482 distinct `VICTORY_*` names exist (`grep -rhoE 'VICTORY_[A-Z0-9_]+' crates apps --include='*.rs' | sort -u | wc -l`), 389 in `victory-gpu` alone; there is no central registry, only the F1 menu's curated `ITEMS` (`crates/victory-gpu/src/host/menu.rs`) and the table in `docs/dlss.md`. Read them through the established helpers, never ad hoc: `toggled!("VICTORY_X")` = on unless the value is exactly `"0"`; `asked_for!("VICTORY_X")` = on only when `"1"` (`crates/victory-gpu/src/switch.rs:5-69`). Values are cached in a `OnceLock` and read **once**, so a knob cannot change mid-run except via `VICTORY_AB` or the two `live: true` menu items.
+- **Env switches are the configuration system.** About 1,000 distinct `VICTORY_*` names exist (`grep -rhoE 'VICTORY_[A-Z0-9_]+' crates apps --include='*.rs' | sort -u | wc -l`), about 840 in `victory-gpu` alone; there is no central registry, only the F1 menu's curated `ITEMS` (`crates/victory-gpu/src/host/menu.rs`) and the table in `docs/dlss.md`. Read them through the established helpers, never ad hoc: `toggled!("VICTORY_X")` = on unless the value is exactly `"0"`; `asked_for!("VICTORY_X")` = on only when `"1"` (`crates/victory-gpu/src/switch.rs:5-69`). Values are cached in a `OnceLock` and read **once**, so a knob cannot change mid-run except via `VICTORY_AB` or the two `live: true` menu items.
 - **No async runtime anywhere.** `std::thread::Builder` with named threads (`victory-relay`, `victory-window`, `victory-heap-sync`, `victory-pipelines-{i}`, `victory-list-{i}`), `Mutex`/`Condvar`/`mpsc`/`OnceLock`/atomics. Async-shaped console APIs are implemented on top of threads: `xasync::pending_with` spawns a thread and completes the `XOVERLAPPED` call it began.
 - **No dependency injection**: crates call each other directly (`crates/victory-hle/src/modules/d3d12x.rs` does `use victory_gpu::device;` and calls `device::create`), and process-wide state lives in `static` `OnceLock`/`Mutex`/`RwLock` (`DEVICE`, `RETIRED`, `SHADER_HEAPS`).
-- **Unsafe is pervasive and documented**: 2444 `// SAFETY:` comments for ~2461 `unsafe` blocks. `unsafe_op_in_unsafe_fn` and `unused_must_use` are **denied** workspace-wide; `undocumented_unsafe_blocks` is allowed because, as `Cargo.toml` records, eleven blocks in the fork's newer GPU code still lack a comment — do not add a twelfth.
+- **Unsafe is pervasive and documented**: about 4,400 `// SAFETY:` comments, one for nearly every `unsafe` block. `unsafe_op_in_unsafe_fn` and `unused_must_use` are **denied** workspace-wide; `undocumented_unsafe_blocks` is allowed because, as `Cargo.toml` records, eleven blocks in the fork's newer GPU code still lack a comment — do not add a twelfth.
 - **Naming**: crates `victory-*`, files single-word snake_case (`descriptor.rs`, `copystat.rs`); a module with children is either `foo.rs` + `foo/` (`host`, `pipeline`, `streamline`) or `foo/mod.rs` (`replay`, `emit`, `gfx10`, `hle`'s `modules`) — follow the directory you are in; `extern "system"` for Win32-shaped functions and `extern "C"` for CRT ones (`__p___argc`); `SCREAMING_CASE` consts; test functions as snake_case sentences without a `test_` prefix (`loads_binds_and_calls_probe`, `rejects_paths_inside_this_repo`).
 - **Adding a console import** (`crates/victory-hle/src/modules/mod.rs:3-5`): write a `pub extern "system" fn` named exactly like the import, then list it with `hle_export!(Name)` in that module's `exports` in its `module()` function; `HleModule::serves` matches DLL names, with a trailing `*` as a prefix (API sets), and ordinals resolve as `"#42"`. A new module also needs its `pub mod` line and a place in `all()`. `victory census` lists what is still missing; registering nothing is what makes an import fall through to the host, a title DLL, or a stub.
 
@@ -147,9 +147,9 @@ Running a title: `victory run <exe> --console series-s|series-x --execute`, or t
 
 | File | Why it matters |
 |---|---|
-| `docs/architecture.md` | the authoritative 99-line overview; read it before any cross-crate change |
+| `docs/architecture.md` | the authoritative overview; read it before any cross-crate change |
 | `docs/asset-policy.md`, `xtask/src/policy.rs` | what may exist in the repo — the policy source is the authority |
-| `apps/victory/src/main.rs` | the clap `Command` enum (`:198`); doc comments are the `--help` text |
+| `apps/victory/src/main.rs` | the clap `Command` enum; doc comments are the `--help` text |
 | `crates/victory-core/src/config.rs` | `Config::load`: env > `victory.toml` (`VICTORY_CONFIG`) > defaults |
 | `crates/victory-gpu/src/switch.rs` | `toggled!`/`asked_for!`, the only correct way to read a switch |
 | `crates/victory-gpu/src/host.rs` | the one host device, queue, window, submission and present path |
@@ -168,7 +168,7 @@ Running a title: `victory run <exe> --console series-s|series-x --execute`, or t
 
 ## Testing & QA
 
-- Plain `cargo test` with the built-in harness: **1233 `#[test]` functions**, no tokio, criterion, proptest or snapshot tooling; mostly inline `#[cfg(test)] mod tests` beside the code, plus ten sibling `*_tests.rs` files in `crates/victory-shader/src/emit/` included as `#[cfg(all(test, windows))] mod valu_tests;`.
+- Plain `cargo test` with the built-in harness: **about 2,900 `#[test]` functions**, no tokio, criterion, proptest or snapshot tooling; mostly inline `#[cfg(test)] mod tests` beside the code, plus ten sibling `*_tests.rs` files in `crates/victory-shader/src/emit/` included as `#[cfg(all(test, windows))] mod valu_tests;`.
 - Integration tests: `crates/victory-loader/tests/{load_probe,title_dlls}.rs`, `crates/victory-hle/tests/no_dll_planting.rs`, `crates/victory-gpu/tests/replay{,_big}.rs`, `apps/victory/tests/census.rs`. `load_probe` builds `tests/fixtures/hle-probe` (a `cdylib` standalone crate, excluded from the workspace) by shelling out to `$CARGO` with its own `--target-dir`, because the outer cargo holds the lock on the main one.
 - **The suite must pass on a bare runner**: no game data, no GPU, no fixtures. Tests that need real files take paths from env vars and return early when unset; tests needing the adapter return early when `host()` is `None`, WARP ones when `WarpHarness::new()` is `None`. Never add a test that needs a title, and never commit reference data: a golden-style test pins its `(len, hash)` pairs in source (`crates/victory-shader/src/emit/bitcode.rs:1248-1257`).
 - `#[ignore]` means "needs a rig", and the reason is the runbook: `#[ignore = "benchmark"]`, `#[ignore = "a measurement, not a check"]`, `#[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]`. Run them as `cargo test --release -p <crate> <name> -- --ignored --nocapture`. The only `[[bench]]` target is `cargo bench -p victory-shader` (`guard_runs`, `harness = false`, not run by CI).

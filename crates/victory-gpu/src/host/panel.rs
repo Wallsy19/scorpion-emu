@@ -202,7 +202,7 @@ fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colo
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 11;
+const COUNTERS: usize = 13;
 
 impl Counters {
     fn now() -> Counters {
@@ -224,6 +224,8 @@ impl Counters {
             crate::draw::dropped_now(),
             recording,
             crate::draw::drawn(),
+            crate::pipeline::left_out_all(),
+            crate::list::indirect_all(),
         ])
     }
 
@@ -372,7 +374,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
         generated(fps, crate::streamline::framegen_reading()),
         rays.to_owned(),
         format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
+        format!("DRAWS {:.0}  DROPPED {:.0}  LEFT OUT {:.0}", c[10], (c[8] + c[12] - c[11]).max(0.0), c[11]),
         format!("RAM {:.1} GB", gb(private)),
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
         cpu,
@@ -933,7 +935,9 @@ impl Advisor {
             gpu_ms: ms - (c[1] / 1e3).min(ms),
             wait_ms: c[3] / 1e3,
             making: crate::pipeline::making(),
-            dropped: c[8],
+            // Those left out on purpose (`VICTORY_LEAVE_OUT`, F1's FACE RELOCATION
+            // AND HEAT HAZE) are not the ones the note is about.
+            dropped: (c[8] + c[12] - c[11]).max(0.0),
             vram: gb(used),
             budget: gb(budget),
             cap: cap.unwrap_or(0.0),

@@ -149,19 +149,42 @@ unsafe fn physical_chunks(map: *const u8) -> impl Iterator<Item = (u64, u64)> {
 }
 
 /// In place of the making of a buffer object: the function, then what it made.
+/// Also heard for the final ranges of the write-combined heap (`crate::wc_final`).
 extern "system" fn created(buffer: *const u8, init: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(*const u8, usize) -> u64 = unsafe { original(CREATE) };
+    // Read before the call (`rage_buffer_init_data`: +0 a source, +0x10
+    // memory to make the buffer at): whether the creation allocates the
+    // buffer's memory, and copies bytes in.
+    let (allocates, data) = if init == 0 {
+        (true, false)
+    } else {
+        // SAFETY: the initial data the title passed, alive for this call.
+        unsafe { (((init + 0x10) as *const u64).read_unaligned() == 0, (init as *const u64).read_unaligned() != 0) }
+    };
     let result = original(buffer, init);
-    if result & 0xFF != 0
-        && pieces::on()
-        && let Some(windows) = windows()
-    {
-        // SAFETY: the object the title passed, alive for this call.
-        let made = unsafe { buffer_at(buffer) };
-        pieces::made(windows, made.memory, made.bytes, made.bind);
+    if result & 0xFF != 0 {
+        if pieces::on()
+            && let Some(windows) = windows()
+        {
+            // SAFETY: the object the title passed, alive for this call.
+            let made = unsafe { buffer_at(buffer) };
+            pieces::made(windows, made.memory, made.bytes, made.bind);
+        }
+        if allocates {
+            // SAFETY: as above.
+            unsafe { crate::wc_final::created(buffer, data) };
+        }
     }
     result
+}
+
+/// Whether the creation of buffer objects is detoured (for either user).
+static CREATE_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `install` detoured the creation of buffer objects.
+pub(crate) fn create_hooked() -> bool {
+    CREATE_IN.load(Ordering::Acquire)
 }
 
 /// In place of the end of a placement: the function, then the chunks.
@@ -222,7 +245,10 @@ extern "system" fn releasing_map(manager: usize, map: *const u8) -> u64 {
 /// # Safety
 /// The image at `base` is mapped and bound, and no title thread runs yet.
 pub unsafe fn install(base: usize, hash_hex: &str) {
-    if !pieces::wanted() {
+    // The creation is detoured for the write-combined heap's final ranges
+    // too (`crate::wc_final`), with or without the geometry.
+    let geometry = pieces::wanted();
+    if !geometry && !victory_gpu::finals::wanted() {
         return;
     }
     if !hash_hex.eq_ignore_ascii_case(BUILD) {
@@ -240,14 +266,22 @@ pub unsafe fn install(base: usize, hash_hex: &str) {
         ("a resource placed", &t.place, placing as *const () as usize, PLACE),
     ];
     for (name, f, hook, row) in detours {
+        if !geometry && row != CREATE {
+            continue;
+        }
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         if let Err(e) = unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
             tracing::warn!("streamed geometry: {name} at title+{:#x} not hooked: {e}; no piece is made", f.rva);
             return;
         }
+        if row == CREATE {
+            CREATE_IN.store(true, Ordering::Release);
+        }
     }
-    pieces::hooked();
+    if geometry {
+        pieces::hooked();
+    }
 }
 
 #[cfg(test)]

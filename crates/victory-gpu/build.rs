@@ -314,8 +314,10 @@ fn main() {
         }
     });
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
-    // `VICTORY_TEST_AGILITY=1`, for `cargo test -p victory-gpu --lib` only, as
-    // victory-shader's build.rs does (lib.rs `agility`).
+    // `VICTORY_TEST_AGILITY=1`, for `cargo test -p victory-gpu --lib` and
+    // `--test replay` only (lib.rs and tests/replay.rs `agility` hold what is
+    // exported; other targets lack it and do not link), as victory-shader's
+    // build.rs does.
     println!("cargo:rerun-if-env-changed=VICTORY_TEST_AGILITY");
     if std::env::var("VICTORY_TEST_AGILITY").as_deref() == Ok("1")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")

@@ -47,7 +47,7 @@ use cube_array::cube_arrays;
 mod trips;
 
 mod mesh_exact;
-mod rcp;
+pub(super) mod rcp;
 pub(super) mod direct;
 
 type Why = &'static str;

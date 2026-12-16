@@ -284,7 +284,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.table_cbvs);
     crate::hwrt::note_program(container, &host.ray_queries);
     let mesh_requires_link = host.stage == HwStage::Ms
-        && victory_shader::emit::mesh_link_enabled()
+        && (mesh_link_all() || victory_shader::emit::mesh_link_enabled())
         && victory_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
     Ok(Translated {
         mesh_requires_link,
@@ -297,6 +297,21 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         writes,
         picks: Default::default(),
     })
+}
+
+/// `VICTORY_MESH_LINK=all`: every mesh program is linked to the pixel program it
+/// is drawn with, not the oversized ones alone (`1`): it writes the values that
+/// program reads and no others, or its position alone where there is none. The
+/// picture is the same; the card holds less for each group in flight (RTX 2060,
+/// a recorded frame replayed: the title's mesh draws 121 -> 115 ms, 2026-12-16).
+#[cfg(windows)]
+pub(crate) fn mesh_link_all() -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| std::env::var_os("VICTORY_MESH_LINK").is_some_and(|v| v == "all"))
+}
+#[cfg(not(windows))]
+fn mesh_link_all() -> bool {
+    false
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
@@ -630,6 +645,18 @@ pub(crate) fn making() -> u64 {
 #[cfg(windows)]
 pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
+}
+
+/// Counts one more of them.
+#[cfg(windows)]
+pub(crate) fn note_left_out() {
+    make::note_left_out();
+}
+
+/// The same since the start, never taken (the panel's counters).
+#[cfg(windows)]
+pub(crate) fn left_out_all() -> u64 {
+    make::left_out_all()
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason

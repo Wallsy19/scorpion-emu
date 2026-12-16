@@ -154,6 +154,8 @@ pub(crate) struct Shadow {
     before_me: Mutex<Vec<std::sync::Weak<Shadow>>>,
     /// With [`grow`]: a longer window took this one's place ([`TAKEN_OVER`]).
     taken_over: std::sync::atomic::AtomicBool,
+    /// What this copy holds of the title's final ranges (`crate::finals`).
+    held: crate::finals::Held,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -6502,6 +6504,7 @@ impl Shadow {
             fallback: (0, crate::residency::Fallback::ViewCopy),
             before_me: Mutex::default(),
             taken_over: Default::default(),
+            held: Default::default(),
         }
     }
 
@@ -7581,6 +7584,10 @@ impl Shadow {
         if from >= to {
             return true;
         }
+        // All of it final and held: nothing new, nothing asked (`crate::finals`).
+        if let Some(all) = crate::finals::all_held(&self.held, from, to) {
+            return all && !crate::finals::checked();
+        }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
@@ -7620,6 +7627,9 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         if from >= to {
             return Err(true);
+        }
+        if let Some(all) = crate::finals::all_held(&self.held, from, to) {
+            return Err(all && !crate::finals::checked());
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return Err(false);
@@ -7733,7 +7743,9 @@ impl Shadow {
     /// gap, avoiding dozens of redundant `GUARDS`/`ASKING`/`JOURNAL` lock
     /// round-trips on large heaps with many pending shader writes.
     fn update_free_gaps(&self, gaps: &[(usize, usize)]) -> usize {
-        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED
+            || crate::finals::touches(gaps[0].0, gaps[gaps.len() - 1].1)
+        {
             return gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum();
         }
         let span_from = gaps[0].0;
@@ -7762,8 +7774,54 @@ impl Shadow {
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
-    /// shader writes.
+    /// shader writes. The parts in the title's final ranges (`crate::finals`)
+    /// are copied once per generation and otherwise passed over, nothing asked;
+    /// the rest is brought up to date as before.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        let Some(plan) = crate::finals::plan(&self.held, from, to) else {
+            return self.update_plain(from, to);
+        };
+        let mut copied = 0;
+        for &(a, b, f) in &plan.take {
+            copied += self.copy(a, b);
+            crate::finals::hold(&self.held, &f, a, b);
+        }
+        let mut passed = 0;
+        let mut plain = plan.plain;
+        for &(a, b, f) in &plan.pass {
+            if crate::finals::checked() && self.differs(a, b) {
+                // Changed with no lock seen: the range ends, and this part
+                // is brought up to date as before.
+                crate::finals::changed_under(&f, a, b);
+                plain.push((a, b));
+                continue;
+            }
+            passed += b - a;
+        }
+        crate::finals::counted(copied, passed);
+        plain.sort_unstable();
+        copied + plain.into_iter().map(|(a, b)| self.update_plain(a, b)).sum::<usize>()
+    }
+
+    /// Whether title memory `[a, b)` differs from this copy's bytes there
+    /// (`VICTORY_WC_FINAL_CHECK=1`).
+    fn differs(&self, a: usize, b: usize) -> bool {
+        let start = self.start as usize;
+        if a < start || b > start + self.len as usize || a >= b {
+            return false;
+        }
+        // SAFETY: title memory in the buffer's range, and the copy's mapping
+        // over the same offsets; a read of either, and a fault opens the
+        // block as for any read.
+        unsafe {
+            let title = std::slice::from_raw_parts(a as *const u8, b - a);
+            let copy = std::slice::from_raw_parts(self.data.add(a - start).cast_const(), b - a);
+            title != copy
+        }
+    }
+
+    /// [`Shadow::update_free`] of a part outside final ranges.
+    fn update_plain(&self, from: usize, to: usize) -> usize {
         let prev = self.watched.load(Ordering::Relaxed);
         if prev != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {

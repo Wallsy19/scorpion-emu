@@ -55,6 +55,8 @@ pub mod mousehook;
 pub mod natives;
 #[cfg(windows)]
 pub mod pieces;
+#[cfg(windows)]
+pub mod wc_final;
 pub mod trainer;
 pub mod clothing;
 pub mod scriptvm;

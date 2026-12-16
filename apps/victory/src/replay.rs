@@ -472,6 +472,10 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();
+    // Measurement (`VICTORY_RETRANSLATE_MESH=bare`): mesh programs keep only
+    // their position, as for a pixel shader that reads nothing; with empty
+    // pixel shaders in the folder, what writing the rest costs.
+    let bare = std::env::var("VICTORY_RETRANSLATE_MESH").is_ok_and(|v| v.trim() == "bare");
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let started = std::time::Instant::now();
     std::thread::scope(|s| {
@@ -479,7 +483,12 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
             s.spawn(|| {
                 while let Some((stage, hash)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else { continue };
-                    match victory_shader::emit::translate(&bytes) {
+                    let made = if bare && stage == "mesh" {
+                        victory_shader::emit::link_mesh(&bytes, None)
+                    } else {
+                        victory_shader::emit::translate(&bytes)
+                    };
+                    match made {
                         Ok(t) => {
                             if std::fs::write(into.join(format!("{hash}.dxil")), &t.dxil).is_ok() {
                                 done.fetch_add(1, Ordering::Relaxed);
@@ -492,6 +501,51 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     });
     println!("{} of {} shaders translated, {:.1} s", done.into_inner(), all.len(), started.elapsed().as_secs_f64());
+    // Measurement (`VICTORY_RETRANSLATE_MESH=link`): as the runtime links an
+    // oversized mesh program, every pair is linked: the pixel program keeps
+    // the inputs it reads (`link_pixel`), its mesh programs only what it
+    // reads. Only where each of the pixel program's mesh programs is drawn
+    // with it alone (the folder holds one translation of each).
+    if std::env::var("VICTORY_RETRANSLATE_MESH").is_ok_and(|v| v.trim() == "link") {
+        let pairs = play::title_pairs(folder)?;
+        let mut meshes_of: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+        for (mesh, pixels) in &pairs {
+            for pixel in pixels {
+                meshes_of.entry(pixel.as_str()).or_default().push(mesh.as_str());
+            }
+        }
+        let alone = |mesh: &str| pairs.get(mesh).is_some_and(|p| p.len() == 1);
+        let (mut linked, mut pixels, mut skipped, mut failed) = (0, 0, 0, 0);
+        for (pixel, meshes) in meshes_of {
+            if !meshes.iter().all(|m| alone(m)) {
+                skipped += 1;
+                continue;
+            }
+            let read = |hash: &str| std::fs::read(kept.join(format!("{hash}.cdxil")));
+            let Ok(ps) = read(pixel).map_err(|e| e.to_string()).and_then(|s| victory_shader::emit::link_pixel(&s).map_err(|e| e.to_string())) else {
+                failed += 1;
+                continue;
+            };
+            let mut made = Vec::new();
+            for mesh in meshes {
+                match read(mesh).map_err(|e| e.to_string()).and_then(|s| victory_shader::emit::link_mesh(&s, Some(&ps.dxil)).map_err(|e| e.to_string())) {
+                    Ok(t) => made.push((mesh, t)),
+                    Err(e) => println!("mesh {mesh} with pixel {pixel}: {e}"),
+                }
+            }
+            if made.is_empty() {
+                failed += 1;
+                continue;
+            }
+            std::fs::write(into.join(format!("{pixel}.dxil")), &ps.dxil)?;
+            pixels += 1;
+            for (mesh, t) in made {
+                std::fs::write(into.join(format!("{mesh}.dxil")), &t.dxil)?;
+                linked += 1;
+            }
+        }
+        println!("{linked} mesh programs linked with {pixels} pixel programs; {skipped} pixel programs left (drawn with shared mesh programs), {failed} not linked");
+    }
     Ok(())
 }
 

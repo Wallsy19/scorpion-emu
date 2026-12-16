@@ -1,5 +1,6 @@
 //! The reciprocal rounded to nearest where the program rounds what it makes of
-//! it to a whole number (`VICTORY_RCP_NEAREST`, on unless `0`).
+//! it to a whole number (`VICTORY_RCP_NEAREST`: unset or `1` in every program,
+//! `0` in none, else in those whose name holds one of its parts, `+` between).
 //!
 //! The console's `v_rcp_f32` gives the nearest float for nearly every input;
 //! the host's division may be a step or more off. That step is nothing in a
@@ -22,9 +23,51 @@ use crate::ir::{Inst, Program, Reg, Value};
 /// a normal number.
 const TOP: u32 = 251;
 
-fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RCP_NEAREST").is_none_or(|v| v != "0"))
+/// The programs `VICTORY_RCP_NEAREST` asks the correction for.
+#[derive(Debug, PartialEq, Eq)]
+enum Wanted {
+    All,
+    None,
+    /// Those whose name (it is in the container) holds one of these.
+    Named(Vec<String>),
+}
+
+impl Wanted {
+    fn read(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            None | Some("1") => Self::All,
+            Some("0" | "") => Self::None,
+            Some(parts) => Self::Named(parts.split('+').map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned).collect()),
+        }
+    }
+
+    fn takes(&self, container: &[u8]) -> bool {
+        match self {
+            Self::All => true,
+            Self::None => false,
+            Self::Named(parts) => parts.iter().any(|p| container.windows(p.len()).any(|w| w == p.as_bytes())),
+        }
+    }
+}
+
+fn wanted() -> &'static Wanted {
+    static WANTED: std::sync::OnceLock<Wanted> = std::sync::OnceLock::new();
+    WANTED.get_or_init(|| Wanted::read(std::env::var("VICTORY_RCP_NEAREST").ok().as_deref()))
+}
+
+thread_local! {
+    /// Whether the program being translated is one of [`wanted`]'s: set by
+    /// [`crate::emit::translate`] for each container.
+    static HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Notes whether `container` gets the correction, before it is translated.
+///
+/// In every program it turned headlights, tail lights and their glare green at
+/// night on an RTX 2060, and without it the reflections on glass come in
+/// squares of four texels: so it can be asked for by name.
+pub(in crate::emit) fn note_program(container: &[u8]) {
+    HERE.set(wanted().takes(container));
 }
 
 /// Roundings to a whole number.
@@ -122,7 +165,7 @@ pub(super) fn rounded_reciprocals(p: &Program) -> HashSet<Value> {
 impl Lower<'_> {
     /// Whether the reciprocal `inst` makes is one of [`rounded_reciprocals`].
     pub(super) fn rcp_rounds(&self, inst: &Inst) -> bool {
-        on() && {
+        HERE.get() && {
             let found = self.rounded_rcps.get_or_init(|| rounded_reciprocals(self.x.p));
             inst.writes.iter().any(|w| found.contains(&w.1))
         }
@@ -233,6 +276,19 @@ mod tests {
             let r = (1.0 / a).to_bits();
             assert_eq!(nearest(a.to_bits(), r), r);
         }
+    }
+
+    #[test]
+    fn the_correction_can_be_asked_for_by_name() {
+        assert_eq!(Wanted::read(None), Wanted::All);
+        assert_eq!(Wanted::read(Some("1")), Wanted::All);
+        assert_eq!(Wanted::read(Some("0")), Wanted::None);
+        let some = Wanted::read(Some("CS_RayPrePass + CS_Tiling"));
+        assert!(some.takes(b"..sr_tracing:CS_RayPrePass_Opaque_SSR_1a2b_Wrapped.."));
+        assert!(some.takes(b"CS_Tiling"));
+        assert!(!some.takes(b"..PS_DeferredTextured_942fcba4_Wrapped.."));
+        assert!(!some.takes(b"CS_"));
+        assert!(Wanted::All.takes(b"") && !Wanted::None.takes(b"CS_Tiling"));
     }
 
     fn found(words: &[u32]) -> usize {

@@ -354,6 +354,31 @@ pub fn title_shaders(folder: &Path) -> Result<std::collections::BTreeSet<(String
     Ok(all)
 }
 
+/// The title's mesh programs of the capture, each with the pixel programs it
+/// is drawn with (by the hashes the runtime names them by).
+pub fn title_pairs(
+    folder: &Path,
+) -> Result<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>> {
+    let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
+    let mut pairs: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for p in &frame.pipelines {
+        let code = |want: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE| {
+            p.parts.iter().find_map(|part| match part {
+                wire::Part::Code { kind, blob } if D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(*kind) == want => {
+                    title_hash(p, *blob)
+                }
+                _ => None,
+            })
+        };
+        if let Some(mesh) = code(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) {
+            let entry = pairs.entry(mesh.to_owned()).or_default();
+            entry.extend(code(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS).map(str::to_owned));
+        }
+    }
+    Ok(pairs)
+}
+
 /// The hash by which the runtime names the title's shader that code blob
 /// `blob` of pipeline `p` is the translation of.
 fn title_hash(p: &wire::Pipeline, blob: u32) -> Option<&str> {
@@ -778,11 +803,12 @@ impl Player {
             matches!(r.place, Place::Committed { flags, .. } if nonresident(flags))
         }).count();
         tracing::debug!(heaps, resources, "recreating non-resident allocations as resident");
+        // (A heap moves whole: only where `--buffers` means all that lies in it.)
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
                 if let Place::Placed { heap, .. } = r.place
-                    && r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0
+                    && (r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0 || !chosen(r, only))
                 {
                     textures.insert(heap);
                 }
@@ -822,7 +848,7 @@ impl Player {
             }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: h.size,
-                Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
+                Properties: props(&h.props, used_by_buffers_only.contains(&h.id)),
                 Alignment: h.alignment,
                 Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
             };
@@ -845,7 +871,21 @@ impl Player {
                 let m = moves.entry(format!("{seen:?}")).or_insert((0u32, 0u64));
                 *m = (m.0 + 1, m.1 + r.desc.width);
             }
-            let desc = gpu::to_desc(&r.desc);
+            if moved
+                && let Place::Placed { heap, .. } = &r.place
+                && used_by_buffers_only.contains(heap)
+            {
+                let m = moves.entry("in heaps".into()).or_insert((0u32, 0u64));
+                *m = (m.0 + 1, m.1 + r.desc.width);
+            }
+            let mut desc = gpu::to_desc(&r.desc);
+            if is_buffer {
+                // The flag asks for a heap shared between adapters, which the
+                // heaps here are not (`DROP`): title memory read in place
+                // (`crate::inplace`) was not made at all with it, and what
+                // reads it drew nothing.
+                desc.Flags &= !D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+            }
             let mut made: Option<ID3D12Resource> = None;
             let clear: Option<D3D12_CLEAR_VALUE> = r.clear.map(|c| {
                 // SAFETY: 20 bytes that were a clear value.

@@ -5290,6 +5290,11 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            // With ray tracing off this is no missing draw (the panel said so:
+            // up to 2,700 a frame while driving).
+            if !crate::pipeline::builder_allowed() {
+                crate::pipeline::note_left_out();
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -5391,17 +5396,21 @@ impl State {
     }
 
     /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the
-    /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
-    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
-    /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-    /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// surfaces, left out on request (`VICTORY_RAYMISS_KEEP=0`). It gives the sky's light to each
+    /// ray nothing on screen resolves. It was left out by default from 2026-11-27, against a white
+    /// grain on floors seen at a grazing angle (the house's parquet, without the ray-tracing
+    /// structures). But nothing else writes those rays, so they kept the bytes of earlier frames:
+    /// light and dark squares on windscreens, and after a sleep into the night car paint covered
+    /// in daylight (RTX 2060, 2026-12-16; run, both are gone, and no grain in a lit shop).
+    /// Never while the title's rays find what is there ([`crate::pipeline::rays_found`]): a miss
+    /// is the sky then, and without its light the rays that reach it leave dark grains between
+    /// those that hit (sunlit asphalt, 2026-12-15). Water's always run.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+        static LEFT_OUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *LEFT_OUT.get_or_init(|| std::env::var("VICTORY_RAYMISS_KEEP").is_ok_and(|v| v.trim() == "0"))
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && !crate::pipeline::rays_found()
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -7288,7 +7297,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=0)");
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
