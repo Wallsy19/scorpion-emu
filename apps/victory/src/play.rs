@@ -187,9 +187,13 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_HEAP_HOOKS", "1"),
     ("VICTORY_HEAP_EVENTS", "1"),
     ("VICTORY_FAULT_AHEAD", "16"),
-    // title memory read where it lies instead of copied:
-    ("VICTORY_INPLACE", "1"),
-    ("VICTORY_INPLACE_VIEW", "1"),
+    // Not VICTORY_INPLACE / VICTORY_INPLACE_VIEW (title memory read where it lies instead of
+    // copied): the card keeps nothing it reads from memory opened that way in its cache
+    // (`inplace::tests::reads_by_kind_of_memory`: 42.7 ms against 0.4 for records read many times
+    // over), and by night the lights read their lamps' records ~50 times each. RTX 2060 6 GB, the
+    // big city by night: 90 ms a frame without them against 147-172 with; busy places 9.1 fps
+    // (worst tenth 8.4) against 6.5-9.0 (5.9-6.6); the submitting thread no slower (51 ms against
+    // 50-54). The replay shows it too with VICTORY_REPLAY_INPLACE=1 (2026-12-17).
     // what is let go when the card or the PC runs short:
     ("VICTORY_RESIDENCY_PRIORITY", "1"),
     ("VICTORY_SWEEP_BOUNDED", "1"),

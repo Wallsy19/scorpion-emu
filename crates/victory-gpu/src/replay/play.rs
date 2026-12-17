@@ -842,9 +842,32 @@ impl Player {
                 })
                 .collect()
         });
+        // `VICTORY_REPLAY_INPLACE=1`: a heap the title's memory was opened as in the game
+        // (`crate::inplace`: shared between adapters) is opened the same way here, on memory of
+        // the replay's own, instead of being made by the driver. The card does not keep what it
+        // reads from such a heap in its cache (`inplace::tests::reads_by_kind_of_memory`: records
+        // read many times over, 42.7 ms against 0.4 out of a driver's heap in the PC's memory), so
+        // only this way does a replay read that memory as the game does.
+        let inplace = std::env::var("VICTORY_REPLAY_INPLACE").is_ok_and(|v| v.trim() == "1");
+        let mut opened: HashSet<u32> = HashSet::new();
         for h in &self.frame.heaps {
             if lean_heaps.as_ref().is_some_and(|k| !k.contains(&h.id)) {
                 continue;
+            }
+            if inplace && h.flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0 != 0 {
+                use windows_sys::Win32::System::Memory as mem;
+                let size = h.size as usize;
+                // SAFETY: a fresh allocation of our own, kept for the replay's life (the
+                // process ends with it).
+                let base = unsafe { mem::VirtualAlloc(std::ptr::null(), size, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) };
+                if !base.is_null()
+                    && let Ok(heap) = crate::inplace::open(&self.device, crate::inplace::From::Part(base as usize, size))
+                {
+                    self._heaps.extend(Some((h.id, heap)));
+                    opened.insert(h.id);
+                    continue;
+                }
+                tracing::warn!("heap {} could not be opened on memory of ours: made by the driver", h.id);
             }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: h.size,
@@ -879,11 +902,12 @@ impl Player {
                 *m = (m.0 + 1, m.1 + r.desc.width);
             }
             let mut desc = gpu::to_desc(&r.desc);
-            if is_buffer {
+            if is_buffer && !matches!(&r.place, Place::Placed { heap, .. } if opened.contains(heap)) {
                 // The flag asks for a heap shared between adapters, which the
                 // heaps here are not (`DROP`): title memory read in place
                 // (`crate::inplace`) was not made at all with it, and what
-                // reads it drew nothing.
+                // reads it drew nothing. (A heap opened as in the game,
+                // `VICTORY_REPLAY_INPLACE`, is one, and asks for it.)
                 desc.Flags &= !D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
             }
             let mut made: Option<ID3D12Resource> = None;

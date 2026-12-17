@@ -68,7 +68,8 @@ between them:
 | Busy city (8,000-10,000) | ~8.9 | 8.5-9.4 | ~112 ms |
 | Dense city (10,000-13,000) | ~8.3 | 8.1-8.5 | ~120 ms |
 
-At night, facing the big city, it drops to about 6.5 (2026-12-16).
+At night, facing the big city, 0.2.0 drops to about 6.5; the current tree runs
+it at about 11 (2026-12-17, see Known bugs).
 
 The light views ran with a 20 fps cap (F1, FRAME RATE CAP), so they can go
 higher; the cap is off in the play settings since 2026-12-14. The same settings differ by 10-15% from one session to the next with
@@ -112,8 +113,7 @@ Brought up to date on 2026-12-16, from test runs on the RTX 2060 (6 GB).
 
 **Speed and memory**
 
-- **Busy places are slow**: 8-9 real fps in the busy city, and about 6.5 at
-  night facing the big city, where distant lights cost the most.
+- **Busy places are slow**: 8-9 real fps in the busy city.
 - **Card memory goes over its budget** on a 6 GB card: 0.3-0.7 GB over for most
   of a half-hour city drive, up to 1.5 GB after two hours. Each frame then takes
   10-25% longer.
@@ -124,6 +124,12 @@ Brought up to date on 2026-12-16, from test runs on the RTX 2060 (6 GB).
 - **Very long sessions can still end.** The card was lost once after 2 h 24 min
   and hung once after 67 minutes, both with test settings that are off now. The
   title itself crashed twice after one to two hours; that cause is open.
+
+**Fixed after 0.2.0** (in the next release)
+
+- The night city's slowdown: facing the big city at night about 11 fps (90 ms
+  a frame) against 6.5 (147-172 ms). The lights there read their data from
+  memory the card cannot cache; it is copied now.
 
 **Fixed in 0.2.0**
 
@@ -154,12 +160,11 @@ Tell us if you still get one:
 - **The card is busy for the whole frame** with ray tracing off, and the
   emulator's submitting thread waits for it 20-73 ms of each. So what counts is
   how much work we give the card for the same picture.
-- **The night city is the slowest view found so far.** Facing the big city at
-  night a frame takes up to about 160 ms. The in-game meter puts 38-67 ms of it
-  on six passes (far lights and the lit windows of far buildings), but the same
-  frame replayed spends about 1 ms on them, so what really takes that time is
-  still being looked for (likely work running beside them that the replay does
-  not record).
+- **The night city's lights** (far lamps and the lit windows of far buildings)
+  took 38-67 ms of a frame in 0.2.0, about 1 ms now. They read their lamps'
+  data many times over, and that data lay in title memory the card read in
+  place (`VICTORY_INPLACE`), which it does not cache: every read crossed the
+  bus. That memory is copied now.
 - **Elsewhere the time is spread thin.** Timed pipeline by pipeline, the 30
   slowest take 20 of 74 ms a frame. Branches in the translated shaders cost at
   most ~5% over their math.
@@ -174,7 +179,7 @@ Tell us if you still get one:
    budget late in a session, by emptying texture blocks that hold only a few
    textures.
 2. **20 to 30 real fps in busy places**, by giving the card less work for the
-   same picture. Next: what makes the night city slow.
+   same picture.
 3. **Ray tracing on a 6 GB card**: it runs, but it is slow (see Known bugs).
 4. **Resizable BAR on RTX 20 and GTX 16 cards without flashing the BIOS**: works (below).
 
@@ -218,7 +223,6 @@ off by default:
 | `VICTORY_OVERDRAWN_TARGETS=1`, `VICTORY_IDLE_TARGETS_MS=60000` | Render-target copies another target has since drawn over, and (while the card is over its budget) ones unused for 60 s that no slot shows, are let go. They free little: the title cycles through its targets within minutes |
 | `VICTORY_FAULT_AHEAD=16` | A write into protected title memory that fills it in order opens up to 16 blocks ahead in one call |
 | `VICTORY_UI_HALF=1` | The title's 4K menu and HUD targets are made 1920x1080, for an output of 1080 lines or fewer: less card memory, no change seen on screen |
-| `VICTORY_INPLACE=1` | Windows of title memory outside buffers are read by the card where they lie instead of copied (11.6 fps against 11.0 at the spawn) |
 | `VICTORY_LEGACY_MUL=ieee` | The console's legacy multiply as a plain multiply, the cheapest form. Changing it needs a new shader preload |
 | `VICTORY_UNIFORM_LOADS=1` | A buffer load all lanes make from one address needs no exchange between the two halves of a 64-lane wave. Changing it needs a new shader preload |
 
@@ -647,8 +651,12 @@ switch, off:
 - `VICTORY_SEND_CHANGED=1` (~110 ms a frame slower, 8 -> 4 fps) and
   `VICTORY_PORT_CONSTANTS=1` (13.6 ms slower): both stopped the neon green
   vehicles of older builds, which no longer show in play on the current build.
-- `VICTORY_INPLACE=3` (title memory in place, buffers too): 8.1 fps against
-  8.6, the card could map only 108 of 1,760 windows.
+- `VICTORY_INPLACE=1` / `VICTORY_INPLACE_VIEW=1` (title memory read by the card
+  where it lies instead of copied), on by default until 2026-12-17: the card
+  does not cache memory read that way, and the city's lights by night read
+  their lamps' data ~50 times each. Off, the big city by night takes 90 ms a
+  frame against 147-172, with no extra work for the CPU. `VICTORY_INPLACE=3`
+  (buffers too): 8.1 fps against 8.6.
 - `VICTORY_LIST_PRIORITY=-1`: 7.4 fps against 7.9.
 - `VICTORY_EXACT_MERGE=pc`: right colours, 53 ms a frame slower (kept as a
   diagnostic switch).

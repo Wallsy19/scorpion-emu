@@ -2434,4 +2434,181 @@ pub(crate) mod tests {
         assert_eq!(fallback_paths(0, 2, false), (true, false));
         assert_eq!(fallback_paths(3, 2, false), (true, true));
     }
+
+    /// How fast the card reads small records many times over, as the night's light volumes read
+    /// their lamps (13,100 lamps, each record read by the ~50 vertices of its volume), out of
+    /// each kind of memory: the card's own, a heap the driver makes in the PC's memory (what a
+    /// replay makes for title memory in place), the title's kind of private memory and of
+    /// section opened in place (`VICTORY_INPLACE`, `VICTORY_INPLACE_VIEW`), and those last ones
+    /// again while a CPU thread keeps writing them, as the title does every frame. A benchmark
+    /// on the PC's card, not a check: `cargo test -p victory-gpu --lib reads_by_kind_of_memory
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark on the card"]
+    fn reads_by_kind_of_memory() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU: skipped");
+            return;
+        };
+        const LAMPS: u32 = 13_107;
+        const STRIDE: u32 = 96;
+        const SIZE: usize = 32 * K64;
+        let mut rig = Rig::new(&host.device).expect("a rig");
+        const SOURCE: &str = "#define RS \"RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)\"\n\
+            ByteAddressBuffer src : register(t0);\nRWByteAddressBuffer dst : register(u0);\n\
+            cbuffer C : register(b0) { uint per; uint lamps; uint stride; uint pad; };\n\
+            [RootSignature(RS)]\n[numthreads(64, 1, 1)]\n\
+            void main(uint id : SV_DispatchThreadID) {\n\
+              uint at = ((id / per) % lamps) * stride;\n\
+              uint4 s = src.Load4(at) ^ src.Load4(at + 16) ^ src.Load4(at + 32) ^ src.Load4(at + 48) ^ src.Load4(at + 64) ^ src.Load4(at + 80);\n\
+              if ((s.x ^ s.y ^ s.z ^ s.w) == 0x9e3779b9u) dst.Store(0, id);\n\
+            }\n";
+        // SAFETY (the whole test): objects of the rig's own and memory made and released here.
+        unsafe {
+            let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+            let compiled =
+                D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("reads"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors));
+            if let Some(e) = &errors {
+                eprintln!("{}", String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize())));
+            }
+            compiled.expect("the shader compiles");
+            let code = code.expect("code");
+            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let root: ID3D12RootSignature = rig.device.CreateRootSignature(0, bytes).expect("root");
+            let pso: ID3D12PipelineState = rig
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                    ..Default::default()
+                })
+                .expect("pipeline");
+            let device = rig.device.clone();
+            let made = |heap: D3D12_HEAP_PROPERTIES, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES, size: u64| {
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc(size, flags), state, None, &mut r).expect("a buffer");
+                r.expect("a buffer")
+            };
+            let plain = |kind| D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let dst = made(plain(D3D12_HEAP_TYPE_DEFAULT), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, 4096);
+            let back = made(plain(D3D12_HEAP_TYPE_READBACK), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, 16);
+            let mut queries: Option<ID3D12QueryHeap> = None;
+            rig.device
+                .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut queries)
+                .expect("queries");
+            let queries = queries.expect("queries");
+            let frequency = rig.queue.GetTimestampFrequency().expect("frequency") as f64;
+            // Card milliseconds of one pass over `src` (median of five): `per` threads a lamp in
+            // a row (the vertices of one volume), or one each with the lamps taken in turn.
+            let mut time = |rig: &mut Rig, src: &ID3D12Resource, per: u32| -> f64 {
+                let threads = LAMPS * 50;
+                let mut runs: Vec<f64> = (0..5)
+                    .map(|_| {
+                        rig.run(|list| {
+                            list.SetComputeRootSignature(&root);
+                            list.SetPipelineState(&pso);
+                            let c = [per, LAMPS, STRIDE, 0];
+                            list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                            list.SetComputeRootShaderResourceView(1, src.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, dst.GetGPUVirtualAddress());
+                            list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                            list.Dispatch(threads.div_ceil(64), 1, 1);
+                            list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                            list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &back, 0);
+                        })
+                        .expect("a run");
+                        let mut data = std::ptr::null_mut();
+                        back.Map(0, None, Some(&mut data)).expect("map");
+                        let [a, b] = data.cast::<[u64; 2]>().read();
+                        back.Unmap(0, None);
+                        b.saturating_sub(a) as f64 * 1000.0 / frequency
+                    })
+                    .collect();
+                runs.sort_by(f64::total_cmp);
+                runs[2]
+            };
+            // While `busy`, a thread of ours writes every line of `[at, at + SIZE)` over and over
+            // with the bytes it already holds.
+            let written = |rig: &mut Rig, src: &ID3D12Resource, at: usize, per: u32, time: &mut dyn FnMut(&mut Rig, &ID3D12Resource, u32) -> f64| {
+                let stop = std::sync::atomic::AtomicBool::new(false);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while !stop.load(Ordering::Relaxed) {
+                            for line in (0..SIZE).step_by(64) {
+                                let p = (at + line) as *mut u64;
+                                p.write_volatile(p.read_volatile());
+                            }
+                        }
+                    });
+                    let ms = time(rig, src, per);
+                    stop.store(true, Ordering::Relaxed);
+                    ms
+                })
+            };
+            let mut rows: Vec<(String, f64, f64)> = Vec::new();
+            // The card's own memory.
+            let card = made(plain(D3D12_HEAP_TYPE_DEFAULT), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, SIZE as u64);
+            let pattern: Vec<u8> = (0..SIZE).map(|i| (i as u8).wrapping_mul(31).wrapping_add(7)).collect();
+            rig.store(&card, 0, &pattern).expect("filled");
+            rows.push(("the card's memory".into(), time(&mut rig, &card, 50), time(&mut rig, &card, 1)));
+            // A heap the driver makes in the PC's memory, write-back pages (a replay's kind).
+            let driver = made(
+                D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_CUSTOM,
+                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COMMON,
+                SIZE as u64,
+            );
+            let mut mapped = std::ptr::null_mut();
+            driver.Map(0, None, Some(&mut mapped)).expect("map");
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), mapped.cast::<u8>(), SIZE);
+            rows.push(("a driver heap in the PC's memory (the replay's kind)".into(), time(&mut rig, &driver, 50), time(&mut rig, &driver, 1)));
+            let busy = mapped as usize;
+            rows.push((
+                "  the same, a CPU thread writing it".into(),
+                written(&mut rig, &driver, busy, 50, &mut time),
+                written(&mut rig, &driver, busy, 1, &mut time),
+            ));
+            // Private memory as `xmem` makes the title's, a part opened in place.
+            let base = mem::VirtualAlloc(std::ptr::null(), SIZE, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), base, SIZE);
+            let heap = open(&rig.device, From::Part(base as usize, SIZE)).expect("opened");
+            let private = place(&rig.device, &heap, 0, SIZE as u64).expect("placed");
+            rows.push(("title-like private memory in place".into(), time(&mut rig, &private, 50), time(&mut rig, &private, 1)));
+            rows.push((
+                "  the same, a CPU thread writing it".into(),
+                written(&mut rig, &private, base as usize, 50, &mut time),
+                written(&mut rig, &private, base as usize, 1, &mut time),
+            ));
+            // A committed section through a view, as `VICTORY_INPLACE_VIEW` opens the page pool.
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, SIZE as u32, std::ptr::null());
+            assert!(!handle.is_null());
+            let view = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, SIZE);
+            assert!(!view.Value.is_null());
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), view.Value.cast::<u8>(), SIZE);
+            let sheap = open(&rig.device, From::Section(handle as usize)).expect("opened");
+            let section = place(&rig.device, &sheap, 0, SIZE as u64).expect("placed");
+            rows.push(("a title-like section in place".into(), time(&mut rig, &section, 50), time(&mut rig, &section, 1)));
+            rows.push((
+                "  the same, a CPU thread writing it".into(),
+                written(&mut rig, &section, view.Value as usize, 50, &mut time),
+                written(&mut rig, &section, view.Value as usize, 1, &mut time),
+            ));
+            eprintln!("card ms to read {LAMPS} records of {STRIDE} bytes 50 times each: by volume (50 in a row) | each in turn");
+            for (what, by_volume, in_turn) in &rows {
+                eprintln!("  {by_volume:8.3} | {in_turn:8.3}  {what}");
+            }
+            drop((section, sheap, private, heap));
+            driver.Unmap(0, None);
+            mem::UnmapViewOfFile(view);
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+            mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
+        }
+    }
 }
