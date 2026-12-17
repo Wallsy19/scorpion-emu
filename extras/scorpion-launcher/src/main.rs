@@ -44,10 +44,10 @@ static MOD_MENU: &[u8] = include_bytes!("../emulator/scorpion-menu.dll");
 const MENU_DLL: &str = "scorpion-menu.dll";
 /// What this version brings, shown under "What's new" (open the first time it starts).
 const NEWS: [&str; 4] = [
-    "0.2.0 is the most stable build so far, with reflections fixed: no more squares on windscreens and glass, and no daylight blotches on cars at night.",
-    "Press \"Preload, then PLAY\" once: the shaders changed in this version. They also take a little work off the graphics card.",
-    "New under Settings: Ray tracing (RTX cards). It is slow and unfinished, uses about 4 GB more RAM, and stays off unless you turn it on.",
-    "Questions or ideas? The project now has Discussions on GitHub. Something wrong in the game? Start it with Dev launch, then press Report a problem.",
+    "0.2.1 fixes the night city: facing the big city at night it runs about twice as fast (about 11 fps against 6.5 on an RTX 2060), and busy places a little faster too.",
+    "No new preload: the shaders are the same as in 0.2.0.",
+    "From 0.2.0: reflections without squares or daylight blotches, and Ray tracing under Settings (RTX cards; slow and unfinished, off unless you turn it on).",
+    "Questions or ideas? The project has Discussions on GitHub. Something wrong in the game? Start it with Dev launch, then press Report a problem.",
 ];
 
 /// Writes `bytes` to `file` unless it holds them already.

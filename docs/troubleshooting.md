@@ -25,7 +25,7 @@ there.
 
 Also say:
 
-- which release you used (such as 0.2.0), or which commit if you built it
+- which release you used (such as 0.2.1), or which commit if you built it
   yourself;
 - your GPU, driver version, RAM, and Windows version (10 or 11, and its build);
 - when it happens: right at the start, at the menu, while loading, or in play
@@ -194,6 +194,11 @@ fps.
 - **Squares on windscreens, daylight blotches on cars at night**: fixed in
   0.2.0.
 - **Blocky light beams in smoke**: known, not fixed yet.
+
+### Slow at night
+
+- **Facing the big city at night, 6-7 fps**: fixed in 0.2.1 (about 11 on an
+  RTX 2060).
 
 The README's [Known bugs](../README.md#known-bugs) has the current list. Report
 anything that isn't on it.

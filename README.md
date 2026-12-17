@@ -33,10 +33,11 @@ shared: you need your own dump of a copy you own.
 Also: mod menu on or off (F4 in game), dark mode, uninstall from Windows
 Settings > Apps.
 
-The latest release, **0.2.0 (2026-12-16), is the most stable build so far**. It
-carries this repository's emulator as it was that day, as a build for playing and
-a debug build. Shaders changed since 0.1.9: press **Preload, then PLAY** once. Dev
-launch's first start loads shaders for a few minutes more.
+The latest release, **0.2.1 (2026-12-17), fixes the night city**: facing the
+big city at night it runs about twice as fast. It carries this repository's
+emulator as it was that day, as a build for playing and a debug build. Its
+shaders are the same as 0.2.0's; coming from 0.1.9 or older, press **Preload,
+then PLAY** once.
 
 It is a **work in progress**: the settings are a first guess from one PC, and
 every report makes them better. Windows SmartScreen or an antivirus may warn
@@ -46,7 +47,7 @@ not sure, don't use it. The launcher is open source too: its code is in
 [extras/scorpion-launcher](extras/scorpion-launcher), with how to build it, and
 the emulator inside is this repository.
 
-## Where it stands (2026-12-16)
+## Where it stands (2026-12-17)
 
 Boots, menus, the open world and missions are playable (on foot, driving,
 gunfights). Sessions of two hours and more in the city close normally: the
@@ -68,8 +69,8 @@ between them:
 | Busy city (8,000-10,000) | ~8.9 | 8.5-9.4 | ~112 ms |
 | Dense city (10,000-13,000) | ~8.3 | 8.1-8.5 | ~120 ms |
 
-At night, facing the big city, 0.2.0 drops to about 6.5; the current tree runs
-it at about 11 (2026-12-17, see Known bugs).
+At night, facing the big city, 0.2.0 dropped to about 6.5; 0.2.1 runs it at
+about 11 (2026-12-17).
 
 The light views ran with a 20 fps cap (F1, FRAME RATE CAP), so they can go
 higher; the cap is off in the play settings since 2026-12-14. The same settings differ by 10-15% from one session to the next with
@@ -96,7 +97,7 @@ one PC's results, not checked by anyone else.
 
 ### Known bugs
 
-Brought up to date on 2026-12-16, from test runs on the RTX 2060 (6 GB).
+Brought up to date on 2026-12-17, from test runs on the RTX 2060 (6 GB).
 
 **Picture**
 
@@ -125,7 +126,7 @@ Brought up to date on 2026-12-16, from test runs on the RTX 2060 (6 GB).
   and hung once after 67 minutes, both with test settings that are off now. The
   title itself crashed twice after one to two hours; that cause is open.
 
-**Fixed after 0.2.0** (in the next release)
+**Fixed in 0.2.1**
 
 - The night city's slowdown: facing the big city at night about 11 fps (90 ms
   a frame) against 6.5 (147-172 ms). The lights there read their data from
