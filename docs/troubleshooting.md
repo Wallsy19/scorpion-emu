@@ -25,7 +25,7 @@ there.
 
 Also say:
 
-- which release you used (such as 0.2.1), or which commit if you built it
+- which release you used (such as 0.2.2), or which commit if you built it
   yourself;
 - your GPU, driver version, RAM, and Windows version (10 or 11, and its build);
 - when it happens: right at the start, at the menu, while loading, or in play

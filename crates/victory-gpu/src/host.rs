@@ -12683,6 +12683,10 @@ impl HostList {
             // The pipeline before it ends here on the card's clock.
             crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
             self.pipeline_meter.store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
+        } else if self.pipeline_meter.load(Ordering::Relaxed) != u32::MAX {
+            // The timed frame ended while this list was recorded: the last pipeline timed ends
+            // here, not with the list.
+            crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
         }
     }
 

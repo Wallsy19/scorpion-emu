@@ -2573,6 +2573,51 @@ pub(crate) mod tests {
                 written(&mut rig, &driver, busy, 50, &mut time),
                 written(&mut rig, &driver, busy, 1, &mut time),
             ));
+            // The other kinds of the PC's memory the layer and the title's copies use: an upload
+            // heap, a custom heap with write-combined pages, and the write-back one shared with
+            // other processes (made, filled through a mapping or by the card, or refused).
+            let kinds: [(&str, D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, D3D12_RESOURCE_STATES); 3] = [
+                ("an upload heap", plain(D3D12_HEAP_TYPE_UPLOAD), D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ),
+                (
+                    "a custom heap, write-combined pages",
+                    D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_CUSTOM,
+                        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+                        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ),
+                (
+                    "a custom heap, write-back pages, shared",
+                    D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_CUSTOM,
+                        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_SHARED,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ),
+            ];
+            let mut kept = Vec::new();
+            for (what, props, flags, state) in kinds {
+                let mut r: Option<ID3D12Resource> = None;
+                let made = device.CreateCommittedResource(&props, flags, &buffer_desc(SIZE as u64, D3D12_RESOURCE_FLAG_NONE), state, None, &mut r);
+                let Some(r) = r.filter(|_| made.is_ok()) else {
+                    eprintln!("{what}: refused ({made:?})");
+                    continue;
+                };
+                let mut at = std::ptr::null_mut();
+                if r.Map(0, None, Some(&mut at)).is_ok() {
+                    std::ptr::copy_nonoverlapping(pattern.as_ptr(), at.cast::<u8>(), SIZE);
+                } else {
+                    rig.store(&r, 0, &pattern).expect("filled");
+                }
+                rows.push((what.into(), time(&mut rig, &r, 50), time(&mut rig, &r, 1)));
+                kept.push(r);
+            }
             // Private memory as `xmem` makes the title's, a part opened in place.
             let base = mem::VirtualAlloc(std::ptr::null(), SIZE, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
             assert!(!base.is_null());

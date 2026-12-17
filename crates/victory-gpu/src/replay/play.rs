@@ -280,6 +280,20 @@ impl Report {
     }
 }
 
+/// `VICTORY_REPLAY_NO_TIMESTAMPS`: the recorded timestamp queries and their resolves left out,
+/// to see what they cost the frame (the card meter's, `crate::cardmeter`: two and a resolve per
+/// list, and per pipeline in Dev launch). `1`: all of them, `Some(true)`; `pipelines`: all but
+/// the list's own, which a start for playing has too, `Some(false)`. The replay's own timing is
+/// not touched.
+fn no_timestamps() -> Option<bool> {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_REPLAY_NO_TIMESTAMPS").as_deref().map(str::trim) {
+        Ok("1") => Some(true),
+        Ok("pipelines") => Some(false),
+        _ => None,
+    })
+}
+
 /// Whether `--only-buffers` means a buffer: all of `only` match it.
 /// `name=<text in its name>`, `min=<bytes>`, `max=<bytes>`,
 /// `seen=<how the CPU saw it>`, `id=<a>..<b>`; with `!` in front: that does not.
@@ -678,6 +692,32 @@ impl Player {
         step("contents", &mut at);
         player.make_masters(options.buffers, options.restore).context("preparing replay restore copies")?;
         step("copies to restore from", &mut at);
+        // `VICTORY_REPLAY_BALLAST_MB=<MB>`: that much more of the card's memory, made and
+        // never used, so that a frame that fits its budget (`--no-restore`) runs over it, as
+        // the game does in the city: what being over the budget costs the card.
+        let ballast: u64 = std::env::var("VICTORY_REPLAY_BALLAST_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        for i in 0..ballast.div_ceil(64) {
+            let mut made: Option<ID3D12Resource> = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 64 << 20,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            // SAFETY: plain creation; kept with the player's other extra objects.
+            unsafe { player.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }
+                .context("ballast")?;
+            // (Below the ids a frame has and `edit::RESULTS`.)
+            player.extra.extend(made.map(|r| (u32::MAX - 1024 - i as u32, r)));
+        }
+        if ballast > 0 {
+            player.notes.push(format!("ballast: {ballast} MB of the card's memory made and never used (VICTORY_REPLAY_BALLAST_MB)"));
+        }
         let steps: Vec<String> = steps
             .iter()
             .map(|(w, d)| format!("{w} {:.1} s", d.as_secs_f64()))
@@ -2620,7 +2660,13 @@ impl Player {
         let mut bound = NONE;
         // What the compute side has bound.
         let mut compute: Vec<Cmd> = Vec::new();
-        for c in cmds {
+        for (at, c) in cmds.iter().enumerate() {
+            let timestamp = matches!(c, Cmd::EndQuery { kind, .. } | Cmd::ResolveQuery { kind, .. } if *kind == D3D12_QUERY_TYPE_TIMESTAMP.0);
+            // (The card meter times a list with its first command and its last two.)
+            let list_level = at == 0 || at + 2 >= cmds.len();
+            if timestamp && (no_timestamps() == Some(true) || (no_timestamps() == Some(false) && !list_level)) {
+                continue;
+            }
             if let Cmd::Pipeline { pso } = c {
                 bound = *pso;
             }

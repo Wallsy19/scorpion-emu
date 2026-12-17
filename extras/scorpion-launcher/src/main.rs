@@ -44,7 +44,7 @@ static MOD_MENU: &[u8] = include_bytes!("../emulator/scorpion-menu.dll");
 const MENU_DLL: &str = "scorpion-menu.dll";
 /// What this version brings, shown under "What's new" (open the first time it starts).
 const NEWS: [&str; 4] = [
-    "0.2.1 fixes the night city: facing the big city at night it runs about twice as fast (about 11 fps against 6.5 on an RTX 2060), and busy places a little faster too.",
+    "0.2.2: Dev launch runs as fast as PLAY now (it timed the graphics card at every step, which cost about a quarter of its time). From 0.2.1: the night city about twice as fast.",
     "No new preload: the shaders are the same as in 0.2.0.",
     "From 0.2.0: reflections without squares or daylight blotches, and Ray tracing under Settings (RTX cards; slow and unfinished, off unless you turn it on).",
     "Questions or ideas? The project has Discussions on GitHub. Something wrong in the game? Start it with Dev launch, then press Report a problem.",
@@ -134,7 +134,9 @@ const PLAY_LOG: &str = "VICTORY_LOG=error";
 const DEV_LOG: &str =
     "VICTORY_LOG=debug,victory_gpu::draw=info,victory_gpu::frame=info,victory_gpu::resource=info,victory_gpu::texture=info";
 /// Dev launch's: the log, what limits the frame rate and the numbers on the picture, the
-/// card's time by pipeline, barrier counts, and every thread's stack if the game stops itself.
+/// card's time by pipeline (in one frame of sixteen: timed in every frame it cost the card about
+/// a quarter of its time, so Dev launch ran slower than PLAY until 2026-12-17), barrier counts,
+/// and every thread's stack if the game stops itself.
 const DEV_SETS: [&str; 7] = [
     DEV_LOG,
     "VICTORY_ADVISOR=1",

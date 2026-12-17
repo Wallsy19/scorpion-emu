@@ -226,12 +226,51 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
     }
 }
 
-/// Whether the card's time is also measured pipeline by pipeline inside the
-/// title's lists (`VICTORY_CARD_METER_PIPELINES=1`; off by default: two
-/// more queries and a resolve at every change of pipeline).
+/// Every how many frames the card's time is measured pipeline by pipeline
+/// inside the title's lists: `VICTORY_CARD_METER_PIPELINES=1` one frame in
+/// [`PIPELINES_EVERY`], `all` every frame, unset or anything else never.
+///
+/// Two more queries and a resolve at every change of pipeline, ~1,400 a frame
+/// in the city, cost the card ~26% of its time in every frame they are in:
+/// a recorded night frame took 84.1-85.6 ms with them against 60.5-62.1 with
+/// the lists' own pairs only, another 95-107 against 72-73 (replay,
+/// `VICTORY_REPLAY_NO_TIMESTAMPS`, 2026-12-17). In one frame of sixteen that is
+/// ~1.6% over a run, and the other frames run as a start for playing does.
+fn pipelines_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        if !on() {
+            return 0;
+        }
+        match std::env::var("VICTORY_CARD_METER_PIPELINES").as_deref().map(str::trim) {
+            Ok("1") => PIPELINES_EVERY,
+            Ok("all") => 1,
+            _ => 0,
+        }
+    })
+}
+
+/// One frame in this many is timed pipeline by pipeline with `VICTORY_CARD_METER_PIPELINES=1`.
+const PIPELINES_EVERY: u64 = 16;
+
+/// Whether this frame is one timed pipeline by pipeline ([`pipelines_every`]); set by [`collect`].
+static PIPELINES_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Frames timed pipeline by pipeline since the last table.
+static PIPELINE_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Frames since the start, for choosing the timed ones.
+static FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a pipeline bound now is timed: this is one of the frames timed
+/// pipeline by pipeline ([`pipelines_every`]). A pipeline already timed ends
+/// at the next binding either way (`Host::used_pipeline`).
 pub(crate) fn pipelines() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_CARD_METER_PIPELINES").is_some_and(|v| v == "1"))
+    pipelines_every() > 0 && PIPELINES_NOW.load(Relaxed)
+}
+
+/// Whether frame number `frame` (from 0) is one timed pipeline by pipeline,
+/// one in `every` (0: none).
+fn timed_frame(frame: u64, every: u64) -> bool {
+    every > 0 && frame % every == 0
 }
 
 /// The pipeline `name` is bound on `list` here: the first timestamp of a
@@ -297,6 +336,15 @@ pub(crate) fn collect() {
     if !on() {
         return;
     }
+    // The frame that begins now: timed pipeline by pipeline or not.
+    let every = pipelines_every();
+    if every > 0 {
+        let now = timed_frame(FRAME.fetch_add(1, Relaxed), every);
+        PIPELINES_NOW.store(now, Relaxed);
+        if now {
+            PIPELINE_FRAMES.fetch_add(1, Relaxed);
+        }
+    }
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Some(m)) = meter.as_mut() else {
         return;
@@ -360,13 +408,17 @@ pub(crate) fn collect() {
         for (name, (n, us)) in table.into_iter().take(24) {
             tracing::info!("  card {:6.2} ms a frame in {:5.1} lists: {name}", us as f64 / 1e3 / frames, n as f64 / frames);
         }
+        // Only the frames timed pipeline by pipeline count for that table.
+        let timed = PIPELINE_FRAMES.swap(0, Relaxed);
         if !m.by_pipeline.is_empty() {
+            let frames = timed.max(1) as f64;
             let mut table: Vec<(String, (u64, u64))> = m.by_pipeline.drain().collect();
             table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
             let all: u64 = table.iter().map(|&(_, (_, us))| us).sum();
             tracing::info!(
-                "card time by pipeline (from where it is bound to where the next is), per frame over {} frames: {:.1} ms in {:.0} bindings of {} pipelines; the largest follow",
-                m.frames,
+                "card time by pipeline (from where it is bound to where the next is), per frame over {} frames timed so (one in {}): {:.1} ms in {:.0} bindings of {} pipelines; the largest follow",
+                timed,
+                pipelines_every(),
                 all as f64 / 1e3 / frames,
                 table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames,
                 table.len()
@@ -397,6 +449,17 @@ mod tests {
         names.insert("mesh VS_A, pixel PS_B".to_string());
         names.insert("a".repeat(100));
         assert_eq!(name_of(&names), format!("3 pipelines: {} / compute CS_Blur", "a".repeat(60)));
+    }
+
+    #[test]
+    fn pipelines_are_timed_in_one_frame_of_every_so_many() {
+        let timed = |every: u64| (0..64).filter(|&f| timed_frame(f, every)).count();
+        assert_eq!(timed(PIPELINES_EVERY), 64 / PIPELINES_EVERY as usize);
+        assert_eq!(timed(1), 64);
+        assert_eq!(timed(0), 0);
+        // The first frame is one, so a short run still has a table.
+        assert!(timed_frame(0, PIPELINES_EVERY));
+        assert!(!timed_frame(1, PIPELINES_EVERY));
     }
 
     #[test]

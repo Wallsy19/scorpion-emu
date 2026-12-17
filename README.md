@@ -33,11 +33,11 @@ shared: you need your own dump of a copy you own.
 Also: mod menu on or off (F4 in game), dark mode, uninstall from Windows
 Settings > Apps.
 
-The latest release, **0.2.1 (2026-12-17), fixes the night city**: facing the
-big city at night it runs about twice as fast. It carries this repository's
-emulator as it was that day, as a build for playing and a debug build. Its
-shaders are the same as 0.2.0's; coming from 0.1.9 or older, press **Preload,
-then PLAY** once.
+The latest release, **0.2.2 (2026-12-17)**, makes Dev launch as fast as PLAY
+(it no longer times the card at every change of pipeline) and keeps 0.2.1's
+night city fix. It carries this repository's emulator as it was that day, as a
+build for playing and a debug build. Its shaders are the same as 0.2.0's;
+coming from 0.1.9 or older, press **Preload, then PLAY** once.
 
 It is a **work in progress**: the settings are a first guess from one PC, and
 every report makes them better. Windows SmartScreen or an antivirus may warn
@@ -114,10 +114,12 @@ Brought up to date on 2026-12-17, from test runs on the RTX 2060 (6 GB).
 
 **Speed and memory**
 
-- **Busy places are slow**: 8-9 real fps in the busy city.
+- **Busy places are slow**: about 11 real fps in the busy city (Dev launch,
+  2026-12-17), held by the emulator's submitting thread rather than the card.
 - **Card memory goes over its budget** on a 6 GB card: 0.3-0.7 GB over for most
-  of a half-hour city drive, up to 1.5 GB after two hours. Each frame then takes
-  10-25% longer.
+  of a half-hour city drive, up to 1.5 GB after two hours, and the card has been
+  lost late in such sessions. Being over does not slow the frame by itself (see
+  "Where a frame goes").
 - **RAM**: about 21 GB for the game, about 25 GB with ray tracing. With less
   than 1 GB of RAM free it can freeze for 1-9 seconds.
 - **Ray tracing is slow and unfinished**: about 120 ms a frame on an ordinary
@@ -126,11 +128,20 @@ Brought up to date on 2026-12-17, from test runs on the RTX 2060 (6 GB).
   and hung once after 67 minutes, both with test settings that are off now. The
   title itself crashed twice after one to two hours; that cause is open.
 
+**Fixed in 0.2.2**
+
+- Dev launch ran slower than PLAY: since launcher 0.1.8 it timed the card at
+  every change of pipeline, about 1,400 times a frame in the city, which cost
+  the card about a quarter of its time (a recorded frame: 85 ms against 62).
+  It now times one frame in sixteen. PLAY never did this, so it is not
+  slower or faster for it; Dev launch's fps lines from 2026-12-15 to 12-17
+  were lower than PLAY's.
+
 **Fixed in 0.2.1**
 
 - The night city's slowdown: facing the big city at night about 11 fps (90 ms
-  a frame) against 6.5 (147-172 ms). The lights there read their data from
-  memory the card cannot cache; it is copied now.
+  a frame) against 6.5 (147-172 ms), both measured with Dev launch. The lights
+  there read their data from memory the card cannot cache; it is copied now.
 
 **Fixed in 0.2.0**
 
@@ -169,8 +180,11 @@ Tell us if you still get one:
 - **Elsewhere the time is spread thin.** Timed pipeline by pipeline, the 30
   slowest take 20 of 74 ms a frame. Branches in the translated shaders cost at
   most ~5% over their math.
-- **Card memory over its budget**: 8.7-8.9 ms of card time per 1,000 draws
-  within the budget, 10.1 at 0.5-1.5 GB over, 11.1 at 2 GB and more.
+- **Card memory over its budget** costs the frame little by itself: a recorded
+  city frame took the same card time within its budget and with 1.2, 2.1 or
+  2.8 GB of unused card memory over it (64-69 ms, replay with
+  `VICTORY_REPLAY_BALLAST_MB`, 2026-12-17). What it costs is the long sessions
+  above.
 - **Passes left out on purpose**: with ray tracing off, its structure builder
   and its passes are skipped. They draw nothing on screen and cost no card time.
 
