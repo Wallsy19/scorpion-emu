@@ -1645,12 +1645,267 @@ extern "system" fn view_finished(vis: usize) -> u64 {
                     heapfeed::written(lod_list, bytes, Event::InstanceLists);
                 }
             }
+            if heapfeed::more_wanted() {
+                item_arrays_written(item);
+            }
         }
         if count > WALK_GUARD {
             seen(WALK_STOPPED, 1);
         }
     }
     result
+}
+
+/// The writers the first set misses, heard with `VICTORY_HEAP_EVENTS_MORE=1`
+/// beside it. A check drive named them: per 64 KB block whose changed bytes
+/// had no statement, the title's code that opened the block. Their reading
+/// is per function, from the retail 1.0.2.1 image.
+struct MoreEvents {
+    /// The skinning job (`job`, built on its caller's stack): 48 bytes a
+    /// bone at the job's destination, as many bones as its remap names
+    /// (or, with no remap, as the skeleton has), one more when its extra
+    /// byte is 1.
+    skinning: Function,
+    skin: SkinJob,
+    /// Per-instance records (`ctx, out, source, index, values, previous`):
+    /// one record, or with a negative index one per entry of the source,
+    /// in stream A at `out`; when the context's flag has `b_bit`, in stream
+    /// B too, `ctx[b_offset_at]` records further.
+    instance_records: Function,
+    records: InstanceRecords,
+    /// A work item's block filled (`ctx, block, ..., obj, slot`): its caller
+    /// allocates `work_block` bytes, clears them and has this fill them.
+    work_fill: Function,
+    work_block: usize,
+    /// An entity's palette set from its model (`entity, model`): on one
+    /// path a new array at `palette_at` in the entity, `palette_entry`
+    /// bytes per entry, as many as the u16 at `palette_count_at` says.
+    entity_palette: Function,
+    palette_at: usize,
+    palette_count_at: usize,
+    palette_entry: usize,
+    /// In a drawpacket item, two arrays its view's finish job changes: the
+    /// buckets (`bucket` bytes each, as many as the u32 at
+    /// `bucket_count_at`) and the entries (as many bytes as the u32 at
+    /// `entries_size_at`).
+    item_buckets_at: usize,
+    item_bucket_count_at: usize,
+    item_bucket: usize,
+    item_entries_at: usize,
+    item_entries_size_at: usize,
+    /// No statement of these is larger: a field read wrong overstates by
+    /// this at most.
+    most: usize,
+}
+
+struct SkinJob {
+    skeleton_at: usize,
+    dest_at: usize,
+    remap_at: usize,
+    count_at: usize,
+    extra_at: usize,
+    /// In the skeleton: its bones (u32).
+    skeleton_bones_at: usize,
+    bone: usize,
+}
+
+struct InstanceRecords {
+    /// In the source: its entries' count (u32).
+    source_count_at: usize,
+    /// In the context: stream B's distance in records (u32), the flag byte.
+    b_offset_at: usize,
+    flags_at: usize,
+    b_bit: u8,
+    record: usize,
+}
+
+static MORE_1021: MoreEvents = MoreEvents {
+    // push r15, r14, r13
+    skinning: Function { rva: 0x4E3_33F0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+    skin: SkinJob { skeleton_at: 0, dest_at: 8, remap_at: 0x18, count_at: 0x20, extra_at: 0x23, skeleton_bones_at: 0x1D4, bone: 48 },
+    // push rbp, r15, r14
+    instance_records: Function { rva: 0x2A_4600, entry: &[0x55, 0x41, 0x57, 0x41, 0x56], rip_relative: &[] },
+    records: InstanceRecords { source_count_at: 0xF4, b_offset_at: 0x160, flags_at: 0x168, b_bit: 2, record: 128 },
+    work_fill: Function { rva: 0x501_7DC0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+    work_block: 0x2E0,
+    entity_palette: Function { rva: 0x7_92D0, entry: &[0x55, 0x41, 0x57, 0x41, 0x56], rip_relative: &[] },
+    palette_at: 0x298,
+    palette_count_at: 0x228,
+    palette_entry: 64,
+    item_buckets_at: 0x58,
+    item_bucket_count_at: 0x50,
+    item_bucket: 20,
+    item_entries_at: 0x88,
+    item_entries_size_at: 0x90,
+    most: 4 << 20,
+};
+
+/// The functions as they were, one per hook of [`MORE_1021`].
+static MORE_ORIGINALS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+const SKINNING: usize = 0;
+const INSTANCE_RECORDS: usize = 1;
+const WORK_FILL: usize = 2;
+const ENTITY_PALETTE: usize = 3;
+
+/// A function of [`MORE_1021`] as it was. Each is called with six
+/// arguments: those it takes are passed on as they came, the others are
+/// read from the caller's frame and not used.
+///
+/// # Safety
+/// Its slot holds the function as it was.
+unsafe fn more_original(row: usize) -> Six {
+    let at = MORE_ORIGINALS[row].load(Ordering::Acquire);
+    // SAFETY: by the contract, a function's address.
+    unsafe { std::mem::transmute::<usize, Six>(at) }
+}
+
+type Six = extern "system" fn(usize, usize, usize, usize, usize, usize) -> u64;
+
+/// The two arrays of `item` its view's finish job changes.
+///
+/// # Safety
+/// `item` is a drawpacket item the finish job just filled.
+unsafe fn item_arrays_written(item: usize) {
+    let m = &MORE_1021;
+    // SAFETY: by the contract; each array stated only when its address is
+    // not 0.
+    unsafe {
+        let buckets: usize = load(item + m.item_buckets_at);
+        if buckets != 0 {
+            let n = load::<u32>(item + m.item_bucket_count_at) as usize;
+            heapfeed::written(buckets, (m.item_bucket * n).min(m.most), Event::InstanceLists);
+        }
+        let entries: usize = load(item + m.item_entries_at);
+        if entries != 0 {
+            let bytes = load::<u32>(item + m.item_entries_size_at) as usize;
+            heapfeed::written(entries, bytes.min(m.most), Event::InstanceLists);
+        }
+    }
+}
+
+/// The job read at the entry, its bones stated at the return.
+extern "system" fn skinned(job: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original = unsafe { more_original(SKINNING) };
+    if !heapfeed::on() || job == 0 {
+        return original(job, b, c, d, e, f);
+    }
+    let s = &MORE_1021.skin;
+    // SAFETY: the job the title passed, read as the function reads it; the
+    // skeleton's count only when there is no remap.
+    let (dest, bones) = unsafe {
+        let dest: usize = load(job + s.dest_at);
+        let remap: usize = load(job + s.remap_at);
+        let skeleton: usize = load(job + s.skeleton_at);
+        let n = if remap != 0 {
+            usize::from(load::<u16>(job + s.count_at))
+        } else if skeleton != 0 {
+            load::<u32>(skeleton + s.skeleton_bones_at) as usize
+        } else {
+            0
+        };
+        (dest, n + usize::from(load::<u8>(job + s.extra_at) == 1))
+    };
+    let result = original(job, b, c, d, e, f);
+    if dest != 0 {
+        heapfeed::written(dest, (s.bone * bones).min(MORE_1021.most), Event::Skinning);
+    }
+    result
+}
+
+/// The records' count and stream B read at the entry; both streams stated
+/// whole at the return (each record is in one of them: the other's is
+/// overstated).
+extern "system" fn records_written(ctx: usize, out: usize, source: usize, index: usize, e: usize, f: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original = unsafe { more_original(INSTANCE_RECORDS) };
+    if !heapfeed::on() || out == 0 {
+        return original(ctx, out, source, index, e, f);
+    }
+    let r = &MORE_1021.records;
+    // SAFETY: the context and the source the title passed, read as the
+    // function reads them; each only when not 0.
+    let (n, b) = unsafe {
+        let n = if (index as u32 as i32) < 0 {
+            if source == 0 { 0 } else { load::<u32>(source + r.source_count_at) as usize }
+        } else {
+            1
+        };
+        let b = (ctx != 0 && load::<u8>(ctx + r.flags_at) & r.b_bit != 0)
+            .then(|| out.wrapping_add(r.record * load::<u32>(ctx + r.b_offset_at) as usize));
+        (n, b)
+    };
+    let result = original(ctx, out, source, index, e, f);
+    let bytes = (r.record * n).min(MORE_1021.most);
+    heapfeed::written(out, bytes, Event::InstanceRecords);
+    if let Some(b) = b {
+        heapfeed::written(b, bytes, Event::InstanceRecords);
+    }
+    result
+}
+
+/// The block stated at the return when it is in the heap (no field read:
+/// other callers' blocks elsewhere are left alone).
+extern "system" fn work_filled(a: usize, block: usize, c: usize, d: usize, e: usize, f: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original = unsafe { more_original(WORK_FILL) };
+    let result = original(a, block, c, d, e, f);
+    if heapfeed::on() && heapfeed::holds(block) {
+        heapfeed::written(block, MORE_1021.work_block, Event::Copies);
+    }
+    result
+}
+
+/// The entity's palette read at the entry; stated at the return when the
+/// function put a new one there.
+extern "system" fn palette_set(entity: usize, model: usize, c: usize, d: usize, e: usize, f: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original = unsafe { more_original(ENTITY_PALETTE) };
+    if !heapfeed::on() || entity == 0 {
+        return original(entity, model, c, d, e, f);
+    }
+    let m = &MORE_1021;
+    // SAFETY: the entity the title passed, alive for this call.
+    let before: usize = unsafe { load(entity + m.palette_at) };
+    let result = original(entity, model, c, d, e, f);
+    // SAFETY: as above, at the return.
+    unsafe {
+        let palette: usize = load(entity + m.palette_at);
+        if palette != 0 && palette != before {
+            let n = usize::from(load::<u16>(entity + m.palette_count_at));
+            heapfeed::written(palette, (m.palette_entry * n).min(m.most), Event::Copies);
+        }
+    }
+    result
+}
+
+/// Places [`MORE_1021`]'s hooks, each on its own: one refused is said and
+/// leaves the others in.
+///
+/// # Safety
+/// As [`install`]'s: the image at `base` is the table's, and no title code
+/// runs yet.
+unsafe fn install_more(base: usize) {
+    let m = &MORE_1021;
+    let detours: [(&str, &Function, usize, usize); 4] = [
+        ("the skinning job", &m.skinning, skinned as *const () as usize, SKINNING),
+        ("per-instance records", &m.instance_records, records_written as *const () as usize, INSTANCE_RECORDS),
+        ("a work item's block filled", &m.work_fill, work_filled as *const () as usize, WORK_FILL),
+        ("an entity's palette set", &m.entity_palette, palette_set as *const () as usize, ENTITY_PALETTE),
+    ];
+    let mut placed = 0;
+    for (name, f, hook, row) in detours {
+        // SAFETY: by the contract.
+        match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MORE_ORIGINALS[row]) } {
+            Ok(()) => placed += 1,
+            Err(e) => tracing::warn!("heap events (VICTORY_HEAP_EVENTS_MORE=1): {name} at title+{:#x} not hooked: {e}", f.rva),
+        }
+    }
+    tracing::info!(
+        "heap events (VICTORY_HEAP_EVENTS_MORE=1): {placed} of {} more writers hooked; drawpacket items' buckets and entries stated at \
+         their views' finish",
+        detours.len()
+    );
 }
 
 /// With `VICTORY_HEAP_EVENTS=1`, in the retail 1.0.2.1 image at `base`
@@ -1711,6 +1966,10 @@ pub unsafe fn install(base: usize, hash_hex: &str) {
             }
         }
     }
+    if heapfeed::more_wanted() {
+        // SAFETY: as above.
+        unsafe { install_more(base) };
+    }
     heapfeed::hooked();
 }
 
@@ -1749,6 +2008,10 @@ mod tests {
             &e.record_rebuild,
             &e.drawpacket_build,
             &e.view_finish,
+            &MORE_1021.skinning,
+            &MORE_1021.instance_records,
+            &MORE_1021.work_fill,
+            &MORE_1021.entity_palette,
         ] {
             assert!((5..=19).contains(&f.entry.len()), "{:#x}", f.rva);
             assert!(f.rip_relative.iter().all(|&at| at + 4 <= f.entry.len()), "{:#x}", f.rva);

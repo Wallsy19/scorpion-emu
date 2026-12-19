@@ -1417,6 +1417,16 @@ pub(crate) fn tabled_reread() -> bool {
 
 type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
 
+/// Whether the heap's buffer-view pass leaves the slots it looks at out of
+/// the written set ([`HostHeap::mirror_for_pass`]; `VICTORY_HEAP_LOOK_QUIET=0`:
+/// its own look marks a slot written, and the next pass looks at it again,
+/// as before). In a busy city (run 16840) the pass looked at 16,940 slots a
+/// pass, 15.6 ms a frame, and lists waited 4.5 ms a frame for it at close:
+/// every slot the title wrote was looked at twice.
+fn look_quiet() -> bool {
+    crate::toggled!("VICTORY_HEAP_LOOK_QUIET")
+}
+
 /// Entry flag: the slot was uploaded whole and has a fingerprint in
 /// [`TextureQueue::checked`] (`checked.2 != 0`).
 const FLAG_CHECKED: u8 = 1 << 0;
@@ -2800,7 +2810,7 @@ impl<'a> QueueFlusher<'a> {
 
     /// [`HostHeap::mirror_for_pass`], batched as [`QueueFlusher::mirror`].
     pub(crate) fn mirror_for_pass(&mut self, index: u32, handle: u64) -> Option<View> {
-        if !crate::asked_for!("VICTORY_HEAP_LOOK_QUIET") {
+        if !look_quiet() {
             return self.mirror(index, handle, true);
         }
         FOR_PASS.set(true);
@@ -5175,13 +5185,13 @@ impl HostHeap {
     }
 
     /// [`HostHeap::mirror`] for a draw, asked by the heap's buffer-view
-    /// pass. With `VICTORY_HEAP_LOOK_QUIET=1` what it finds does not put the
-    /// slot back in the written set, which would have the next pass look at
-    /// it again for nothing (a title write leaves a buffer slot for later,
-    /// and the pass's own look makes it).
+    /// pass. With [`look_quiet`] what it finds does not put the slot back in
+    /// the written set, which would have the next pass look at it again for
+    /// nothing (a title write leaves a buffer slot for later, and the pass's
+    /// own look makes it).
     #[allow(dead_code)]
     pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
-        if !crate::asked_for!("VICTORY_HEAP_LOOK_QUIET") {
+        if !look_quiet() {
             return self.mirror(index, handle, true);
         }
         FOR_PASS.set(true);
@@ -6916,6 +6926,12 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    if crate::pieces::count_views() {
+        let unit = element_size(&desc);
+        // SAFETY: a buffer view's union member.
+        let own = unsafe { desc.Anonymous.Buffer };
+        crate::pieces::note_view(address + own.FirstElement * unit, u64::from(own.NumElements) * unit);
+    }
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);

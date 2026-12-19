@@ -212,13 +212,18 @@ thread_local! {
     /// Entries of tables not made afresh that the list of this epoch
     /// ([`HostList::epoch`]) brought up to date, and whether that read the
     /// tested depth target ([`table_same`]).
-    static SAME_ENTRIES: std::cell::RefCell<(u64, Vec<(SameEntry, bool)>)> =
-        const { std::cell::RefCell::new((0, Vec::new())) };
+    static SAME_ENTRIES: std::cell::RefCell<(u64, SameSeen)> =
+        const { std::cell::RefCell::new((0, SameSeen::with_hasher(std::hash::BuildHasherDefault::new()))) };
 }
 
 /// A table entry as [`SAME_ENTRIES`] knows it: its handle, the heap, read as
 /// what, the record, the depth target the draw only tests.
 type SameEntry = (u64, usize, ResourceType, [u64; 4], usize);
+
+/// [`SAME_ENTRIES`]' entries, each with whether it read the tested depth
+/// target: hashed. A list of up to 256 searched one by one was asked 52,000
+/// to 85,000 times a frame in a busy city (run 16840).
+type SameSeen = std::collections::HashMap<SameEntry, bool, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
 
 /// Whether [`State::bring_bake_sources`] synchronously uploads the exact
 /// textures referenced by a decoration bake draw (`VICTORY_BAKE_SOURCES=0`: off).
@@ -965,6 +970,19 @@ pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Passes after which every buffer slot of the heap was looked at again.
 const HEAP_ROUND: u64 = 16;
 
+/// The passes a round of the heap's buffer slots takes ([`HEAP_ROUND`]
+/// unless `VICTORY_HEAP_ROUND` names 4 to 1,024). The round looks again at
+/// slots nothing wrote: a view of a resource released since, a slot written
+/// before its memory had a host copy, copies let go or grown. Longer, a slot
+/// can show a stale copy for that many more frames; in a busy city (run
+/// 16840) the round was some 5,000 of the 16,940 looks a pass.
+fn heap_round() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_ROUND").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(HEAP_ROUND).clamp(4, 1024)
+    })
+}
+
 /// Whether the slots looked at again for no write are a part of them at
 /// every pass, each slot at every sixteenth (`VICTORY_HEAP_SPREAD=0`: all of
 /// them at every sixteenth pass, as before).
@@ -1575,6 +1593,12 @@ fn outcome(which: usize) {
     HEAP_TEXTURE_SLOTS[which].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Since the start: slots of textures picked by index held back for want of
+/// room on the card ([`HEAP_TEXTURE_SLOTS`]), for `crate::resource::flicker_line`.
+pub(crate) fn held_for_room() -> u64 {
+    HEAP_TEXTURE_SLOTS[slot_outcome::HELD].load(Ordering::Relaxed)
+}
+
 /// Whether the pass over textures picked by index tells the queue what came
 /// of its slots a batch at a time ([`Tells`]), and takes what the queue
 /// knows of a slot looked at again with the slots due
@@ -1890,13 +1914,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
     let changed = host.buffer_changes();
-    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    let round = heap_round();
+    let all = *passes == 0 || (*passes % round == 0 && !heap_spread());
     let mut slots = if all {
         ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
+        let (part, parts) = ((*passes % round) as u32, round as u32);
         ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
@@ -1910,7 +1935,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         HEAP_LOOKS[1].fetch_add(1, Ordering::Relaxed);
     }
     // Slots kept on a window a longer one took the place of are looked at
-    // now, not at their turn in the round (up to HEAP_ROUND passes later):
+    // now, not at their turn in the round (up to `heap_round` passes later):
     // `look` makes them again on the longer one (`crate::shadow::grow`).
     // Meanwhile what shaders write through the one is not in the other
     // before the copy back and a refresh, a frame late.
@@ -6191,7 +6216,7 @@ impl State {
                     *at = epoch;
                     seen.clear();
                 }
-                seen.iter().find(|(k, _)| k == key).map(|&(_, depth)| depth)
+                seen.get(key).copied()
             });
             if let Some(depth) = known {
                 if depth {
@@ -6251,7 +6276,7 @@ impl State {
                         seen.clear();
                     }
                     if seen.len() < 256 {
-                        seen.push((key, depth));
+                        seen.entry(key).or_insert(depth);
                     }
                 });
             }
@@ -6362,12 +6387,14 @@ impl State {
                 (table, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
+            let picked = picks_of(&selected);
             let reader = ReadyReader {
                 plan: std::ptr::from_ref(plan) as usize,
                 tested_depth: TESTED_DEPTH.get().0,
                 direct_len: plan.direct.len() as u32,
                 stores: STORES.get(),
                 depth: false,
+                picked: picked.unwrap_or(NO_PICKS),
             };
             let heap_key = (std::ptr::from_ref(heap) as usize, key);
             if shared_tables()
@@ -6386,8 +6413,13 @@ impl State {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
-                let once = ready_once() && selected.is_empty() && !group.has_uav;
-                if once && let Some(depth) = known.find_ready(list.epoch(), &reader) {
+                let picks = !selected.is_empty();
+                let once = ready_once() && (!picks || (picked.is_some() && ready_picked())) && !group.has_uav;
+                let ready = if once { known.find_ready(list.epoch(), &reader) } else { None };
+                if once && picks {
+                    READY_PICKED[usize::from(ready.is_none())].fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(depth) = ready {
                     if depth {
                         TESTED_DEPTH.set((reader.tested_depth, true));
                     }
@@ -7858,6 +7890,35 @@ struct ReadyReader {
     direct_len: u32,
     stores: bool,
     depth: bool,
+    /// The table's entries the shader picks by index ([`ready_picked`]),
+    /// packed by [`picks_of`] ([`NO_PICKS`] for none).
+    picked: u64,
+}
+
+/// Bits of one entry picked by index in [`ReadyReader::picked`]: three fit,
+/// each below `DYNAMIC` (2^18), the largest table made afresh.
+const PICK_BITS: u32 = 21;
+/// No entry in that place.
+const NO_PICK: u64 = (1 << PICK_BITS) - 1;
+/// [`ReadyReader::picked`] with none picked.
+const NO_PICKS: u64 = NO_PICK | NO_PICK << PICK_BITS | NO_PICK << (2 * PICK_BITS);
+
+/// `selected` (sorted, no two alike) packed exactly into a `u64`, three at
+/// most; `None` for more, or one too large to pack.
+fn picks_of(selected: &[u32]) -> Option<u64> {
+    if selected.len() > 3 {
+        return None;
+    }
+    let mut packed = NO_PICKS;
+    for (i, &k) in selected.iter().enumerate() {
+        let k = u64::from(k);
+        if k >= NO_PICK {
+            return None;
+        }
+        let at = PICK_BITS * i as u32;
+        packed = packed & !(NO_PICK << at) | k << at;
+    }
+    Some(packed)
 }
 
 impl ReadyReader {
@@ -7867,8 +7928,23 @@ impl ReadyReader {
             && self.direct_len == other.direct_len
             && self.stores == other.stores
             && self.tested_depth == other.tested_depth
+            && self.picked == other.picked
     }
 }
+
+/// Whether a table a list reads again with up to three entries picked by
+/// index is left as it is too, when the same entries were picked by the
+/// same reader with nothing changed in the list since (`VICTORY_READY_PICKED=0`:
+/// only tables with none picked, as before). The entries gone through again
+/// are the table's (its records are in the table's key) and the picked
+/// ones, which the reader names.
+fn ready_picked() -> bool {
+    crate::toggled!("VICTORY_READY_PICKED")
+}
+
+/// Since the last frame-rate line: tables with entries picked by index that
+/// [`ready_picked`] left as they were, and those it went through again.
+pub(crate) static READY_PICKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The most bytes a shader reads of a constant buffer.
 const ROOT_CONSTANTS: u32 = 64 << 10;
@@ -9933,18 +10009,35 @@ mod record_hash_tests {
 
 #[cfg(test)]
 mod zero_alloc_tests {
-    use super::{Few, FreshTable, ReadyReader, host_signature};
+    use super::{Few, FreshTable, NO_PICKS, ReadyReader, host_signature, picks_of};
 
     #[test]
     fn fresh_table_fits_single_cache_line_bucket() {
-        const { assert!(std::mem::size_of::<ReadyReader>() <= 24); }
+        // (32 with the entries picked by index, `VICTORY_READY_PICKED`: a
+        // table's readers lie in its `Vec`, so its own size is as before.)
+        const { assert!(std::mem::size_of::<ReadyReader>() <= 32); }
         const { assert!(std::mem::size_of::<FreshTable>() <= 48); }
         const { assert!(std::mem::size_of::<((u64, u32, u64), FreshTable)>() <= 64); }
     }
 
+    /// Up to three picked entries pack exactly, apart from none and from
+    /// each other; more, or one too large, do not pack.
+    #[test]
+    fn picks_pack_exactly() {
+        assert_eq!(picks_of(&[]), Some(NO_PICKS));
+        let one = picks_of(&[0]).unwrap();
+        let two = picks_of(&[0, 1]).unwrap();
+        let three = picks_of(&[0, 1, (1 << 18) - 1]).unwrap();
+        assert!(one != NO_PICKS && one != two && two != three && one != three);
+        assert_ne!(picks_of(&[1]), picks_of(&[2]));
+        assert_ne!(picks_of(&[1, 2]), picks_of(&[2, 1]));
+        assert_eq!(picks_of(&[0, 1, 2, 3]), None);
+        assert_eq!(picks_of(&[1 << 21]), None);
+    }
+
     #[test]
     fn ready_reader_layout_and_fresh_table_matching_and_clearing() {
-        const { assert!(std::mem::size_of::<ReadyReader>() <= 24); }
+        const { assert!(std::mem::size_of::<ReadyReader>() <= 32); }
 
         let mut table = FreshTable { first: 10, epoch: 0, ready: Vec::new() };
         assert_eq!(table.ready.capacity(), 0);
@@ -9954,6 +10047,7 @@ mod zero_alloc_tests {
             direct_len,
             stores,
             depth: false,
+            picked: NO_PICKS,
         };
 
         let r0 = r(0x1000, 4, false, 0);
@@ -10206,6 +10300,7 @@ mod zero_alloc_tests {
                 direct_len: 6,
                 stores: false,
                 depth: false,
+                picked: super::NO_PICKS,
             };
             if let Some(depth) = fast_table.find_ready(epoch, &reader) {
                 fast_acc = fast_acc.wrapping_add(u64::from(depth));

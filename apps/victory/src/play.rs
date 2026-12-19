@@ -222,6 +222,19 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LAZY_NARROW", "1"),
     ("VICTORY_TABLE_SAME", "1"),
     ("VICTORY_CARD_CPU_FILE", "1"),
+    // Less RAM, for 16 GB PCs: lists the title keeps hold no host list until their reset. With
+    // VICTORY_WINDOW_GROW=1 (windows of title memory outside buffers hold only the part asked
+    // for, and double when they grow) on as well, one drive of 11 minutes each, not the same
+    // route (2026-12-17, RTX 2060 6 GB, 32 GB; runs 12240 and 3384): 20.7 GB private against
+    // 23.3, windows 2.4 GB against 5.7, 1,133 host lists alive against 1,425; busy places 9.7
+    // fps against 9.5.
+    // Not VICTORY_WINDOW_GROW=1 for every PC (on 12-17 to 12-18): the refreshes cost more with it
+    // and VICTORY_PART_STAMPS (both off in run 19004, 2026-12-18, against both on, at the same
+    // objects drawn: refreshes 28.4 against 34.2 ms a frame at 7,500 to 9,000 objects, 11.2 fps
+    // against 10.0; about 1.6 GB more of the PC's memory shared with the card). The two were not
+    // driven apart. Unset, both are on for PCs with under 24 GiB of RAM alone
+    // (`residency::small_host_ram`), where the RAM matters more.
+    ("VICTORY_LIST_LAZY", "1"),
     // Not the #3838 copy-back classes (VICTORY_UNIFIED_BACK with WC_PIECES=2,
     // WC_NO_BACK_PC=1, WC_NO_BACK_MIN_BYTES=1024; on in v2026.11.30.01): shader
     // writes left on the card in write-combined memory pulled faces and hair

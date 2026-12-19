@@ -55,6 +55,18 @@ pub mod mousehook;
 pub mod natives;
 #[cfg(windows)]
 pub mod pieces;
+
+/// The title's writes that were changed to look first
+/// (`victory_loader::write_sites`) are turned on and off with the rest of
+/// `VICTORY_AB`, if it names their switch (builds that have it).
+pub fn write_sites_follow_the_switch() {
+    #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+    victory_gpu::ab_on_change(|switch, on| {
+        if switch == victory_loader::write_sites::SWITCH {
+            victory_loader::write_sites::turn(on);
+        }
+    });
+}
 #[cfg(windows)]
 pub mod wc_final;
 pub mod trainer;

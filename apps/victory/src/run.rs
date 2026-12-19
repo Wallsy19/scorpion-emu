@@ -745,6 +745,7 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        victory_hle::write_sites_follow_the_switch();
     }
     // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its

@@ -65,6 +65,11 @@ pub(crate) struct Shadow {
     /// after which it was last copied (0: never). Written under `copy_lock`,
     /// read lock-free by [`Shadow::nothing_new_with`].
     copied: Box<[AtomicU64]>,
+    /// Per 4 KiB of title memory from `start`'s on: the asking after which a
+    /// refresh that held its page only in part copied it whole (0: never),
+    /// [`part_stamps`]; made at the first such refresh. Written and read
+    /// under `copy_lock`.
+    parts: std::sync::OnceLock<Box<[AtomicU64]>>,
     /// Two ranges of title memory taken whole, the last one and the longest,
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `copied`. Written under
@@ -76,6 +81,10 @@ pub(crate) struct Shadow {
     /// `ranged`; empty with `VICTORY_RANGE_MEMO=0` or for a copy of one
     /// 4 KiB page or less.
     memo: Box<[(AtomicUsize, AtomicUsize, AtomicU64)]>,
+    /// Of a copy with fed bytes (`crate::heapfeed`): when they were last
+    /// compared with title memory ([`crate::heapfeed::sweep_clock`]), and how
+    /// often ([`Shadow::sweep_fed`]).
+    fed_swept: [AtomicU64; 2],
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -4181,6 +4190,45 @@ fn memo_slot(from: usize, to: usize, slots: usize) -> usize {
 /// kept from being read again.
 pub(crate) static MEMO_SAVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Since the last frame-rate line ([`part_stamps`]): bytes of pages held in
+/// part left out of refreshes as their 4 KiB parts were taken since their
+/// last write, and bytes of such pages copied.
+pub(crate) static PARTS_SAVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether a page a refresh holds only in part is taken by its 4 KiB parts
+/// (`VICTORY_PART_STAMPS=1`, `0` off; unset: on PCs with little RAM alone,
+/// [`crate::residency::small_host_ram`], as [`grow`]): one copied whole by
+/// such a refresh, and not written since, is left out of the next. Off, all
+/// the range holds of the page is copied every time.
+///
+/// Why: `copied` notes a page only when a refresh holds all of it, so the
+/// page at each end of a range (the two ends of a buffer view in the
+/// title's 174 MB heap, its vertex and constant pools) was read and compared
+/// again at every refresh, written or not, unless the very range was in the
+/// memo ([`range_memo`]). In a busy city (run 12240, RTX 2060) the CPU copied
+/// 76 to 93 MB a frame and 27 MB of it had changed. A part's note is as a
+/// page's: the asking after which the part was copied, only raised, and
+/// made after its bytes are in; a part with a write noted after it, or never
+/// copied, is copied. A part the range holds only in part is never noted.
+///
+/// Run 16840 (an hour in the city): of such pages 1.3 MB a frame were left
+/// out and 18.1 MB copied at the median (2.1 and 20.9 MB in minutes 5-11),
+/// some half a millisecond of copying; the picture as before.
+///
+/// Not on PCs with more RAM, since the refreshes cost more with it: run 19004 (RTX 2060,
+/// 2026-12-18), with it and `VICTORY_WINDOW_GROW` both off, against the drive
+/// before with both on, at the same objects drawn: refreshes 25.0 against 26.9
+/// ms a frame (4,500 to 7,500 objects), 28.4 against 34.2 (7,500 to 9,000),
+/// 29.2 against 37.8 (11,000 and more); the submitting thread up to 14 ms less,
+/// 11.2 fps against 10.0 at 7,500 to 9,000. The two were not driven apart.
+fn part_stamps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_PART_STAMPS") {
+        Some(v) => v == "1",
+        None => crate::residency::small_host_ram(),
+    })
+}
+
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -5711,6 +5759,55 @@ mod landing_tests {
         copy.take(title, title + PAGES * PAGE, true);
         assert_eq!(copy.take_dirty(), []);
     }
+
+    /// Of fed memory (`crate::heapfeed`) a refresh takes what a statement
+    /// told; what none told is found by the looks ([`Shadow::sweep_fed`]),
+    /// all of it within a few rounds of them, and nothing else goes up.
+    #[test]
+    fn a_write_no_statement_told_is_found_by_the_looks() {
+        use super::PAGE;
+        use std::sync::atomic::Ordering::Relaxed;
+        const PAGES: usize = 40;
+        let room = vec![0x11u8; (PAGES + 1) * PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(PAGE);
+        let mut side = vec![0u8; PAGES * PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        copy.changes_only.store(true, Relaxed);
+        // SAFETY (all): in `room`, and in the copy's side.
+        let write = |at: usize| unsafe { ((title + at) as *mut u32).write_volatile(0xDEAD_BEEF) };
+        let has = |at: usize| unsafe { (copy.data.add(at) as *const u32).read_volatile() == 0xDEAD_BEEF };
+        let look = |now: bool| copy.fed_swept[0].store(if now { 0 } else { 1 << 60 }, Relaxed);
+        assert_eq!(crate::watch::feed(title, PAGES * PAGE), Some((title, title + PAGES * PAGE)));
+        assert_eq!(copy.update(title, PAGES * PAGE), PAGES * PAGE, "never taken");
+        copy.take_dirty();
+
+        // No look: the statement alone brings it.
+        look(false);
+        write(5 * PAGE + 100);
+        assert_eq!(copy.update(title, PAGES * PAGE), 0);
+        assert!(!has(5 * PAGE + 100));
+        crate::watch::owner_wrote(title + 5 * PAGE + 100, 4);
+        copy.update(title, PAGES * PAGE);
+        assert!(has(5 * PAGE + 100));
+        assert_eq!(copy.take_dirty(), [(5 * PAGE + 100, 5 * PAGE + 104)]);
+
+        // No statement: the looks bring them.
+        let missed = [0, 17 * PAGE + 4096, PAGES * PAGE - 4];
+        missed.iter().for_each(|&at| write(at));
+        let mut looks = 0;
+        while !missed.iter().all(|&at| has(at)) {
+            look(true);
+            copy.update(title, PAGES * PAGE);
+            looks += 1;
+            assert!(looks <= 4 * PAGES, "not found in {looks} looks");
+        }
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        assert_eq!(dirty, missed.map(|at| (at, at + 4)));
+        crate::watch::unfeed_range(title, title + PAGES * PAGE);
+        assert!(!crate::watch::fed_in(title, title + PAGES * PAGE));
+        drop(room);
+    }
 }
 
 #[cfg(test)]
@@ -6473,11 +6570,13 @@ impl Shadow {
             len,
             copy_lock: Mutex::new(()),
             copied: (0..pages as usize).map(|_| AtomicU64::new(0)).collect(),
+            parts: std::sync::OnceLock::new(),
             ranged_seq: AtomicU64::new(0),
             ranged: [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; 2],
             memo: (0..if range_memo() && len > 4096 { MEMO_SLOTS } else { 0 })
                 .map(|_| (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)))
                 .collect(),
+            fed_swept: [const { AtomicU64::new(0) }; 2],
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -7750,7 +7849,7 @@ impl Shadow {
         }
         let span_from = gaps[0].0;
         let span_to = gaps[gaps.len() - 1].1;
-        let Some((now, written)) = crate::watch::writes(span_from, span_to, true) else {
+        let Some((now, written)) = crate::watch::writes_for_copy(span_from, span_to) else {
             return gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum();
         };
         let guarded = crate::watch::guarded(span_from, span_to) || self.watched.load(Ordering::Relaxed) == GUARDED;
@@ -7762,6 +7861,7 @@ impl Shadow {
             let hi = written.partition_point(|&(p, _)| p < last);
             let copied = self.copy_stale(g_from, g_to, now, &written[lo..hi]);
             total_copied += copied;
+            self.sweep_fed(g_from, g_to);
             self.refresh_check(g_from, g_to);
             #[cfg(feature = "diagnostics")]
             {
@@ -7824,13 +7924,14 @@ impl Shadow {
     fn update_plain(&self, from: usize, to: usize) -> usize {
         let prev = self.watched.load(Ordering::Relaxed);
         if prev != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            if let Some((now, written)) = crate::watch::writes_for_copy(from, to) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
                 if next != prev {
                     self.watched.store(next, Ordering::Relaxed);
                 }
                 let copied = self.copy_stale(from, to, now, &written);
+                self.sweep_fed(from, to);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -7854,6 +7955,70 @@ impl Shadow {
         to - from
     }
 
+    /// After a refresh of `[from, to)`, where no shader writes: some of its
+    /// bytes that are fed from the title's statements (`crate::heapfeed`,
+    /// `VICTORY_HEAP_FED=1`) are compared with title memory, and what differs
+    /// is copied now. The refresh took all that was stated, so that is what
+    /// no statement told, or not yet.
+    fn sweep_fed(&self, from: usize, to: usize) {
+        use crate::heapfeed::{SWEEP_MS, sweep_bytes, sweep_clock, sweep_window, swept, swept_different};
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        /// What differs is told in pieces of this many bytes.
+        const PIECE: usize = 64;
+        if !crate::watch::fed_in(from, to) || sweep_bytes() == 0 {
+            return;
+        }
+        let (now, last) = (sweep_clock(), self.fed_swept[0].load(Ordering::Relaxed));
+        if now < last + SWEEP_MS
+            || self.fed_swept[0].compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+        {
+            return;
+        }
+        let mut parts = crate::watch::fed_within(from, to);
+        parts.sort_unstable();
+        let turn = self.fed_swept[1].fetch_add(1, Ordering::Relaxed);
+        let start = self.start as usize;
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut compared = 0;
+        let mut stale: Vec<(usize, usize)> = Vec::new();
+        TITLE.with_borrow_mut(|title| {
+            title.resize(KERNEL_PAGE, 0);
+            for (a, b) in sweep_window(&parts, turn, sweep_bytes()) {
+                let mut at = a;
+                while at < b {
+                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(b);
+                    let title = &mut title[..next - at];
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, next - at, false);
+                    // SAFETY: `[from, to)` lies inside the buffer, so these bytes
+                    // are inside the mapping of the copy's CPU side, which
+                    // nothing writes there with `copy_lock` held and no shader
+                    // writing.
+                    let held = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), next - at) };
+                    compared += next - at;
+                    if title[..] != *held {
+                        for (k, (x, y)) in title.chunks(PIECE).zip(held.chunks(PIECE)).enumerate() {
+                            if x != y {
+                                let (lo, hi) = (at + k * PIECE, at + k * PIECE + x.len());
+                                match stale.last_mut() {
+                                    Some(run) if run.1 == lo => run.1 = hi,
+                                    _ => stale.push((lo, hi)),
+                                }
+                            }
+                        }
+                    }
+                    at = next;
+                }
+            }
+        });
+        for &(a, b) in &stale {
+            self.take(a, b, true);
+            swept_different(a, b);
+        }
+        swept(compared);
+    }
 }
 
 /// Diagnostics: what Windows says of memory a copy found not write-watched
@@ -7976,6 +8141,10 @@ impl Shadow {
         // lock-free `nothing_new_with` / `nothing_new_single` readers load `copied`
         // without `copy_lock`, so stamps must be published only after their bytes land.
         let mut stamp: Vec<usize> = Vec::new();
+        // Runs of pages held in part, taken by their parts ([`part_stamps`]):
+        // their whole parts are noted once `take_all` finishes.
+        let mut part_runs: Vec<(usize, usize)> = Vec::new();
+        let by_part = part_stamps();
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -7999,6 +8168,26 @@ impl Shadow {
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     stamp.push(page - base);
+                } else if by_part {
+                    // (Only the range's first and last pages: runs of their
+                    // own, the run before ends here.)
+                    if let Some((first, known)) = run.take() {
+                        runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                    }
+                    let (a, b) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+                    let need = self.parts_to_take(a, b, write);
+                    let needed: usize = need.iter().map(|&(x, y)| y - x).sum();
+                    PARTS_SAVED[0].fetch_add((b - a - needed) as u64, Ordering::Relaxed);
+                    PARTS_SAVED[1].fetch_add(needed as u64, Ordering::Relaxed);
+                    let again = taken != 0;
+                    if again && !need.is_empty() {
+                        again_at.push((page, taken));
+                    }
+                    for (x, y) in need {
+                        runs.push((x, y, again));
+                        part_runs.push((x, y));
+                    }
+                    continue;
                 }
                 // Cut where pages taken before meet pages never taken.
                 let again = taken != 0;
@@ -8034,6 +8223,21 @@ impl Shadow {
         for i in stamp {
             self.copied[i].store(now, Ordering::Release);
         }
+        if !part_runs.is_empty() {
+            // The parts each run holds whole, as of this asking.
+            let first = self.start as usize / KERNEL_PAGE;
+            let parts = self.parts.get_or_init(|| {
+                let n = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
+                (0..n).map(|_| AtomicU64::new(0)).collect()
+            });
+            for (x, y) in part_runs {
+                for part in x.div_ceil(KERNEL_PAGE)..y / KERNEL_PAGE {
+                    if let Some(note) = parts.get(part - first) {
+                        note.fetch_max(now, Ordering::Release);
+                    }
+                }
+            }
+        }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
@@ -8063,6 +8267,28 @@ impl Shadow {
             MEMO_SAVED[2].fetch_add(memo_kept as u64, Ordering::Relaxed);
         }
         bytes
+    }
+
+    /// Of `[a, b)`, which lies in one page, the runs whose 4 KiB parts were
+    /// not taken whole since `write` (the asking that last found the page
+    /// written, 0 for none), cut to `[a, b)` ([`part_stamps`]). Under
+    /// `copy_lock`.
+    fn parts_to_take(&self, a: usize, b: usize, write: u64) -> Vec<(usize, usize)> {
+        let first = self.start as usize / KERNEL_PAGE;
+        let parts = self.parts.get();
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for part in a / KERNEL_PAGE..b.div_ceil(KERNEL_PAGE) {
+            let at = parts.and_then(|p| p.get(part - first)).map_or(0, |note| note.load(Ordering::Acquire));
+            if at != 0 && write <= at {
+                continue;
+            }
+            let (x, y) = ((part * KERNEL_PAGE).max(a), ((part + 1) * KERNEL_PAGE).min(b));
+            match out.last_mut() {
+                Some(run) if run.1 == x => run.1 = y,
+                _ => out.push((x, y)),
+            }
+        }
+        out
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
@@ -8304,6 +8530,14 @@ impl Shadow {
     /// ([`Shadow::keep_stores`], a window by address).
     pub(crate) fn stores_kept(&self) -> bool {
         self.changes_only.load(Ordering::Relaxed)
+    }
+
+    /// Of a copy in the card's memory: whether what goes up of it is the
+    /// title's bytes over all of each range sent, not only the dwords that
+    /// changed in it, between which the card's side keeps shaders' stores
+    /// ([`Shadow::keep_stores`], [`send_changed`]).
+    pub(crate) fn sends_whole_ranges(&self) -> bool {
+        self.card.is_some() && self.place.is_none() && !self.changes_only.load(Ordering::Relaxed) && !send_changed()
     }
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
@@ -9841,7 +10075,13 @@ fn fine() -> bool {
 }
 
 /// Whether a window covers only what was asked for in its 4 MiB cell, and
-/// grows when more is (`VICTORY_WINDOW_GROW=1`; off by default).
+/// grows when more is (`VICTORY_WINDOW_GROW=1`, `0` off; unset: on PCs with
+/// little RAM alone, [`crate::residency::small_host_ram`]).
+///
+/// It saves RAM (2.4 GB of windows against 5.7, run 12240) but costs the
+/// submitting thread in busy places: with it and [`part_stamps`] both off,
+/// refreshes 28.4 against 34.2 ms a frame at 7,500 to 9,000 objects (run
+/// 19004 against 14044, RTX 2060, 32 GB). So it is for PCs that need the RAM.
 ///
 /// A window is the PC's memory, all of it, whatever is read (run
 /// nv-1127-k, RTX 5080: 727 windows, 3,100 MB, all resident; between the
@@ -9866,7 +10106,29 @@ fn fine() -> bool {
 /// late (copy back, then refresh).
 pub(crate) fn grow() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_GROW").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_WINDOW_GROW") {
+        Some(v) => v == "1" || v == "fine",
+        None => crate::residency::small_host_ram(),
+    })
+}
+
+/// With [`grow`]: whether a window that must grow takes at least twice its
+/// bytes ([`widened`]); `VICTORY_WINDOW_GROW=fine` grows it only to what was
+/// asked, on [`GROW_STEP`]s, as before.
+///
+/// Grown only to what was asked, a cell the title fills a little further
+/// each frame grew again and again (run 6572, 2026-12-17: 9,268 windows
+/// grown in four minutes of driving, 114,751 heap slots moved to the longer
+/// ones). Each growth is a new host buffer, filled whole from title memory,
+/// and slots made again. Doubled (run 12240): 6,362 grown in eleven minutes,
+/// and the write watch asked 4.9 ms a frame in busy places against 17.4 (9.2
+/// without [`grow`], run 3384). The submitting thread's whole time was the
+/// same in all three, 80 to 82 ms. A cell grows four times at most before it
+/// is the whole cell, which is what it was without [`grow`]; a cell asked for
+/// in one place stays small.
+fn grow_double() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_GROW").is_none_or(|v| v != "fine"))
 }
 
 /// The steps a growing window's ends lie on: each step it grows by is a new
@@ -10330,6 +10592,24 @@ fn grown_extent(address: u64, reach: u64, now: Option<(u64, u64)>) -> (u64, u64)
     }
 }
 
+/// With [`grow_double`]: the window (start, end) of [`grown_extent`]'s
+/// `(from, to)` that takes the place of the cell's window `now` (start,
+/// bytes), made at least twice as long as `now`: toward the cell's end first
+/// (the title fills such memory upward, frame after frame), then toward its
+/// start, never past the cell or `to`, whichever is further. A new window
+/// (`now` none) is what was asked.
+fn widened(from: u64, to: u64, now: Option<(u64, u64)>, cell: u64) -> (u64, u64) {
+    let Some((_, len)) = now else {
+        return (from, to);
+    };
+    let end = (cell + WINDOW).max(to);
+    let want = len.saturating_mul(2).max(to - from).min(end - cell);
+    // (`max` then `min`, not `clamp`: no panic should a caller's bounds cross.)
+    let up = from.saturating_add(want).max(to).min(end);
+    let down = up.saturating_sub(want).max(cell).min(from);
+    (down, up)
+}
+
 /// Of the windows in `map`, by (start, bytes), the one that begins in
 /// `cell` at or below `address` and holds `[address, reach)`.
 fn holding_in<T: Clone>(map: &BTreeMap<(u64, u64), T>, cell: u64, address: u64, reach: u64) -> Option<T> {
@@ -10380,6 +10660,7 @@ fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> O
     // one takes in.
     let now = map.range((cell, 0)..(cell + WINDOW, 0)).next().map(|(&key, shadow)| (key, shadow.clone()));
     let (from, to) = grown_extent(address, reach, now.as_ref().map(|(key, _)| *key));
+    let (from, to) = if grow_double() { widened(from, to, now.as_ref().map(|(key, _)| *key), cell) } else { (from, to) };
     let shadow = made_window(from, to - from)?;
     if let Some((key, old)) = now {
         use windows::core::Interface;
@@ -11111,11 +11392,64 @@ mod gpu_readonly_tests {
 mod window_tests {
     use super::{
         GROW_STEP, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach, grown_extent, holder, holding_in,
-        longest_tail, named_window, overlap, reach_of, resolve_card_limits, tail_of, trim, unsized_window,
+        longest_tail, named_window, overlap, reach_of, resolve_card_limits, tail_of, trim, unsized_window, widened,
         window_of,
     };
     use std::collections::BTreeMap;
     use std::sync::{Arc, Weak};
+
+    /// A window that must grow takes at least twice its bytes: up to its
+    /// cell's end first, then down; it holds what was asked and the window
+    /// it takes the place of, and stays in its cell unless the ask goes past.
+    #[test]
+    fn a_window_that_grows_doubles_inside_its_cell() {
+        let cell = 0xd_1200_0000u64;
+        // A new window: what was asked, no more.
+        assert_eq!(widened(cell + 0x4_0000, cell + 0x8_0000, None, cell), (cell + 0x4_0000, cell + 0x8_0000));
+        // 256 KiB at 0x4_0000, an ask just above it: 512 KiB from the old start.
+        let now = Some((cell + 0x4_0000, 0x4_0000));
+        assert_eq!(widened(cell + 0x4_0000, cell + 0xc_0000, now, cell), (cell + 0x4_0000, cell + 0xc_0000));
+        // Asked for more than twice: what was asked.
+        assert_eq!(widened(cell + 0x4_0000, cell + 0x20_0000, now, cell), (cell + 0x4_0000, cell + 0x20_0000));
+        // Near the cell's end: up to the end, the rest below.
+        let high = Some((cell + 0x30_0000, 0xc_0000));
+        assert_eq!(widened(cell + 0x30_0000, cell + 0x40_0000, high, cell), (cell + 0x28_0000, cell + WINDOW));
+        // Twice would pass the whole cell: the whole cell.
+        let big = Some((cell + 0x4_0000, 0x30_0000));
+        assert_eq!(widened(cell + 0x4_0000, cell + 0x38_0000, big, cell), (cell, cell + WINDOW));
+        // An ask without a length past the cell keeps its reach.
+        let past = cell + WINDOW + (2 << 20);
+        assert_eq!(widened(cell + 0x30_0000, past, high, cell), (cell + 0x30_0000, past));
+    }
+
+    /// The title fills a cell 256 KiB further each frame: grown only to what
+    /// was asked, its window is made again 15 times; doubled, 4 times, and
+    /// then it is the whole cell.
+    #[test]
+    fn a_cell_filled_upward_grows_a_few_times_when_doubled() {
+        let cell = 0xd_1200_0000u64;
+        let growths = |double: bool| {
+            let mut now: Option<(u64, u64)> = None;
+            let mut made = 0;
+            for step in 0..WINDOW / GROW_STEP {
+                let (address, end) = (cell + step * GROW_STEP + 0x100, cell + step * GROW_STEP + 0x200);
+                if now.is_some_and(|(start, len)| start <= address && end <= start + len) {
+                    continue;
+                }
+                let (from, to) = grown_extent(address, end, now);
+                let (from, to) = if double { widened(from, to, now, cell) } else { (from, to) };
+                assert!(from <= address && to >= end, "it holds the ask");
+                if let Some((start, len)) = now {
+                    assert!(from <= start && to >= start + len, "it holds the window before");
+                    made += 1;
+                }
+                now = Some((from, to - from));
+            }
+            (made, now)
+        };
+        assert_eq!(growths(false), (15, Some((cell, WINDOW))));
+        assert_eq!(growths(true), (4, Some((cell, WINDOW))));
+    }
 
     /// A growing window holds what was asked on 256 KiB steps, takes in the
     /// cell's window it replaces, and reaches the cell's end for an ask

@@ -179,6 +179,177 @@ fn owned_snapshot() -> Vec<(usize, usize)> {
     OWNED.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// The blocks of the title's graphics heap fed from its own statements
+/// (`crate::heapfeed`, `VICTORY_HEAP_FED=1`): [`own`]ed, never made
+/// read-only, their writes told by the statements ([`owner_wrote`]). Bytes
+/// put in by us or the kernel set [`BESIDE`], which the next asking of them
+/// takes as a write ([`fed_take_beside`]). In the guards' notes they are
+/// clean without being protected, and [`PUBLISHED`]: the journal holds
+/// every write of them that was told. Once another mapping comes to their
+/// addresses or their pages they are guarded as other memory ([`unfeed`]).
+static FED: Bits = Bits::new();
+static FED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FED_RANGES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// Whether any memory is fed ([`feed`]).
+pub(crate) fn fed_any() -> bool {
+    FED_ANY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Feeds the whole blocks of `[start, start + len)`: owned, opened, and
+/// told as written once (what was written before and not asked yet); the
+/// caller notes them written again once statements reach [`owner_wrote`].
+/// The range fed; `None` if it cannot be: no whole block, its owner's word
+/// not taken ([`own`]), its pages shown at other addresses too, where they
+/// may be written with no statement of this one, or some of it the hooked
+/// view heap's, whose hooks need its guards (`crate::heap_hooks::reguard`
+/// found 432 blocks of it open at each of 22 rounds a frame, guarded them
+/// again and read all their slots: 12 fps became 6, 12-18).
+pub(crate) fn feed(start: usize, len: usize) -> Option<(usize, usize)> {
+    let (from, to) = (start.next_multiple_of(BLOCK), start.saturating_add(len) / BLOCK * BLOCK);
+    if from >= to
+        || !light()
+        || crate::heap_hooks::touches(from, to - from)
+        || !elsewhere(from, to - from).is_empty()
+        || !own(from, to - from)
+    {
+        return None;
+    }
+    let (first, last) = (from / BLOCK, to / BLOCK);
+    // (Marked before they are fed: an asking from here on takes the mark and
+    // copies them, whatever was written unasked under the guards.)
+    for block in first..last {
+        BESIDE.set(block);
+        PUBLISHED.clear(block);
+        FED.set(block);
+    }
+    FED_RANGES.write().unwrap_or_else(|e| e.into_inner()).push((from, to));
+    FED_ANY.store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut g = guards();
+        let guarded: Vec<usize> = g.protected.range(first..last).collect();
+        unguard(&mut g, &guarded);
+    }
+    owner_wrote(from, to - from);
+    Some((from, to))
+}
+
+/// The fed ranges that hold any of blocks `[first, last)` are fed no more:
+/// another mapping comes to them, or their pages are shown elsewhere as well
+/// (or [`unfeed_range`]). Neither clean nor protected, they are told as
+/// written at the next asking and guarded from there on, as memory that was
+/// never fed.
+fn unfeed(g: &mut Guards, first: usize, last: usize) -> usize {
+    if !fed_any() || !FED.any(first, last) {
+        return 0;
+    }
+    let mut gone = Vec::new();
+    FED_RANGES.write().unwrap_or_else(|e| e.into_inner()).retain(|&(a, b)| {
+        let hit = a / BLOCK < last && first < b / BLOCK;
+        if hit {
+            gone.push((a, b));
+        }
+        !hit
+    });
+    for &(a, b) in &gone {
+        for block in a / BLOCK..b / BLOCK {
+            FED.clear(block);
+            g.clean.remove(block);
+            PUBLISHED.clear(block);
+        }
+        disown(a);
+    }
+    gone.len()
+}
+
+/// [`unfeed`] for a change of what the title's addresses show, said.
+fn unfeed_mapped(g: &mut Guards, first: usize, last: usize) {
+    if unfeed(g, first, last) != 0 {
+        tracing::warn!(
+            "heap feed: memory fed in {:#x}..{:#x} is mapped anew, or at another address too: fed no more, guarded as before",
+            first * BLOCK,
+            last * BLOCK
+        );
+    }
+}
+
+/// The fed ranges in `[from, to)` are guarded again, until they are fed again
+/// ([`feed`]).
+pub(crate) fn unfeed_range(from: usize, to: usize) {
+    unfeed(&mut guards(), from / BLOCK, to.div_ceil(BLOCK));
+}
+
+/// Whether some of `[from, to)` is fed ([`feed`]).
+pub(crate) fn fed_in(from: usize, to: usize) -> bool {
+    fed_any() && FED.any(from / BLOCK, to.div_ceil(BLOCK))
+}
+
+/// [`owned`], and no fed block of it marked [`BESIDE`] (which an asking has
+/// to take first): what the journal says of it is all.
+fn owned_unmarked(first: usize, last: usize) -> bool {
+    owned(first, last) && !(fed_any() && BESIDE.any(first, last))
+}
+
+/// The fed ranges' parts in `[from, to)`.
+pub(crate) fn fed_within(from: usize, to: usize) -> Vec<(usize, usize)> {
+    if !fed_any() {
+        return Vec::new();
+    }
+    FED_RANGES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|&&(a, b)| a < to && from < b)
+        .map(|&(a, b)| (a.max(from), b.min(to)))
+        .collect()
+}
+
+/// Of the fed blocks of `[first, last)`, those written beside the statements:
+/// marked for the next asking of them ([`BESIDE`]).
+/// So too of those left open as the title's alone ([`QUIET`]).
+fn fed_beside(first: usize, last: usize) {
+    let fed = fed_any() && FED.any(first, last);
+    let quiet = QUIET_NOW.load(std::sync::atomic::Ordering::SeqCst) != 0 && QUIET.any(first, last);
+    if !fed && !quiet {
+        return;
+    }
+    // (The length can be the title's: `fread`'s, saturated.)
+    for block in first..last.min(Bits::PIECES * Bits::WORDS * 64) {
+        if fed && FED.any(block, block + 1) || quiet && QUIET.any(block, block + 1) {
+            BESIDE.set(block);
+            PUBLISHED.clear(block);
+        }
+    }
+}
+
+/// The fed blocks of `[first, last)` marked [`BESIDE`]: the marks taken and
+/// the blocks noted written, before the asker copies them.
+fn fed_take_beside(first: usize, last: usize) {
+    if !fed_any() || !BESIDE.any(first, last) || !FED.any(first, last) {
+        return;
+    }
+    let blocks: Vec<usize> = (first..last).filter(|&block| FED.any(block, block + 1) && BESIDE.any(block, block + 1)).collect();
+    if blocks.is_empty() {
+        return;
+    }
+    // Noted before the marks go, for who looks at the marks and then at the
+    // epochs with no lock; and after, as the marks may stand for bytes put in
+    // since the first note's number.
+    let mut j = journal_mut();
+    for after in [false, true] {
+        let now = next_asking();
+        if j.kept {
+            j.ahead_asked = now;
+        }
+        for &block in &blocks {
+            j.note(block, WHOLE, now);
+            if !after {
+                BESIDE.take(block);
+            }
+        }
+    }
+}
+
 /// The owner of memory wrote `[at, at + len)` of it: noted as a write found
 /// by an asking of its own, so the refreshes that follow copy it. For memory
 /// that is not [`own`]ed this is [`wrote`].
@@ -206,6 +377,84 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
         let parts = if b - a >= PARTS { WHOLE } else { (((1u32 << (b - a)) - 1) << a) as u16 };
         j.note(page, parts, now);
     }
+}
+
+// (A module of this file's: `gameonly.rs` beside it.)
+#[path = "gameonly.rs"]
+pub mod gameonly;
+
+/// The blocks left open because the title's code alone reads them
+/// ([`gameonly`], `VICTORY_GAME_ONLY`): told as written once, then clean in
+/// the guards' notes without being guarded, and [`PUBLISHED`], though the
+/// title goes on writing them. They are in [`Guards::quiet`] as well.
+static QUIET: Bits = Bits::new();
+/// How many those are; and whether there ever was one (or is about to be):
+/// told before the look at [`gameonly`]'s bits, for who changes those and
+/// then asks this ([`quiet_end`]).
+static QUIET_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static QUIET_EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Since the last line: blocks told as they were left open, and blocks no
+/// longer left so.
+static QUIET_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Leaves `block`, which [`guard`] is telling as written, open and clean.
+/// (Read-only still, by way of another view of its page or from before: the
+/// first write through this address opens it, and it comes here once more.
+/// Its page's other views are not guarded for it.)
+fn leave_open(g: &mut Guards, block: usize) {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    // (The mark first: bytes put in after it was taken set it again.)
+    if BESIDE.take(block) {
+        put_count(block).store(0, Relaxed);
+    }
+    if g.quiet.insert(block) {
+        QUIET.set(block);
+        QUIET_NOW.fetch_add(1, SeqCst);
+    }
+    QUIET_STATS[0].fetch_add(1, Relaxed);
+    g.clean.insert(block);
+}
+
+/// Those of blocks `[first, last)` that were left open are guarded as any
+/// other from here on: not clean, so told as written at the next asking,
+/// with what was written meanwhile. How many there were.
+fn unquiet(g: &mut Guards, first: usize, last: usize) -> usize {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    if QUIET_NOW.load(SeqCst) == 0 {
+        return 0;
+    }
+    let blocks: Vec<usize> = g.quiet.range(first..last).collect();
+    for &block in &blocks {
+        g.quiet.remove(block);
+        QUIET.clear(block);
+        g.clean.remove(block);
+        PUBLISHED.clear(block);
+        views_cut(block, block + 1);
+    }
+    QUIET_NOW.fetch_sub(blocks.len(), SeqCst);
+    QUIET_STATS[1].fetch_add(blocks.len() as u64, Relaxed);
+    blocks.len()
+}
+
+/// `blocks` are the title's alone no more ([`gameonly`], whose bits say so
+/// already).
+fn quiet_end(blocks: &[usize]) {
+    if blocks.is_empty() || !QUIET_EVER.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    // (Under the lock even with none left open now: a guard under way may
+    // have read the bits before they changed.)
+    let mut g = guards();
+    for &block in blocks {
+        unquiet(&mut g, block, block + 1);
+    }
+}
+
+/// [`QUIET_NOW`] and [`QUIET_STATS`], for the line.
+#[cfg(feature = "diagnostics")]
+fn quiet_counts() -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [QUIET_NOW.load(Relaxed) as u64, QUIET_STATS[0].swap(0, Relaxed), QUIET_STATS[1].swap(0, Relaxed)]
 }
 
 /// A title-memory range whose changed pages another subsystem needs to read.
@@ -262,6 +511,239 @@ pub(crate) fn is_kept() -> bool {
 pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
     out.clear();
     out.extend_from_slice(&journal().ahead);
+    if VIEWS_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        let v = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        if !v.known.is_empty() {
+            out.extend_from_slice(&v.known);
+            *out = merged(std::mem::take(out));
+        }
+    }
+}
+
+/// `VICTORY_ASK_VIEWS=1` (off by default; with [`once`]): the guarded view
+/// memory a submission refreshes is looked at once, as its write-watched
+/// memory is by [`ask_once`]: on a thread of its own ([`look_at_views`]),
+/// begun as the submission is, beside the steps ahead of its refreshes. Those
+/// are then answered by the journal, with no lock but that one's.
+///
+/// Why: view memory was asked about by every refresh for itself, on up to ten
+/// threads at once, all of which want the guards' one lock, and the title's
+/// faults too: 38 ms a frame of waiting for it, of all threads, in the city
+/// (run 16920, 2026-12-18); and blocks that rest after a write were told, and
+/// copied, again by each of them. One look at what a batch of work needs, not
+/// one a range, is how the PengVIn project's fetches from title memory go
+/// (GPL-3.0-or-later; written anew here).
+///
+/// What changes is what [`once`] changed for the other memory: what the
+/// title's other threads write while the submission is prepared is seen by
+/// the next one's look. What its lists read was written before they were
+/// submitted, so before this look. What we write meanwhile, or is mapped
+/// anew, is asked about again ([`views_cut`]), and all of it behind a wait
+/// for flights.
+pub(crate) fn views_once() -> bool {
+    #[cfg(test)]
+    if TEST_VIEWS.load(std::sync::atomic::Ordering::Relaxed) {
+        return light();
+    }
+    once() && light() && crate::asked_for!("VICTORY_ASK_VIEWS")
+}
+
+/// For the tests: on, whatever the variable says.
+#[cfg(test)]
+pub(crate) static TEST_VIEWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The view memory a submission's one look answers for: page ranges in order,
+/// none touching another. `touched`: what was written or mapped while the
+/// look was under way.
+struct Views {
+    known: Vec<(usize, usize)>,
+    touched: Vec<(usize, usize)>,
+    under_way: bool,
+}
+
+static VIEWS: RwLock<Views> = RwLock::new(Views { known: Vec::new(), touched: Vec::new(), under_way: false });
+/// Whether there is one, standing or under way.
+static VIEWS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Since the last line: looks; ranges given to them, and those asked about;
+/// nanoseconds they took, and those the submission waited for them; refreshes
+/// they answered.
+static VIEWS_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn views_stat(which: usize, n: u64) {
+    VIEWS_STATS[which].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `ranges` (in order, none touching another) without `[first, last)`.
+fn cut(ranges: &mut Vec<(usize, usize)>, first: usize, last: usize) {
+    let from = ranges.partition_point(|r| r.1 <= first);
+    let to = from + ranges[from..].partition_point(|r| r.0 < last);
+    if from >= to {
+        return;
+    }
+    let (before, after) = ((ranges[from].0, first), (last, ranges[to - 1].1));
+    ranges.splice(from..to, [before, after].into_iter().filter(|r| r.0 < r.1));
+}
+
+/// Blocks `[first, last)` are asked about again, whatever a submission's look
+/// said of them: something other than a write of the title's own changed
+/// them, or what is known of them.
+fn views_cut(first: usize, last: usize) {
+    if first >= last || !VIEWS_ANY.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let mut v = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    if v.under_way {
+        v.touched.push((first, last));
+    } else {
+        cut(&mut v.known, first, last);
+    }
+}
+
+/// [`views_cut`] for a write of ours into `[at, at + len)`, at every address
+/// its pages are shown at. (A guarded block's are told as it is opened; this
+/// is for those that are open.)
+fn views_cut_by_us(at: usize, len: usize) {
+    if len == 0 || !VIEWS_ANY.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    views_cut(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    for (_, others) in elsewhere(at, len) {
+        others.iter().for_each(|other| views_cut(other / BLOCK, other / BLOCK + 1));
+    }
+}
+
+/// A submission's look at its view memory, until this is dropped (as soon as
+/// its refreshes are done) or [`ask_once_end`].
+pub(crate) struct Looked(std::sync::Arc<(Mutex<bool>, Condvar)>);
+
+impl Looked {
+    /// Until the look is made.
+    pub(crate) fn wait(&self) {
+        let began = std::time::Instant::now();
+        wait_until(&self.0);
+        views_stat(4, began.elapsed().as_nanos() as u64);
+    }
+}
+
+impl Drop for Looked {
+    fn drop(&mut self) {
+        // (Not before it is made: it would stand with nobody to end it.)
+        wait_until(&self.0);
+        views_end();
+    }
+}
+
+fn wait_until(done: &(Mutex<bool>, Condvar)) {
+    let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !*made {
+        made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Nothing is answered by a look any more.
+fn views_end() {
+    if VIEWS_ANY.load(std::sync::atomic::Ordering::SeqCst) {
+        let mut v = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+        v.known.clear();
+        v.touched.clear();
+        v.under_way = false;
+        VIEWS_ANY.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Begins a submission's look ([`views_once`]) at `ranges` of view memory,
+/// on the thread kept for it.
+pub(crate) fn look_at_views(ranges: Vec<(usize, usize)>) -> Looked {
+    static THREAD: AskingThread = std::sync::OnceLock::new();
+    {
+        let mut v = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+        v.known.clear();
+        v.touched.clear();
+        v.under_way = true;
+        VIEWS_ANY.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    Looked(asked_on(&THREAD, "victory-views", move || {
+        let began = std::time::Instant::now();
+        let known = looked_at(ranges);
+        let mut v = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+        v.known = known;
+        v.under_way = false;
+        for (first, last) in std::mem::take(&mut v.touched) {
+            cut(&mut v.known, first, last);
+        }
+        drop(v);
+        views_stat(0, 1);
+        views_stat(3, began.elapsed().as_nanos() as u64);
+    }))
+}
+
+/// Asks about `ranges`, those that meet or touch as one; the page ranges the
+/// journal answers for now.
+fn looked_at(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    views_stat(1, ranges.len() as u64);
+    let pages = |&(start, end): &(usize, usize)| (start / PAGE, end.div_ceil(PAGE));
+    let mut known = Vec::with_capacity(ranges.len());
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    for range in ranges.iter().filter(|r| r.0 < r.1) {
+        if published(range.0, range.1) { known.push(pages(range)) } else { open.push(pages(range)) }
+    }
+    let ask = |first: usize, last: usize| {
+        views_stat(2, 1);
+        writes_with(first * PAGE, last * PAGE, true, |_, _, _| ()).is_some()
+    };
+    for (first, last) in merged(open.clone()) {
+        if ask(first, last) {
+            known.push((first, last));
+            continue;
+        }
+        // Not all of it view memory: each range by itself.
+        let mut apart: Vec<_> = open.iter().copied().filter(|r| first <= r.0 && r.1 <= last).collect();
+        apart.sort_unstable();
+        apart.dedup();
+        if apart.len() > 1 {
+            known.extend(apart.into_iter().filter(|r| ask(r.0, r.1)));
+        }
+    }
+    merged(known)
+}
+
+/// [`writes`] (with `guarded`) for a refresh of a host copy: answered by the
+/// submission's look at its view memory, if that holds the range.
+pub(crate) fn writes_for_copy(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if !views_hold(first, last) {
+        return writes(start, end, true);
+    }
+    views_stat(5, 1);
+    // (Under the journal's read lock, as its notes are made under its write lock.)
+    let _j = journal();
+    Some((next_asking(), WRITTEN_EPOCHS.collect_range(first, last)))
+}
+
+/// Whether the submission's look at its view memory answers for pages
+/// `[first, last)`.
+fn views_hold(first: usize, last: usize) -> bool {
+    VIEWS_ANY.load(std::sync::atomic::Ordering::Acquire)
+        && ahead_contains(&VIEWS.read().unwrap_or_else(|e| e.into_inner()).known, first, last)
+}
+
+/// [`VIEWS_STATS`] per frame, if there was a look.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn views_line(frames: f64) {
+    let s: Vec<f64> = VIEWS_STATS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    if s[0] > 0.0 {
+        tracing::info!(
+            "one look a submission at its view memory (VICTORY_ASK_VIEWS) per frame: {:.1} looks at {:.0} ranges, {:.0} askings of them, \
+             {:.1} ms on their thread, {:.2} ms waited for; {:.0} refreshes answered by them",
+            s[0],
+            s[1],
+            s[2],
+            s[3] / 1e6,
+            s[4] / 1e6,
+            s[5],
+        );
+    }
 }
 
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
@@ -1160,7 +1642,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
-    ask_once_end();
+    kept_end();
     crate::heap_hooks::tell_watch();
     let owned_ranges = owned_snapshot();
     let mut pieces: Vec<(usize, usize)> = ranges
@@ -1250,23 +1732,36 @@ impl AskedFirst {
 /// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]);
 /// here and now if there is no such thread.
 pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
-    type Job = Box<dyn FnOnce() + Send>;
-    static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
+    static THREAD: AskingThread = std::sync::OnceLock::new();
+    AskedFirst(asked_on(&THREAD, "victory-ask", move || ask_once(&ranges)))
+}
+
+type AskingJob = Box<dyn FnOnce() + Send>;
+/// A thread kept for askings ([`asked_on`]).
+type AskingThread = std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<AskingJob>>>>;
+
+/// Begins `asking` on `thread`, called `name`, made when first needed; here
+/// and now if there can be none. True in what it returns: it is done.
+fn asked_on(
+    thread: &'static AskingThread,
+    name: &'static str,
+    asking: impl FnOnce() + Send + 'static,
+) -> std::sync::Arc<(Mutex<bool>, Condvar)> {
     let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
     let told = done.clone();
-    let job: Job = Box::new(move || {
+    let job: AskingJob = Box::new(move || {
         // (However it ends, the submission that waits goes on: where no
         // asking stands it makes its own.)
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(asking));
         *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
         told.1.notify_all();
     });
-    let thread = THREAD.get_or_init(|| {
-        let (send, jobs) = std::sync::mpsc::channel::<Job>();
+    let thread = thread.get_or_init(|| {
+        let (send, jobs) = std::sync::mpsc::channel::<AskingJob>();
         std::thread::Builder::new()
-            .name("victory-ask".into())
+            .name(name.into())
             .spawn(move || {
-                crate::cores::keep_on_fast_cores("victory-ask");
+                crate::cores::keep_on_fast_cores(name);
                 // (The submitting thread waits for it.)
                 let mut priority = crate::cores::Priority::new();
                 jobs.into_iter().for_each(|job| {
@@ -1285,7 +1780,7 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
         }
         None => job(),
     }
-    AskedFirst(done)
+    done
 }
 
 /// After [`ask_first`] was waited for: asks about what of `ranges` the
@@ -1395,6 +1890,11 @@ fn ask_rest(ranges: &[(usize, usize)]) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    views_end();
+    kept_end();
+}
+
+fn kept_end() {
     if !is_kept() {
         return;
     }
@@ -1410,11 +1910,16 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
-    if len == 0 || !is_kept() {
+    if len == 0 {
+        return;
+    }
+    fed_beside(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let looked = VIEWS_ANY.load(std::sync::atomic::Ordering::SeqCst);
+    if !is_kept() && !looked {
         return;
     }
     let mut j = journal_mut();
-    if !j.kept {
+    if !j.kept && !looked {
         return;
     }
     let now = next_asking();
@@ -1527,7 +2032,15 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
         return Some((j.ahead_asked, of(&j)));
     }
     // Its owner tells its writes: an asking of its own, with nothing asked.
-    owned(first, last).then(|| (next_asking(), of(&j)))
+    if !owned(first, last) {
+        return None;
+    }
+    if fed_any() && BESIDE.any(first, last) {
+        drop(j);
+        fed_take_beside(first, last);
+        return Some((next_asking(), of(&journal())));
+    }
+    Some((next_asking(), of(&j)))
 }
 
 /// Whether [`writes`] of `[start, end)` would wait for another thread's
@@ -1588,6 +2101,7 @@ fn writes_with<T>(
         return Some(known);
     }
     // Memory of ours whose owner tells its writes: the journal has them.
+    fed_take_beside(first, last);
     if owned(first, last) {
         let j = journal();
         return Some((next_asking(), of(&j)));
@@ -1691,7 +2205,7 @@ pub(crate) fn nothing_new_with(
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    let known = known || owned(first, last);
+    let known = known || owned_unmarked(first, last);
     if !known && !ahead_contains(ahead, first, last) {
         return false;
     }
@@ -1717,7 +2231,7 @@ pub(crate) fn nothing_new_single(
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    let known = known || owned(first, last);
+    let known = known || owned_unmarked(first, last) || views_hold(first, last);
     if !known && !ahead_contains(&journal().ahead, first, last) {
         return false;
     }
@@ -1748,7 +2262,7 @@ pub(crate) fn nothing_new_all(looks: &[(usize, usize, Vec<u64>, u64)]) -> Vec<bo
             if known {
                 crate::faultbook::note(crate::faultbook::What::Known, start / PAGE, end.div_ceil(PAGE), 1);
             }
-            known || owned(start / PAGE, end.div_ceil(PAGE))
+            known || owned_unmarked(start / PAGE, end.div_ceil(PAGE))
         })
         .collect();
     let j = journal();
@@ -2346,11 +2860,12 @@ fn claim_ahead(block: usize) -> usize {
 
 /// Diagnostics, since the last line: calls to `VirtualProtect` by what made
 /// them: making blocks read-only (a run each, [`protect_here`]), the blocks
-/// those took; making another view of a page read-only ([`protect_alias`]);
-/// opening guarded blocks ([`unguard`]); opening for a write fault without
-/// the lock ([`open_unlocked`]).
+/// those took; making other views of pages read-only ([`protect_alias`],
+/// [`protect_aliases`]); opening guarded blocks ([`unguard`]); opening for a
+/// write fault without the lock ([`open_unlocked`]); the blocks the third
+/// took.
 #[cfg(feature = "diagnostics")]
-static PROTECTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static PROTECTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 #[cfg(feature = "diagnostics")]
 fn protects(which: usize, n: u64) {
@@ -2362,11 +2877,12 @@ fn protects(which: usize, n: u64) {
 pub(crate) fn protect_line(frames: f64) {
     let p: Vec<f64> = PROTECTS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "changes of protection per frame, all threads: {:.0} calls made {:.0} blocks read-only, {:.0} other views of their pages \
-         read-only one call each; {:.0} calls opened guarded blocks, {:.0} opened blocks for write faults",
+        "changes of protection per frame, all threads: {:.0} calls made {:.0} blocks read-only, {:.0} calls {:.0} other views of their \
+         pages; {:.0} calls opened guarded blocks, {:.0} opened blocks for write faults",
         p[0],
         p[1],
         p[2],
+        p[5],
         p[3],
         p[4],
     );
@@ -2457,6 +2973,13 @@ pub(crate) enum Beside {
     /// Not guarded, or there is no other way to its page, or the runtime is
     /// changing a mapping.
     Cannot,
+}
+
+/// Whether the block `at` lies in is read-only by our hand now (or about to
+/// be), for a diagnostic (`crate::heapfeed`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn guarded_now(at: usize) -> bool {
+    PROTECTED.any(at / BLOCK, at / BLOCK + 1)
 }
 
 /// Whether a block of `[at, at + len)` is (or is about to be) read-only by
@@ -2741,6 +3264,10 @@ pub fn title_memory_allocated(at: usize, len: usize) {
 /// [`title_memory_remapped`]), which no title we know does.
 pub(crate) fn look_at_holes() {
     const PARTS: usize = 100;
+    // The switch went off: what it left open is guarded again.
+    if QUIET_NOW.load(std::sync::atomic::Ordering::Relaxed) != 0 && !gameonly::on() {
+        unquiet(&mut guards(), 0, usize::MAX);
+    }
     if !known_holes() {
         return;
     }
@@ -3194,6 +3721,8 @@ struct Guards {
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
     /// these are looked up.)
     aliased: Blocks,
+    /// Blocks left open as the title's alone ([`QUIET`]).
+    quiet: Blocks,
     /// Blocks opened by a write fault, when ([`rest`]), and how long they
     /// rest for being written again and again ([`hot`]; zero if not).
     opened: std::collections::HashMap<usize, (std::time::Instant, std::time::Duration), std::hash::BuildHasherDefault<PageHash>>,
@@ -3262,6 +3791,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     kernel: Vec::new(),
     changing: Vec::new(),
     aliased: Blocks::new(),
+    quiet: Blocks::new(),
     opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
 });
 
@@ -3325,6 +3855,16 @@ impl Landed {
         }
     }
 
+    /// Whether `page` was ever noted.
+    fn ever(&self, page: usize) -> bool {
+        let Some(place) = self.0.get(page / Landed::PAGES) else {
+            return false;
+        };
+        // SAFETY: null, or a piece, which is never freed.
+        unsafe { place.load(std::sync::atomic::Ordering::Acquire).as_ref() }
+            .is_some_and(|piece| piece[page % Landed::PAGES].load(std::sync::atomic::Ordering::Relaxed) != 0)
+    }
+
     /// Whether `page` was noted in a frame from `since` on, up to `now`.
     fn since(&self, page: usize, since: u64, now: u64) -> bool {
         let Some(place) = self.0.get(page / Landed::PAGES) else {
@@ -3371,6 +3911,7 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// Opens any guarded blocks in `[at, at + len)` before a direct landing write.
 pub(crate) fn landing_open_guards(at: usize, len: usize) {
     let last = at.saturating_add(len).div_ceil(BLOCK);
+    views_cut_by_us(at, len);
     if !light() || PROTECTED.any(at / BLOCK, last) {
         let mut g = guards_timed();
         let opened = open(&mut g, at, at.saturating_add(len));
@@ -3480,6 +4021,44 @@ pub(crate) fn landed_lately(at: usize, len: usize, frames: u64) -> bool {
     (at / 4096..=(at + len.max(1) - 1) / 4096).any(|page| LANDED.since(page, now.saturating_sub(frames), now))
 }
 
+/// The 4 KiB pages of title memory that our CPU wrote ahead of the card
+/// (`crate::host::copy_mapped` into title memory: the title's own buffer
+/// copies done as a submission is prepared, textures put back), at every
+/// address they are shown at; noted only while the card may fetch title
+/// memory itself (`VICTORY_CARD_FETCH`, `crate::host`'s fetches).
+static OURS: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
+
+/// Our CPU writes `[at, at + len)` of title memory ahead of the card
+/// ([`OURS`]); how many of its pages had never been written so before.
+pub(crate) fn ours_wrote(at: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let frame = crate::frame::current();
+    let mut new = 0;
+    let mut note = |page: usize| {
+        new += usize::from(!OURS.ever(page));
+        OURS.note(page, frame);
+    };
+    let (first, last) = (at / KERNEL_PAGE, (at + len - 1) / KERNEL_PAGE);
+    (first..=last).for_each(&mut note);
+    for (block, others) in elsewhere(at, len) {
+        let block = block / KERNEL_PAGE;
+        let here = first.max(block)..=last.min(block + BLOCK / KERNEL_PAGE - 1);
+        for other in others {
+            here.clone().for_each(|page| note(page - block + other / KERNEL_PAGE));
+        }
+    }
+    new
+}
+
+/// Whether a page of `[at, at + len)` was ever written ahead of the card:
+/// by our CPU ([`ours_wrote`]) or by shaders' writes put back
+/// ([`landed_direct`], [`landed_beside`]).
+pub(crate) fn ours_ever(at: usize, len: usize) -> bool {
+    (at / KERNEL_PAGE..=(at + len.max(1) - 1) / KERNEL_PAGE).any(|page| OURS.ever(page) || LANDED.ever(page))
+}
+
 /// Whether every block of `[at, at + len)` is view memory written since a
 /// host copy last took it: guarded then, and the guard is off. (Written by
 /// the title, or by us putting a flight's shader writes into it, if not
@@ -3513,7 +4092,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
-        && (PROTECTED.any(first, first + 1) || {
+        && (PROTECTED.any(first, first + 1) || fed_any() && FED.any(first, first + 1) || QUIET.any(first, first + 1) || {
             let g = guards_timed();
             g.protected.contains(first) || g.absent.contains(first)
         });
@@ -3598,8 +4177,47 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    // Fed blocks ([`FED`]) are never guarded: told as written only when marked
+    // beside the statements, which tell the rest. Clean from here on (if no
+    // fault on a guard put there for another view is being settled), so that
+    // the next asking of a range that holds them may be answered by the bits.
+    let feeding = fed_any() && FED.any(first, last);
+    if feeding {
+        written.retain(|&block| {
+            if !FED.any(block, block + 1) {
+                return true;
+            }
+            if !unsettled(block, block + 1) {
+                g.clean.insert(block);
+            }
+            BESIDE.take(block)
+        });
+    }
+    // Blocks of the title's alone are told once and left open.
+    let quieting = gameonly::on() && {
+        // (Before the look at the bits: see `QUIET_EVER`.)
+        if !QUIET_EVER.load(std::sync::atomic::Ordering::SeqCst) {
+            QUIET_EVER.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        gameonly::any_alone(first, last)
+    };
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
+        let quiet = quieting
+            && gameonly::alone(block)
+            && !g.foreign.contains(&block)
+            && !g.left_alone(block)
+            && !unsettled(block, block + 1);
+        if quiet || feeding && FED.any(block, block + 1) {
+            if let Some((from, to)) = run.take() {
+                let soft = get_soft(&mut soft_cache, first, last);
+                protect(&mut g, from, to, soft);
+            }
+            if quiet {
+                leave_open(&mut g, block);
+            }
+            continue;
+        }
         if let Some((from, to)) = run
             && to != block
         {
@@ -3748,7 +4366,11 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// told as written at every asking, until it can. Whether all are covered.
 fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
     let mut all = true;
-    for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
+    let found = elsewhere(from * BLOCK, (to - from) * BLOCK);
+    if found.len() > 1 && views_once() {
+        protect_aliases(g, &found);
+    }
+    for (page, others) in found {
         let block = page / BLOCK;
         if !g.protected.contains(block) {
             continue; // not there, or not ours to guard
@@ -3768,6 +4390,91 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
     all
 }
 
+/// [`protect_alias`] for the views `found` names of pages that are guarded,
+/// as far as they lie side by side with one protection: each run in one call
+/// (with [`views_once`]; 457 calls a frame for a block each were made under
+/// the guards' lock in the city, run 16920). What it leaves, for whatever
+/// reason, is done, or refused, one by one behind it.
+fn protect_aliases(g: &mut Guards, found: &[(usize, Vec<usize>)]) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
+    let mut blocks: Vec<usize> = found
+        .iter()
+        .filter(|(page, _)| g.protected.contains(page / BLOCK))
+        .flat_map(|(_, others)| others.iter().map(|other| other / BLOCK))
+        .collect();
+    blocks.sort_unstable();
+    blocks.dedup();
+    let rest = rest();
+    // (What [`protect_alias`] asks, in its order.)
+    blocks.retain(|&block| {
+        g.alias(block);
+        !OPENING.any(block, block + 1)
+            && !g.quiet.contains(block)
+            && !g.protected.contains(block)
+            && !g.left_alone(block)
+            && !soft_block(block)
+            && !g.rests(block, rest)
+    });
+    let mut i = 0;
+    while i < blocks.len() {
+        let first = blocks[i];
+        let mut n = 1;
+        while i + n < blocks.len() && blocks[i + n] == first + n {
+            n += 1;
+        }
+        if n < 2 {
+            i += 1;
+            continue;
+        }
+        // Read-write to there, in one allocation.
+        // SAFETY: a plain query into a local.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: as above, a valid out pointer of the right size.
+        let got = unsafe { VirtualQuery((first * BLOCK) as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let alike = if got != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE {
+            ((info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK).saturating_sub(first).min(n)
+        } else {
+            0
+        };
+        if alike < 2 {
+            i += 1;
+            continue;
+        }
+        let run = first..first + alike;
+        i += alike;
+        // Ahead of the protection.
+        run.clone().for_each(|block| PROTECTED.set(block));
+        let mut old = 0;
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        // SAFETY: title view memory; only its protection changes.
+        let done = unsafe { VirtualProtect((first * BLOCK) as *const _, alike * BLOCK, PAGE_READONLY, &mut old) } != 0;
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(5, alike as u64);
+            tally(8, started.elapsed().as_nanos() as u64);
+            protects(2, 1);
+            protects(5, alike as u64);
+        }
+        if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+            for block in run {
+                g.protected.insert(block);
+                #[cfg(feature = "diagnostics")]
+                crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
+            }
+            continue;
+        }
+        if done {
+            // Not for us to guard: as it was.
+            // SAFETY: as above.
+            unsafe { VirtualProtect((first * BLOCK) as *const _, alike * BLOCK, old, &mut old) };
+        }
+        run.for_each(|block| PROTECTED.clear(block));
+    }
+}
+
 /// Makes `block` read-only: another view of a page a copy is about to take
 /// through its own, so that a write through this one faults too. It is not
 /// noted clean: the copies of title memory at this view have not taken the
@@ -3782,6 +4489,9 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     if OPENING.any(block, block + 1) {
         return false;
     }
+    // (Left open as the title's alone: clean with nothing guarding it, which
+    // it may not be taken for here.)
+    unquiet(g, block, block + 1);
     if g.protected.contains(block) {
         return true;
     }
@@ -3818,6 +4528,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         tally(5, 1);
         tally(8, started.elapsed().as_nanos() as u64);
         protects(2, 1);
+        protects(5, 1);
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
@@ -3938,6 +4649,9 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
     if first >= last {
         return 0;
     }
+    // (Fed blocks have no guard to open: what changed them is told so.)
+    fed_beside(first, last);
+    views_cut(first, last);
     let mut blocks: Vec<usize> = g.protected.range(first..last).collect();
     let here = blocks.len();
     let aliased: Vec<usize> = g.aliased.range(first..last).collect();
@@ -3947,6 +4661,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
             g.unalias(block);
             for other in crate::inplace::pages_of(block * BLOCK) {
                 let other = other / BLOCK;
+                views_cut(other, other + 1);
                 if one {
                     // Before the first can be written.
                     g.clean.remove(other);
@@ -4062,6 +4777,8 @@ pub fn writing(at: usize, len: usize) {
     crate::finals::written(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
+    fed_beside(at / BLOCK, last);
+    views_cut_by_us(at, len);
     if !light() || PROTECTED.any(at / BLOCK, last) {
         let mut g = guards_timed();
         let opened = open(&mut g, at, at.saturating_add(len));
@@ -4101,9 +4818,11 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
                 let b = other / BLOCK;
                 BESIDE.set(b);
                 PUBLISHED.clear(b);
+                views_cut(b, b + 1);
             }
         }
     }
+    views_cut(first, last);
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
 }
@@ -4150,6 +4869,8 @@ impl Drop for KernelWrite {
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
         }
+        // (Marked when the write began; an asking since took that mark.)
+        fed_beside(self.0, self.1);
     }
 }
 
@@ -4206,6 +4927,8 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     let mode = page_writes();
     let end = at.saturating_add(len);
+    fed_beside(at / BLOCK, end.div_ceil(BLOCK));
+    views_cut(at / BLOCK, end.div_ceil(BLOCK));
     if pages {
         WRITTEN[0].fetch_add(1, Relaxed);
         WRITTEN[1].fetch_add(len as u64, Relaxed);
@@ -4239,6 +4962,13 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
         return;
     }
     let ranges = crate::inplace::views_of_section(section, offset, len);
+    // (Looked at page by page: views side by side are one range here.)
+    if fed_any() && ranges.iter().any(|&(at, n)| fed_in(at, at + n) && !elsewhere(at, n).is_empty()) {
+        let mut g = guards();
+        for &(at, n) in &ranges {
+            unfeed_mapped(&mut g, at / BLOCK, (at + n).div_ceil(BLOCK));
+        }
+    }
     // (A block is noted in `PROTECTED` ahead of the look at its page's views
     // that did not find this one yet.)
     if !ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK))) {
@@ -4253,6 +4983,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
         ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    blocks.iter().for_each(|&block| views_cut(block, block + 1));
     unguard(&mut g, &blocks);
 }
 
@@ -4272,6 +5003,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     for &other in &others {
         g.clean.remove(other / BLOCK);
         PUBLISHED.clear(other / BLOCK);
+        views_cut(other / BLOCK, other / BLOCK + 1);
     }
     open(&mut g, at, at.saturating_add(len));
     for other in others {
@@ -4662,6 +5394,11 @@ pub fn title_memory_freed(at: usize, len: usize) {
     placeholders_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
+    if fed_any() || QUIET_NOW.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) };
+        unfeed_mapped(&mut g, first, end.div_ceil(BLOCK));
+        unquiet(&mut g, first, end.div_ceil(BLOCK));
+    }
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;
@@ -4722,6 +5459,9 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    unfeed_mapped(&mut g, range.start, range.end);
+    unquiet(&mut g, range.start, range.end);
+    views_cut(range.start, range.end);
     // Nothing of the range is known any more: told as written at the next
     // asking anyway. (A bit left would keep a hole mapped there from being
     // known by its bits.)
@@ -4909,6 +5649,12 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // Which of the title's code opens a block of its graphics heap, for
+        // the bytes it sends up with no statement (`crate::heapfeed`).
+        #[cfg(feature = "diagnostics")]
+        if ours.is_none() && PROTECTED.any(block, block + 1) {
+            crate::heapfeed::opened_by(at, r.ExceptionAddress as usize, context);
+        }
         // Descriptor heap hooks: the hooked view heap is written through its hooks
         // only; a write that faults on its guard is one they miss, and is traced
         // (`crate::heap_hooks`; its STRICT switch stops the process there).
@@ -4926,6 +5672,7 @@ pub(crate) fn install() {
             if open_unlocked(block) {
                 #[cfg(feature = "diagnostics")]
                 {
+                    gameonly::fault(block);
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
                 }
@@ -5009,6 +5756,7 @@ pub(crate) fn install() {
                 drop(g);
                 #[cfg(feature = "diagnostics")]
                 {
+                    gameonly::fault(block);
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
                     let ns = waited.as_nanos().min(u128::from(u32::MAX)) as usize;
                     let held = (began.elapsed() - waited).as_nanos() as u64;
@@ -6543,6 +7291,398 @@ mod tests {
 
         disown(start);
         assert!(!owned(start / PAGE, start / PAGE + 1));
+    }
+
+    /// Fed blocks are never read-only, and what changed them is told by the
+    /// statements, or by the marks of bytes put in beside them; a write with
+    /// neither is not told (the looks of `Shadow::sweep_fed` find it). A
+    /// range that holds fed and guarded blocks is known by its bits as ever.
+    #[test]
+    fn fed_blocks_are_told_by_their_statements() {
+        let _one = crate::watch::one_view_test();
+        const SIZE: usize = 4 * BLOCK;
+        let (section, at, other) = two_views(SIZE);
+        // One view of the pages is left.
+        drop_view(other, SIZE);
+        let page = |block: usize| at / PAGE + block;
+        // The pages noted written after `since` by an asking now, and its number.
+        let told = |from: usize, to: usize, since: u64| {
+            let (now, pages) = writes(at + from * BLOCK, at + to * BLOCK, true).expect("a view");
+            (now, pages.into_iter().filter(|p| p.1 > since).map(|p| p.0 - page(0)).collect::<Vec<_>>())
+        };
+        // SAFETY (all): the view, opened by the handler where it is guarded.
+        let write = |offset: usize| unsafe { ((at + offset) as *mut u8).write_volatile(7) };
+
+        // Guarded, then blocks 1 and 2 fed (cut to whole blocks).
+        let (before, _) = told(0, 4, 0);
+        assert!((0..4).all(|block| !writable(at + block * BLOCK)));
+        assert_eq!(feed(at + BLOCK - 100, 2 * BLOCK + 300), Some((at + BLOCK, at + 3 * BLOCK)));
+        assert!(writable(at + BLOCK) && writable(at + 2 * BLOCK), "open");
+        assert!(!writable(at) && !writable(at + 3 * BLOCK), "guarded still");
+        let (mut taken, pages) = told(0, 4, before);
+        assert_eq!(pages, [1, 2], "once, for what was not asked before");
+
+        // Nothing written: known by the bits, with nothing to copy.
+        assert!(published(at, at + SIZE));
+        (taken, _) = told(0, 4, taken);
+        assert!(writable(at + BLOCK) && writable(at + 2 * BLOCK), "an asking guards no fed block");
+
+        // A write with no statement is not told; its statement is, in a
+        // range of fed blocks alone and in one with guarded ones.
+        write(BLOCK + 5000);
+        assert_eq!(told(0, 4, taken).1, [0usize; 0]);
+        owner_wrote(at + BLOCK + 5000, 1);
+        assert_eq!(told(1, 3, taken).1, [1]);
+        assert_eq!(told(0, 4, taken).1, [1]);
+        assert_eq!(parts_written(&[(page(1), taken)]), [0b10], "its 4 KiB");
+        (taken, _) = told(0, 4, taken);
+
+        // A guarded block beside them goes on as before.
+        write(3 * BLOCK + 1);
+        assert_eq!(told(0, 4, taken).1, [3]);
+        assert!(!writable(at + 3 * BLOCK));
+        (taken, _) = told(0, 4, taken);
+
+        // Bytes put in by us, by a read, and by the kernel until its call ends.
+        let copied = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+        copied.iter().for_each(|c| c.store(taken, std::sync::atomic::Ordering::Relaxed));
+        let new = || !nothing_new_single(at + BLOCK, at + 3 * BLOCK, page(1), &copied, 0);
+        assert!(!new());
+        for (k, put) in [
+            &(|| writing(at + BLOCK + 9, 3)) as &dyn Fn(),
+            &|| stream_written(at + BLOCK + 9, 3, true),
+            &|| wrote(at + BLOCK + 9, 3),
+            &|| title_memory_written(at + BLOCK + 9, 3, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put();
+            assert!(!published(at, at + SIZE), "{k}");
+            assert!(new(), "{k}: seen with no lock");
+            assert_eq!(told(0, 4, taken).1, [1], "{k}");
+            assert!(new(), "{k}: noted");
+            (taken, _) = told(0, 4, taken);
+            copied.iter().for_each(|c| c.store(taken, std::sync::atomic::Ordering::Relaxed));
+            assert!(!new() && told(1, 3, taken).1.is_empty(), "{k}: taken");
+        }
+        let kernel = kernel_writing(at + 2 * BLOCK, 100);
+        assert_eq!(told(1, 3, taken).1, [2], "begun");
+        (taken, _) = told(1, 3, taken);
+        assert!(told(1, 3, taken).1.is_empty());
+        drop(kernel);
+        assert_eq!(told(1, 3, taken).1, [2], "done");
+        (taken, _) = told(0, 4, taken);
+
+        // Mapped anew: guarded as memory that was never fed.
+        title_memory_remapped(at + 2 * BLOCK, BLOCK);
+        assert!(!fed_in(at, at + SIZE) && !owned(page(1), page(3)));
+        // (A view told of anew has all its pages looked at again.)
+        crate::inplace::title_memory_view(at, SIZE, section, 0);
+        assert_eq!(told(0, 4, taken).1, [0, 1, 2, 3]);
+        assert!((0..4).all(|block| !writable(at + block * BLOCK)));
+        (taken, _) = told(0, 4, taken);
+        write(BLOCK + 1);
+        assert_eq!(told(0, 4, taken).1, [1], "by its fault");
+        (taken, _) = told(0, 4, taken);
+
+        // Fed, guarded and fed again (`VICTORY_HEAP_FED=alternate`): nothing
+        // written meanwhile is lost, with a statement or without.
+        for round in 0..3 {
+            assert_eq!(feed(at + BLOCK, 2 * BLOCK), Some((at + BLOCK, at + 3 * BLOCK)), "{round}");
+            assert_eq!(told(0, 4, taken).1, [1, 2], "{round}");
+            (taken, _) = told(0, 4, taken);
+            write(2 * BLOCK + 3);
+            assert!(told(0, 4, taken).1.is_empty(), "{round}: no statement");
+            unfeed_range(at + BLOCK, at + 3 * BLOCK);
+            assert!(!fed_in(at, at + SIZE), "{round}");
+            assert_eq!(told(0, 4, taken).1, [1, 2], "{round}: told once it is guarded");
+            assert!((0..4).all(|block| !writable(at + block * BLOCK)), "{round}");
+            (taken, _) = told(0, 4, taken);
+        }
+
+        drop_views(section, &[at], SIZE);
+        crate::title_memory_section_gone(section);
+    }
+
+    /// Pages our CPU wrote ahead of the card (`VICTORY_CARD_FETCH`) are known
+    /// so from then on, and only they; so are pages shaders' writes were put
+    /// into.
+    #[test]
+    fn pages_written_ahead_of_the_card_are_known_ever_after() {
+        // SAFETY: a plain allocation, of this test's alone. Never freed: the marks outlive memory,
+        // so no other test is to get these addresses; and other tests' marks on them, from before
+        // they were given here, may be there already (compared against `was`).
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 4 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let was: Vec<bool> = (0..4 * BLOCK / KERNEL_PAGE).map(|p| ours_ever(at + p * KERNEL_PAGE, 1)).collect();
+        assert_eq!(ours_wrote(at + 5000, 10), usize::from(!was[1]));
+        // Its second page was written so already.
+        assert_eq!(ours_wrote(at + 4096, 4097), usize::from(!was[2]));
+        assert!(ours_ever(at + 4096, 1) && ours_ever(at + 8192, 1) && ours_ever(at, 2 * BLOCK));
+        assert_eq!((ours_ever(at, 1), ours_ever(at + 3 * 4096, 1)), (was[0], was[3]));
+        let past = 2 * BLOCK / KERNEL_PAGE;
+        landed_direct(&[(at + 2 * BLOCK, 8)]);
+        assert!(ours_ever(at + 2 * BLOCK + 100, 8));
+        assert_eq!(ours_ever(at + 2 * BLOCK + 4096, 1), was[past + 1]);
+    }
+
+    #[test]
+    fn what_is_cut_out_of_ranges_is_gone() {
+        let all = vec![(10, 20), (30, 40), (50, 60)];
+        let without = |first, last| {
+            let mut ranges = all.clone();
+            cut(&mut ranges, first, last);
+            ranges
+        };
+        assert_eq!(without(0, 10), all);
+        assert_eq!(without(20, 30), all);
+        assert_eq!(without(12, 14), [(10, 12), (14, 20), (30, 40), (50, 60)]);
+        assert_eq!(without(10, 15), [(15, 20), (30, 40), (50, 60)]);
+        assert_eq!(without(35, 55), [(10, 20), (30, 35), (55, 60)]);
+        assert_eq!(without(20, 50), [(10, 20), (50, 60)]);
+        assert_eq!(without(0, 100), [(0usize, 0usize); 0]);
+    }
+
+    /// A submission's one look at its view memory (`VICTORY_ASK_VIEWS`)
+    /// answers its refreshes; what the title writes meanwhile is the next
+    /// one's to see, what we write or the runtime maps is seen at once. The
+    /// pages' other views are guarded with them, side by side or not.
+    #[test]
+    fn one_look_answers_for_a_submissions_view_memory() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _one = crate::watch::one_view_test();
+        TEST_VIEWS.store(true, Relaxed);
+        const SIZE: usize = 6 * BLOCK;
+        let (section, at, other) = two_views(SIZE);
+        let told = |since: u64| {
+            let (now, pages) = writes_for_copy(at, at + SIZE).expect("a view");
+            (now, pages.into_iter().filter(|p| p.1 > since).map(|p| p.0 - at / PAGE).collect::<Vec<_>>())
+        };
+        // SAFETY (all): the views, opened by the handler where they are guarded.
+        let write = |view: usize, block: usize| unsafe { ((view + block * BLOCK + 5) as *mut u8).write_volatile(9) };
+        // (The runtime is changing one of the other views: the rest of them
+        // are not one run.)
+        guards().changing.push((other / BLOCK + 3, other / BLOCK + 4));
+        // (Overlapping ranges, as copies' are.)
+        let ranges = || vec![(at + 2 * BLOCK, at + SIZE), (at, at + 3 * BLOCK), (at + 100, at + 200), (at, at)];
+        let look = look_at_views(ranges());
+        look.wait();
+        let (mut taken, pages) = told(0);
+        assert_eq!(pages, [0, 1, 2, 3, 4, 5]);
+        for block in 0..6 {
+            assert!(!writable(at + block * BLOCK), "{block}");
+            assert_eq!(writable(other + block * BLOCK), block == 3, "{block}: its other view");
+        }
+        assert!(told(taken).1.is_empty());
+
+        // The title's writes, through either view: not this submission's.
+        write(at, 1);
+        write(other, 4);
+        assert!(told(taken).1.is_empty(), "known by the look");
+        let mut ahead = Vec::new();
+        ahead_snapshot_into(&mut ahead);
+        assert!(ahead_contains(&ahead, at / PAGE, (at + SIZE) / PAGE));
+        // Ours are, and what streams in; only there.
+        stream_written(at + 2 * BLOCK, 8, true);
+        wrote(at + 5 * BLOCK, 8);
+        assert!(views_hold(at / PAGE, at / PAGE + 2) && !views_hold(at / PAGE + 2, at / PAGE + 3));
+        assert_eq!(writes_for_copy(at + 2 * BLOCK, at + 3 * BLOCK).unwrap().1.iter().filter(|p| p.1 > taken).count(), 1);
+        assert_eq!(writes_for_copy(at + 5 * BLOCK, at + SIZE).unwrap().1.iter().filter(|p| p.1 > taken).count(), 1);
+        writing(other + BLOCK, 8);
+        assert!(!views_hold(at / PAGE + 1, at / PAGE + 2), "put in through the other view");
+        drop(look);
+        assert!(!views_hold(at / PAGE, at / PAGE + 1));
+
+        // The next one's look finds them all (and the block whose other view
+        // could not be guarded, as ever).
+        let look = look_at_views(ranges());
+        look.wait();
+        let pages;
+        (taken, pages) = told(taken);
+        assert_eq!(pages, [1, 2, 3, 4, 5]);
+        guards().changing.clear();
+        drop(look);
+        let look = look_at_views(ranges());
+        look.wait();
+        (taken, _) = told(taken);
+        assert!((0..6).all(|block| !writable(at + block * BLOCK) && !writable(other + block * BLOCK)), "guarded, all of them");
+        // Mapped anew meanwhile: asked about again.
+        title_memory_remapped(at + 4 * BLOCK, BLOCK);
+        crate::inplace::title_memory_view(at, SIZE, section, 0);
+        assert!(told(taken).1.contains(&4));
+        drop(look);
+
+        // Written or mapped while the look is under way: not answered by it.
+        let look = look_at_views(ranges());
+        views_cut(at / BLOCK, at / BLOCK + 1);
+        look.wait();
+        assert!(!views_hold(at / PAGE, at / PAGE + 1));
+        assert!(views_hold(at / PAGE + 1, at / PAGE + 6));
+        ask_once_end();
+        assert!(!views_hold(at / PAGE + 1, at / PAGE + 2));
+        drop(look);
+
+        TEST_VIEWS.store(false, Relaxed);
+        drop_views(section, &[at, other], SIZE);
+    }
+
+    /// Blocks the title's code alone reads (`VICTORY_GAME_ONLY`) are told once
+    /// and left open, at every view of their pages; what else is there is
+    /// guarded as ever, and so are they once the card has a part in them,
+    /// their pages are mapped anew or the switch goes off. Then they are told
+    /// as written, with whatever was written meanwhile.
+    #[test]
+    fn blocks_of_the_titles_alone_are_left_open() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _one = crate::watch::one_view_test();
+        const SIZE: usize = 4 * BLOCK;
+        let (section, cpu, gpu) = two_views(SIZE);
+        let windows = crate::pieces::Windows { cpu: cpu as u64, size: SIZE as u64, gpu: gpu as u64 };
+        let chunk = |block: usize, card: bool| (gpu as u64 + (block * BLOCK) as u64, BLOCK as u64, card);
+        let told = |since: u64| {
+            let (now, pages) = writes(gpu, gpu + SIZE, true).expect("a view");
+            (now, pages.into_iter().filter(|p| p.1 > since).map(|p| p.0 - gpu / PAGE).collect::<Vec<_>>())
+        };
+        // SAFETY (all): the views, opened by the handler where they are guarded.
+        let write = |view: usize, block: usize| unsafe { ((view + block * BLOCK + 77) as *mut u8).write_volatile(7) };
+        let open = |block: usize| [cpu, gpu].map(|view| writable(view + block * BLOCK));
+
+        // With the switch off what the title says changes nothing.
+        gameonly::placed(windows, [chunk(0, false), chunk(1, true), chunk(2, false)].into_iter());
+        let (mut taken, pages) = told(0);
+        assert_eq!(pages, [0, 1, 2, 3]);
+        assert!((0..4).all(|block| open(block) == [false, false]));
+
+        // On: the first write through the title's window faults as before and
+        // is told; those after it are not, and no fault comes of them.
+        gameonly::TEST_ON.store(true, Relaxed);
+        assert!(told(taken).1.is_empty(), "nothing written");
+        write(cpu, 0);
+        assert_eq!(told(taken).1, [0]);
+        (taken, _) = told(taken);
+        assert!(published(gpu, gpu + SIZE), "known by the bits, with nothing to copy");
+        assert!(writable(cpu), "left open");
+        write(cpu, 0);
+        assert!(told(taken).1.is_empty());
+        // So too through the card's window, where the guard stood still.
+        write(gpu, 0);
+        assert_eq!(told(taken).1, [0]);
+        (taken, _) = told(taken);
+        assert_eq!(open(0), [true, true]);
+        write(gpu, 0);
+        write(cpu, 0);
+        assert!(told(taken).1.is_empty());
+        // The others are guarded as ever.
+        write(cpu, 1);
+        assert_eq!(told(taken).1, [1]);
+        (taken, _) = told(taken);
+        assert_eq!(open(1), [false, false]);
+        write(gpu, 3);
+        assert_eq!(told(taken).1, [3]);
+        (taken, _) = told(taken);
+
+        // Bytes of ours or the kernel's put in there are told.
+        stream_written(gpu, 10, true);
+        assert_eq!(told(taken).1, [0]);
+        (taken, _) = told(taken);
+        writing(gpu, 10);
+        assert_eq!(told(taken).1, [0]);
+        (taken, _) = told(taken);
+        assert_eq!(open(0), [true, true]);
+
+        // A buffer object over some of it: told, and guarded at both windows.
+        write(cpu, 0);
+        gameonly::made(windows, cpu as u64 + 100, 50);
+        assert!(!published(gpu, gpu + SIZE));
+        assert_eq!(told(taken).1, [0]);
+        (taken, _) = told(taken);
+        assert_eq!(open(0), [false, false]);
+        write(cpu, 0);
+        assert_eq!(told(taken).1, [0]);
+        (taken, _) = told(taken);
+
+        // Given back, and handed out to the title's code again.
+        gameonly::released(windows, gpu as u64, BLOCK as u64);
+        gameonly::placed(windows, [chunk(0, false)].into_iter());
+        for block in [0, 2] {
+            write(cpu, block);
+            write(gpu, block);
+        }
+        (taken, _) = told(taken);
+        (taken, _) = told(taken);
+        assert_eq!([open(0), open(2)], [[true, true]; 2]);
+        // Its pages mapped anew: told, and asked about again.
+        title_memory_remapped(gpu + 2 * BLOCK, BLOCK);
+        crate::inplace::title_memory_view(gpu, SIZE, section, 0);
+        assert!(told(taken).1.contains(&2));
+        (taken, _) = told(taken);
+        (taken, _) = told(taken);
+
+        // The card's now.
+        write(cpu, 2);
+        gameonly::released(windows, gpu as u64 + 2 * BLOCK as u64, BLOCK as u64);
+        assert!(told(taken).1.contains(&2));
+        (taken, _) = told(taken);
+        assert_eq!(open(2), [false, false]);
+
+        // Off: what was left open is told and guarded.
+        write(cpu, 0);
+        (taken, _) = told(taken);
+        write(cpu, 0);
+        assert!(told(taken).1.is_empty());
+        gameonly::TEST_ON.store(false, Relaxed);
+        super::look_at_holes();
+        assert_eq!(told(taken).1, [0]);
+        (taken, _) = told(taken);
+        assert_eq!(open(0), [false, false]);
+        write(cpu, 0);
+        assert_eq!(told(taken).1, [0]);
+
+        gameonly::released(windows, gpu as u64, SIZE as u64);
+        drop_views(section, &[cpu, gpu], SIZE);
+    }
+
+    /// Pages shown at two addresses are not fed, and those of a fed block are
+    /// fed no more once they are shown at another.
+    #[test]
+    fn pages_shown_twice_are_not_fed() {
+        let _one = crate::watch::one_view_test();
+        const SIZE: usize = 2 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        assert_eq!(feed(one, SIZE), None);
+        assert!(!fed_in(one, one + SIZE));
+        drop_view(two, SIZE);
+        assert_eq!(feed(one, SIZE), Some((one, one + SIZE)));
+        assert!(writes(one, one + SIZE, true).is_some());
+        let again = map_view(section, SIZE);
+        crate::inplace::title_memory_view(again, SIZE, section, 0);
+        assert!(!fed_in(one, one + SIZE), "shown at {again:#x} too");
+        // A write through the other view is told at the one that was fed.
+        let (taken, _) = writes(one, one + SIZE, true).expect("a view");
+        // SAFETY: the new view, opened by the handler.
+        unsafe { ((again + 8) as *mut u8).write_volatile(1) };
+        let (_, pages) = writes(one, one + SIZE, true).expect("a view");
+        assert_eq!(pages.iter().filter(|p| p.1 > taken).map(|p| p.0).collect::<Vec<_>>(), [one / PAGE]);
+        drop_views(section, &[one, again], SIZE);
+        crate::title_memory_section_gone(section);
+    }
+
+    /// One of the views of [`two_views`] goes.
+    fn drop_view(view: usize, bytes: usize) {
+        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        title_memory_remapped(view, bytes);
+        // SAFETY: a view mapped by `two_views`.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+    }
+
+    /// Another view of the section of [`two_views`].
+    fn map_view(section: usize, bytes: usize) -> usize {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        // SAFETY: the section, open still.
+        let at = unsafe { MapViewOfFile(section as *mut _, FILE_MAP_WRITE, 0, 0, bytes) }.Value as usize;
+        assert_ne!(at, 0);
+        at
     }
 
     #[test]

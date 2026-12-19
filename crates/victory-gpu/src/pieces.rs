@@ -62,7 +62,7 @@ pub struct Windows {
 impl Windows {
     /// The address the GPU is given for title address `at`, if it lies in
     /// either window.
-    fn bound(&self, at: u64) -> Option<u64> {
+    pub(crate) fn bound(&self, at: u64) -> Option<u64> {
         let within = |base: u64| at.checked_sub(base).filter(|&off| off < self.size);
         within(self.cpu).map(|off| self.gpu + off).or_else(|| within(self.gpu).map(|_| at))
     }
@@ -126,7 +126,7 @@ struct Known<T> {
 }
 
 /// The keys of `map`'s ranges that meet `[from, to)`.
-fn meeting<V>(map: &BTreeMap<u64, V>, from: u64, to: u64, end: impl Fn(&V) -> u64) -> Vec<u64> {
+pub(crate) fn meeting<V>(map: &BTreeMap<u64, V>, from: u64, to: u64, end: impl Fn(&V) -> u64) -> Vec<u64> {
     let mut keys: Vec<u64> = map.range(from..to.max(from)).map(|(&key, _)| key).collect();
     // (Ranges do not overlap: only the last one that begins below can reach in.)
     if let Some((&key, v)) = map.range(..from).next_back()
@@ -740,6 +740,55 @@ fn give_unused(part: &Part, len: u64) {
 static ASKS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// [`find`], for what names its bytes: only a piece that holds all `len`.
+/// Whether the title's buffer views are counted against what is known here
+/// (`VICTORY_PIECES_VIEWS=count`, with `VICTORY_PIECES=1`): how many a piece
+/// could show instead of a window of title memory. Only counts; nothing is
+/// shown through a piece.
+pub(crate) fn count_views() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIECES_VIEWS").is_some_and(|v| v == "count"))
+}
+
+/// Since the last line ([`count_views`]): views asked about and their bytes,
+/// those whole in a piece or in a buffer that can be one and their bytes,
+/// then the others: outside the pager's window, in no placed chunk, in no
+/// buffer, in a buffer shaders write, longer than its buffer.
+static VIEWS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Counts a buffer view of the title's over `[at, at + len)` ([`count_views`]).
+/// Only looks: no piece is made.
+pub(crate) fn note_view(at: u64, len: u64) {
+    if !HOOKED.load(Ordering::Relaxed) || len == 0 {
+        return;
+    }
+    VIEWS[0].fetch_add(1, Ordering::Relaxed);
+    VIEWS[1].fetch_add(len, Ordering::Relaxed);
+    if at < SPAN[0].load(Ordering::Relaxed) || at >= SPAN[1].load(Ordering::Relaxed) {
+        VIEWS[4].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let look = KNOWN.read().unwrap_or_else(|e| e.into_inner()).look(at);
+    let whole = match look {
+        Look::Held(piece) => piece.left(at) >= len,
+        Look::Make(_, end) => at + len <= end,
+        other => {
+            let why = match other {
+                Look::NoChunk => 5,
+                Look::NoBuffer => 6,
+                _ => 7,
+            };
+            VIEWS[why].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    if whole {
+        VIEWS[2].fetch_add(1, Ordering::Relaxed);
+        VIEWS[3].fetch_add(len, Ordering::Relaxed);
+    } else {
+        VIEWS[8].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn find_whole(at: u64, len: u64) -> Option<Arc<Piece>> {
     let piece = find(at)?;
     if piece.left(at) >= len {
@@ -890,6 +939,23 @@ pub(crate) fn line() {
         n(&CHECKED[0]),
         n(&CHECKED[1]),
     );
+    if count_views() {
+        let v: [u64; 9] = std::array::from_fn(|i| VIEWS[i].swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "the title's buffer views (VICTORY_PIECES_VIEWS=count) since the last line: {} views {} MB; whole in streamed geometry a piece \
+             could show: {} views {} MB; the others: {} outside the pager's window, {} in no placed chunk, {} in no buffer, {} in a buffer \
+             shaders write, {} longer than their buffer",
+            v[0],
+            v[1] >> 20,
+            v[2],
+            v[3] >> 20,
+            v[4],
+            v[5],
+            v[6],
+            v[7],
+            v[8],
+        );
+    }
 }
 
 #[cfg(test)]

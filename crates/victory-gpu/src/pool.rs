@@ -541,7 +541,7 @@ impl<B: Clone> Pool<B> {
         }
     }
 
-    #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(test)]
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
@@ -717,9 +717,44 @@ fn take_from<B: Clone + 'static>(
     len: u64,
     align: u64,
     ripe: impl Fn() -> Ripe,
+    make: impl FnMut() -> Option<B>,
+) -> Option<(Piece, B, bool)> {
+    take_from_sized(pool, len, align, ripe, BLOCK, make)
+}
+
+/// [`take_from`] with blocks of `size` bytes made when none has room.
+fn take_from_sized<B: Clone + 'static>(
+    pool: &'static Mutex<Pool<B>>,
+    len: u64,
+    align: u64,
+    ripe: impl Fn() -> Ripe,
+    size: u64,
     mut make: impl FnMut() -> Option<B>,
 ) -> Option<(Piece, B, bool)> {
-    take_from_with_growth(pool, len, align, ripe, || BlockGrowth::Attempted(make().map(|memory| (memory, BLOCK))))
+    take_from_with_growth(pool, len, align, ripe, || BlockGrowth::Attempted(make().map(|memory| (memory, size))))
+}
+
+/// The bytes of a block of the small textures' pool ([`SMALL`]):
+/// `VICTORY_SMALL_BLOCK_MB`, 16 MiB by default (4 to 64; 64: as before, the
+/// size of every other block).
+///
+/// Why: a block goes back to the card only once every texture in it is let
+/// go. In a busy city (run 12240, RTX 2060 6 GB) the small textures' blocks
+/// were 640 MB holding 322 MB, none of them empty, while the card was full
+/// (4,959 of 5,099 MB) and new textures waited for room. Small textures are
+/// 64 KiB at most, so a quarter of the block holds as many to a byte of
+/// slack, and a block empties with a quarter of the textures let go.
+///
+/// Run 16840 (an hour in the city, 16 MiB): the blocks held 253 MB in 432 at
+/// the median, 179 MB unused (133 MB in minutes 5-11), against 400 MB unused
+/// in run 12240 and 196 MB in run 3384 (64 MiB, the same minutes); the
+/// picture as before.
+fn small_block() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let mb = std::env::var("VICTORY_SMALL_BLOCK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(16);
+        mb.clamp(4, 64) << 20
+    })
 }
 
 fn take_from_with_growth<B: Clone + 'static>(
@@ -805,7 +840,8 @@ pub(crate) fn texture_widest_free() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 2] {
-    let textures = (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * BLOCK;
+    let bytes = |pool: &'static Mutex<Pool<ID3D12Heap>>| lock(pool).blocks.iter().flatten().map(|block| block.size).sum::<u64>();
+    let textures = bytes(&TEXTURES) + bytes(&SMALL);
     let staging = lock(&STAGING).blocks.iter().flatten().map(|block| block.size).sum::<u64>();
     [textures >> 20, staging >> 20]
 }
@@ -1502,11 +1538,12 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    let (pool, _) = pool_for(info.Alignment.max(1), small_apart());
+    let (pool, in_small) = pool_for(info.Alignment.max(1), small_apart());
+    let size = if in_small { small_block() } else { BLOCK };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
+    let (piece, heap, again) = take_from_sized(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, size, || {
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
             Flags: texture_block_flags() | crate::host::fresh(1),
@@ -1539,7 +1576,7 @@ pub(crate) unsafe fn texture(
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&heap, &made, piece.start, size);
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();

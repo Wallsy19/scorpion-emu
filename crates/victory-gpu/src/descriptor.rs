@@ -2154,7 +2154,8 @@ pub(crate) struct EvictionSlot {
 /// a table every frame never asks for its host copy again, so its last use
 /// is old although it is on screen. The fourth result: with
 /// `VICTORY_SAMPLED_MARKS=1`, the textures left out for the third reason
-/// that no shader marked since `cutoff` through any of their slots, and no
+/// that no shader marked since `marks_cutoff` (`cutoff`, or earlier with
+/// `VICTORY_SAMPLED_LONG=1`) through any of their slots, and no
 /// table showed (`crate::sampled`): those eviction could take if it trusted
 /// the marks. With `VICTORY_SAMPLED_EVICT=1` it does, for those whose
 /// other slots are all a draw's to make again: their slots picked by index
@@ -2170,6 +2171,7 @@ pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
+    marks_cutoff: u64,
 ) -> Option<(std::collections::HashMap<usize, Vec<EvictionSlot>>, u64, u64, Vec<usize>)> {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<EvictionSlot>> = std::collections::HashMap::new();
@@ -2190,7 +2192,7 @@ pub(crate) fn evictable_slots(
                 if lately {
                     seen.insert(raw);
                 }
-                if crate::sampled::sampled_since(index, cutoff).unwrap_or(true) {
+                if crate::sampled::sampled_since(index, marks_cutoff).unwrap_or(true) {
                     sampled.insert(raw);
                 }
                 if ok || indexed {
@@ -2228,10 +2230,16 @@ pub(crate) fn evictable_slots(
 /// [`evictable_slots`] a while ago to show host texture `raw`, still does
 /// and may still be put back to waiting
 /// ([`host::HostHeap::slot_still_evictable`]); with a slot picked by index
-/// among them, also that no shader marked any of them since `cutoff`
+/// among them, also that no shader marked any of them since `marks_cutoff`
 /// (`crate::sampled`), as [`evictable_slots`] asked. A heap gone since: no.
 #[cfg(windows)]
-pub(crate) fn slots_still_evictable(raw: usize, slots: &[EvictionSlot], frame: u64, cutoff: u64) -> bool {
+pub(crate) fn slots_still_evictable(
+    raw: usize,
+    slots: &[EvictionSlot],
+    frame: u64,
+    cutoff: u64,
+    marks_cutoff: u64,
+) -> bool {
     let indexed = slots.iter().any(|slot| slot.indexed);
     if indexed && !crate::sampled::evict_on() {
         return false;
@@ -2243,7 +2251,7 @@ pub(crate) fn slots_still_evictable(raw: usize, slots: &[EvictionSlot], frame: u
         if !heaps.iter().any(|&(_, _, h)| h == at) {
             return false;
         }
-        if indexed && crate::sampled::sampled_since(slot.index, cutoff).unwrap_or(true) {
+        if indexed && crate::sampled::sampled_since(slot.index, marks_cutoff).unwrap_or(true) {
             return false;
         }
         // SAFETY: a registered heap, live while the lock is held.

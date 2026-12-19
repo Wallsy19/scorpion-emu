@@ -61,6 +61,17 @@ const fn sweep_cadence(any_held: bool) -> u64 {
     if any_held { HELD_SWEEP_EVERY } else { SWEEP_EVERY }
 }
 
+/// `VICTORY_SAMPLED_FAST=1` (off unless 1): while slots picked by index that
+/// slot eviction put back to null wait ([`EVICTED`]), the marks are read
+/// back every [`HELD_SWEEP_EVERY`] frames, not [`SWEEP_EVERY`]: such a slot
+/// shows nothing from a shader's first read of it until a readback has it
+/// queued again ([`consume_readback`]), up to 30 frames, 2-3 s at 10-15 fps
+/// (drive 20264, 2026-12-19: 105,324 such reads, textures flickering out and
+/// back in).
+fn fast_on() -> bool {
+    crate::asked_for!("VICTORY_SAMPLED_FAST")
+}
+
 /// Last time the 5-second telemetry summary was logged (ms).
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -152,6 +163,41 @@ static EVICTED: std::sync::Mutex<std::collections::BTreeMap<u32, Vec<usize>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 static EVICTED_ANY: AtomicBool = AtomicBool::new(false);
 
+/// The indexes of [`EVICTED`], a bit a slot as in the marks, changed under
+/// its lock: a readback's marks are matched with them a word at a time
+/// ([`evicted_marked`]), not every mark looked up in the map (some 50,000
+/// marks a readback in a city).
+static EVICTED_BITS: [AtomicU32; SAMPLED_MARKS as usize] = [const { AtomicU32::new(0) }; SAMPLED_MARKS as usize];
+
+/// Sets (`on`) or clears slot `index`'s bit of [`EVICTED_BITS`].
+fn evicted_bit(index: u32, on: bool) {
+    let Some(word) = EVICTED_BITS.get(index as usize / 32) else {
+        return;
+    };
+    let bit = 1u32 << (index % 32);
+    if on {
+        word.fetch_or(bit, Relaxed);
+    } else {
+        word.fetch_and(!bit, Relaxed);
+    }
+}
+
+/// Of the slots marked in `words`, those [`EVICTED_BITS`] holds.
+fn evicted_marked(words: &[u32], evicted: &[AtomicU32]) -> Vec<u32> {
+    let mut found = Vec::new();
+    for (w, (&word, evicted)) in words.iter().zip(evicted).enumerate() {
+        if word == 0 {
+            continue;
+        }
+        let mut bits = word & evicted.load(Relaxed);
+        while bits != 0 {
+            found.push((w * 32) as u32 + bits.trailing_zeros());
+            bits &= bits - 1;
+        }
+    }
+    found
+}
+
 /// Slots woken during [`consume_readback`], drained by [`wake_pending`] after
 /// `Host::present_planes` releases `self.presenter`'s lock.
 static PENDING_AGAIN: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
@@ -167,6 +213,7 @@ pub(crate) fn evicted(heap: usize, index: u32) {
     let heaps = e.entry(index).or_default();
     if !heaps.contains(&heap) {
         heaps.push(heap);
+        evicted_bit(index, true);
         EVICTED_ANY.store(true, Relaxed);
         AGAIN[0].fetch_add(1, Relaxed);
     }
@@ -222,7 +269,9 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
         consume_readback(m, copy_frame);
         m.pending_fence.store(0, Release);
     }
-    let cadence = sweep_cadence(crate::descriptor::host::any_held_textures());
+    let cadence = sweep_cadence(
+        crate::descriptor::host::any_held_textures() || (EVICTED_ANY.load(Relaxed) && fast_on()),
+    );
     let last = m.last_copy_frame.load(Relaxed);
     if frame < last.saturating_add(cadence) {
         return false;
@@ -261,21 +310,24 @@ pub(crate) fn sent(fence: u64, frame: u64) {
 /// marked slot, and queues any evicted slots into [`PENDING_AGAIN`].
 fn consume_readback(m: &Marks, frame: u64) {
     let watched = EVICTED_ANY.load(Relaxed);
-    let mut again = Vec::new();
     // SAFETY: `readback_ptr` points to `SAMPLED_MARKS` dwords in cached RAM,
     // and the GPU copy fence has already completed.
     let words = unsafe { std::slice::from_raw_parts(m.readback_ptr, used_words()) };
     // (The frame of the readback consumed before this one; 0: none yet.)
     let prev = m.history.completed.load(Acquire);
-    let marked = m.history.consume(frame, words, |slot| {
-        if watched {
-            again.push(slot);
-        }
-    });
+    let marked = m.history.consume(frame, words, |_| {});
+    let again = if watched { evicted_marked(words, &EVICTED_BITS) } else { Vec::new() };
     if !again.is_empty() {
         let back: Vec<(u32, Vec<usize>)> = {
             let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
-            let found = again.iter().filter_map(|&i| Some((i, e.remove(&i)?))).collect();
+            let found = again
+                .iter()
+                .filter_map(|&i| {
+                    let heaps = e.remove(&i)?;
+                    evicted_bit(i, false);
+                    Some((i, heaps))
+                })
+                .collect();
             if e.is_empty() {
                 EVICTED_ANY.store(false, Relaxed);
             }
@@ -391,6 +443,18 @@ mod tests {
             assert!(null == 0 || w * 32 > null as usize, "{null}");
         }
         assert_eq!(used_words_for(0), SAMPLED_MARKS as usize);
+    }
+
+    #[test]
+    fn marks_are_matched_with_the_slots_put_back_to_null_a_word_at_a_time() {
+        use std::sync::atomic::AtomicU32;
+        let evicted: Vec<AtomicU32> = [1 << 3 | 1 << 31, 0, 1 << 0].into_iter().map(AtomicU32::new).collect();
+        // Marked: slots 3, 4, 31; 40; 64, 65. Put back to null: 3, 31, 64.
+        let words = [1 << 3 | 1 << 4 | 1 << 31, 1 << 8, 1 << 0 | 1 << 1];
+        assert_eq!(super::evicted_marked(&words, &evicted), vec![3, 31, 64]);
+        assert!(super::evicted_marked(&[0, 0, 0], &evicted).is_empty());
+        // Fewer words than bits: only those.
+        assert_eq!(super::evicted_marked(&words[..1], &evicted), vec![3, 31]);
     }
 
     #[test]

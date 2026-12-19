@@ -473,6 +473,9 @@ const BIG: usize = 32 << 20;
 
 /// A block of [`BIG`] bytes or more was made at `at`, or released there.
 fn big(at: *mut u8, size: usize, made: bool) {
+    if made {
+        name_sampled(size);
+    }
     if size < BIG {
         return;
     }
@@ -508,6 +511,38 @@ fn name_big(size: usize) {
     if NAMED.fetch_add(1, Relaxed) < 24 {
         let trace = std::backtrace::Backtrace::force_capture();
         tracing::info!(mb = size >> 20, "a block of ours of 64 MB or more made:
+{trace}");
+    }
+    NAMING_BIG.with(|n| n.set(false));
+}
+
+/// Logs where some of our blocks of 64 KiB to 64 MB are made: one in every
+/// 4,096 of 64 KiB to 1 MiB and one in every 64 of 1 MiB to 64 MB, the
+/// first 32 of each. In a busy city (run 12240) our blocks held 1,801 MB,
+/// 624 MB of it in 2,902 blocks of 64 KiB to 1 MiB and 611 MB in 79 larger
+/// ones, with nothing to say whose. (No switch: reading one here would
+/// allocate inside the allocator.)
+///
+/// Run 16840 named where they are made, not what holds them: of 64, 14 at
+/// `host::bury`, 8 DirectStorage scratch (`Scratch::zeroed`), 6
+/// `State::tables`, 5 `card_steps::does_of`, 4 `Host::submit`.
+fn name_sampled(size: usize) {
+    static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static NAMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let (class, every) = match size {
+        0x1_0000..0x10_0000 => (0, 4096),
+        0x10_0000..0x400_0000 => (1, 64),
+        _ => return,
+    };
+    if SEEN[class].fetch_add(1, Relaxed) % every != every - 1 || NAMED[class].load(Relaxed) >= 32 {
+        return;
+    }
+    if NAMING_BIG.with(|n| n.replace(true)) {
+        return;
+    }
+    if NAMED[class].fetch_add(1, Relaxed) < 32 {
+        let trace = std::backtrace::Backtrace::force_capture();
+        tracing::info!(kb = size >> 10, every, "a block of ours made, one in every so many of its size:
 {trace}");
     }
     NAMING_BIG.with(|n| n.set(false));

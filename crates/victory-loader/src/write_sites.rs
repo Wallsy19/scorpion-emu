@@ -13,8 +13,52 @@
 //! by their faults, and writes them into that file, a line each: the image file's name, the place's
 //! offset in it (hexadecimal). Nothing of the title's code is kept. What is not such an instruction
 //! is left alone.
+//!
+//! With `VICTORY_AB` naming `VICTORY_WRITE_SITES_ON` the places look first only while that is on
+//! ([`turn`]): the code for each asks a byte of ours before anything else, and runs the instruction
+//! as it was when that says no. Without it nothing is asked.
 
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// The switch that turns the changed places on and off while the title runs.
+pub const SWITCH: &str = "VICTORY_WRITE_SITES_ON";
+
+/// The bytes the changed places ask, an image's each, by address: 0 (the instruction as it was)
+/// or 1 (look first).
+static ASKED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Bytes kept for that one ahead of an image's stubs: a page of its own, as what writes beside
+/// code that is running makes the processor start it over.
+const ASKED_ROOM: usize = 4096;
+
+/// From here on the places changed for [`SWITCH`] look first, or do not.
+pub fn turn(on: bool) {
+    for &at in ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        // SAFETY: a byte of the memory `apply_as` made, which is never given back; only this
+        // writes it, and the stubs read it.
+        unsafe { AtomicU8::from_ptr(at as *mut u8) }.store(u8::from(on), Ordering::Relaxed);
+    }
+}
+
+/// [`stub`] with the byte at `asked` looked at first: 0, and the instruction runs as it was.
+/// No flag is touched for that.
+fn stub_if(code: &[u8], at: usize, to: usize, asked: usize) -> Option<(usize, Vec<u8>)> {
+    let len = stub(code, at, to)?.0;
+    let mut out = vec![0x51]; // push rcx
+    out.extend([0x0f, 0xb6, 0x0d]); // movzx ecx, byte [rip+...]
+    let next = to + out.len() + 4;
+    out.extend(i32::try_from(asked as i64 - next as i64).ok()?.to_le_bytes());
+    out.extend([0xe3, 2]); // jrcxz past the jump
+    out.extend([0xeb, u8::try_from(1 + len + 5).ok()?]); // jmp to the look
+    out.push(0x59); // pop rcx
+    out.extend(code.get(..len)?);
+    out.extend(crate::console_insn::jump(to + out.len(), at + len)?);
+    out.push(0x59);
+    out.extend(stub(code, at, to + out.len())?.1);
+    Some((len, out))
+}
 
 /// An `or byte [m], constant` at the start of `code`: its length, the bytes that name its address
 /// (prefix or 0, ModRM without its register field, what follows up to the constant), the constant.
@@ -224,6 +268,15 @@ fn or_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
 /// # Safety
 /// The image stays mapped, and no thread runs its code yet.
 pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
+    // SAFETY: the caller's.
+    unsafe { apply_as(name, base, size, list, false) }
+}
+
+/// [`apply`]; `switched`: the places look first only once, and while, [`turn`] says so.
+///
+/// # Safety
+/// As there.
+unsafe fn apply_as(name: &str, base: usize, size: usize, list: &str, switched: bool) -> usize {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -243,7 +296,11 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         }
         let at = base + offset;
         if room.is_none() {
-            room = crate::console_insn::near(at).map(|place| (place, 0));
+            // (Fresh memory: the byte that is asked is 0.)
+            room = crate::console_insn::near(at).map(|place| (place, if switched { ASKED_ROOM } else { 0 }));
+            if switched && let Some((place, _)) = room {
+                ASKED.lock().unwrap_or_else(|e| e.into_inner()).push(place);
+            }
         }
         let Some((place, used)) = room.as_mut() else {
             return done;
@@ -251,7 +308,8 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         // SAFETY: sixteen bytes inside the image; what is not mapped in it is not named.
         let code: [u8; 16] = unsafe { std::ptr::read_unaligned(at as *const _) };
         let to = *place + *used;
-        let Some((len, body)) = stub(&code, at, to) else {
+        let body = if switched { stub_if(&code, at, to, *place) } else { stub(&code, at, to) };
+        let Some((len, body)) = body else {
             tracing::warn!(image, offset = format_args!("{offset:#x}"), "not a write of the kind that can be looked at first");
             continue;
         };
@@ -291,9 +349,10 @@ pub unsafe fn apply_asked(name: &str, base: usize, size: usize) {
     let Ok(list) = std::fs::read_to_string(Path::new(&file)) else {
         return;
     };
+    let switched = std::env::var("VICTORY_AB").is_ok_and(|v| v.split(',').any(|switch| switch.trim() == SWITCH));
     // SAFETY: by the caller.
-    let places = unsafe { apply(name, base, size, &list) };
-    tracing::info!(image = name, places, "writes of the title's that look first (VICTORY_WRITE_SITES)");
+    let places = unsafe { apply_as(name, base, size, &list, switched) };
+    tracing::info!(image = name, places, switched, "writes of the title's that look first (VICTORY_WRITE_SITES)");
 }
 
 #[cfg(test)]
@@ -347,10 +406,15 @@ mod tests {
                 let mut old = 0;
                 VirtualProtect(second as *const _, 0x1000, PAGE_EXECUTE_READ, &mut old);
                 let list = format!("other.dll {:x}\nT.dll 0x{at:x}\nt.dll {at:x}\nt.dll 5\nt.dll\n", at);
-                assert_eq!(apply("t.dll", second, 0x1000, &list), 1);
+                // (The third way: with the switch, off and on in turns.)
+                let switched = constant == 0x10 || constant == 0xff;
+                assert_eq!(apply_as("t.dll", second, 0x1000, &list, switched), 1);
                 assert_eq!(std::ptr::read((second + at) as *const u8), 0xe9);
                 let (plain, changed) = (std::mem::transmute::<usize, F>(place), std::mem::transmute::<usize, F>(second));
                 for was in 0..=255u8 {
+                    if switched {
+                        turn(was % 3 != 0);
+                    }
                     let mut bytes = [[0u8; 0x40]; 2];
                     bytes[0][0x31] = was;
                     bytes[1][0x31] = was;
@@ -399,7 +463,9 @@ mod tests {
             (&[0xc4, 0xc1, 0x7e, 0x7f, 0x49, 0x40], 32),            // vmovdqu [r9+40h], ymm1
         ];
         type F = unsafe extern "system" fn(*mut u8, u64, *mut u8);
-        for &(store, size) in stores {
+        // (Each as it is, and behind the switch: off and on.)
+        let ways = [(false, true), (true, false), (true, true)];
+        for (&(store, size), (switched, on)) in stores.iter().flat_map(|store| ways.map(|way| (store, way))) {
             let mut code = vec![0x41, 0x55, 0x49, 0x89, 0xc9, 0x4d, 0x31, 0xd2, 0x49, 0x89, 0xd5]; // push r13 ; r9 = rcx ; r10 = 0 ; r13 = rdx
             code.extend([0x48, 0xc7, 0xc1, 0x34, 0x12, 0, 0]); // mov rcx, 1234h
             code.extend([0x48, 0x83, 0xec, 0x40, 0xc5, 0x7a, 0x7f, 0x0c, 0x24]); // sub rsp, 40h ; xmm9 kept
@@ -425,13 +491,18 @@ mod tests {
                 let second = place + 0x2000;
                 std::ptr::copy_nonoverlapping(code.as_ptr(), place as *mut u8, code.len());
                 std::ptr::copy_nonoverlapping(code.as_ptr(), second as *mut u8, code.len());
-                assert_eq!(apply("t.dll", second, 0x2000, &format!("t.dll {at:x}")), usize::from(size != 0), "{store:x?}");
+                let done = apply_as("t.dll", second, 0x2000, &format!("t.dll {at:x}"), switched);
+                assert_eq!(done, usize::from(size != 0), "{store:x?}");
                 if size == 0 {
                     continue;
                 }
                 let (plain, changed) = (std::mem::transmute::<usize, F>(place), std::mem::transmute::<usize, F>(second));
                 let data = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
                 for seed in 0..200u64 {
+                    // (The other tests turn the same switch: it only says how the same is done.)
+                    if switched {
+                        turn(on);
+                    }
                     let value = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                     let mut source = [[0u8; 0x60]; 2];
                     for (k, byte) in source[0][..0x40].iter_mut().enumerate() {
@@ -450,6 +521,9 @@ mod tests {
                     off.0[0x40 + seed as usize % size] ^= 1 << (seed % 8);
                     changed(off.0.as_mut_ptr(), value, source[1].as_mut_ptr());
                     assert!(off.0 == memory[0].0, "{store:x?}");
+                    if switched {
+                        continue;
+                    }
                     std::ptr::copy_nonoverlapping(memory[0].0.as_ptr(), data, 0x80);
                     let mut old = 0;
                     VirtualProtect(data.cast(), 4096, PAGE_READONLY, &mut old);
@@ -459,6 +533,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Behind the switch a place writes as it did while that is off, and looks first while it is on.
+    #[test]
+    fn a_place_behind_the_switch_asks_it() {
+        let code = [0x41, 0x80, 0x49, 0x31, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (at, to, asked) = (0x1_4000_0000usize, 0x1_5000_1000usize, 0x1_5000_0000usize);
+        let (len, body) = stub_if(&code, at, to, asked).unwrap();
+        assert_eq!((len, body[0]), (5, 0x51));
+        // The byte it reads is the one given.
+        let field = i32::from_le_bytes(body[4..8].try_into().unwrap());
+        assert_eq!((to + 8).wrapping_add_signed(field as isize), asked);
+        // Off: the instruction, and back behind it.
+        assert_eq!(body[8..12], [0xe3, 2, 0xeb, 11]);
+        assert_eq!(body[12], 0x59);
+        assert_eq!(body[13..18], code[..5]);
+        assert_eq!(body[18], 0xe9);
+        let back = i32::from_le_bytes(body[19..23].try_into().unwrap());
+        assert_eq!((to + 23).wrapping_add_signed(back as isize), at + 5);
+        // On: the look, made for where it lies.
+        assert_eq!(body[23], 0x59);
+        assert_eq!(body[24..], stub(&code, at, to + 24).unwrap().1);
     }
 
     /// A byte that would not change is not written.

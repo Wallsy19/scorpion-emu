@@ -1949,9 +1949,29 @@ fn remade_due(r: &Resource) {
 #[cfg(windows)]
 pub(crate) fn small_room(memory: Option<[u64; 4]>) -> bool {
     match memory {
-        Some([budget, used, ..]) => used.saturating_sub(crate::pool::texture_room()) < budget / 100 * 97,
+        Some([budget, used, ..]) => small_room_for(budget, used.saturating_sub(crate::pool::texture_room()), back_small_on()),
         None => true,
     }
+}
+
+/// [`small_room`] with the card's use less the blocks' free part (`real`):
+/// under 97 hundredths of `budget`, or with [`back_small_on`] under the
+/// budget and [`OVER_BUDGET_LET`].
+#[cfg(any(windows, test))]
+fn small_room_for(budget: u64, real: u64, back_small: bool) -> bool {
+    if back_small { real < budget.saturating_add(OVER_BUDGET_LET) } else { real < budget / 100 * 97 }
+}
+
+/// `VICTORY_BACK_SMALL=1` (off unless 1): small copies ([`make_small`]) are
+/// made up to the budget and [`OVER_BUDGET_LET`] past it ([`small_room`]),
+/// not 97 % of it. A small copy is a few hundred KiB at most, and a texture
+/// waiting for room shows nothing: drive 20264 (2026-12-19, 6 GB) refused
+/// 53,934 small copies as the card was past 97 %, every one a slot held back
+/// for room (24,574 in its worst minute), the texture invisible until room
+/// came.
+#[cfg(windows)]
+fn back_small_on() -> bool {
+    crate::asked_for!("VICTORY_BACK_SMALL")
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -2549,6 +2569,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
+        return true;
+    }
+    if let Some([budget, used, ..]) = memory
+        && holes_room_on()
+        && holes_give_room_now(budget, used)
+    {
         return true;
     }
     match memory {
@@ -4308,6 +4334,46 @@ pub(crate) fn slot_evict_line() {
     }
 }
 
+/// Once a second, beside the frame-rate line: per second since the last one,
+/// what has textures show nothing for a while, for a drive with `VICTORY_AB`
+/// to tell which switch has fewer (`VICTORY_HOLES_ROOM`, `VICTORY_SAMPLED_FAST`,
+/// `VICTORY_SAMPLED_LONG`, `VICTORY_CALM_EVICT`, `VICTORY_BACK_SMALL`): slots
+/// picked by index read by a shader while put back to null, slots put back to
+/// null, copies let go by slot eviction, those made again within
+/// [`FAST_BACK_MS`], slots held back for room, textures made small; and the
+/// copies' bytes and the blocks' free part now. Drive 20264 (2026-12-19):
+/// textures went invisible and came back, more as the drive went on.
+#[cfg(windows)]
+pub(crate) fn flicker_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::Mutex<Option<(u64, [u64; 6])>> = std::sync::Mutex::new(None);
+    let now = crate::host::now_ms();
+    let counts = [
+        crate::sampled::AGAIN[1].load(Relaxed),
+        crate::sampled::AGAIN[0].load(Relaxed),
+        SLOT_EVICT[0].load(Relaxed),
+        SLOT_EVICT[4].load(Relaxed),
+        crate::draw::held_for_room(),
+        SMALL_COUNTS[0].load(Relaxed),
+    ];
+    let Some((then, before)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, counts)) else {
+        return;
+    };
+    let s = now.saturating_sub(then).max(1) as f64 / 1000.0;
+    let [read_null, nulled, gone, soon, held, small] =
+        std::array::from_fn(|i| counts[i].wrapping_sub(before[i]) as f64 / s);
+    let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    tracing::info!(
+        "textures showing nothing for a while, per second: {read_null:.1} slots picked by index read while null, \
+         {nulled:.1} put back to null, {gone:.1} copies let go, {soon:.1} made again within {} s, \
+         {held:.1} slots held back for room, {small:.1} made small; copies of textures the title fills {} MB, \
+         free in texture blocks {} MB",
+        FAST_BACK_MS / 1000,
+        filled >> 20,
+        crate::pool::texture_room() >> 20,
+    );
+}
+
 #[cfg(windows)]
 fn eviction_delta(last: &mut [u64; 8], totals: [u64; 8]) -> [u64; 8] {
     let before = std::mem::replace(last, totals);
@@ -4416,11 +4482,73 @@ fn blocks_short(budget: u64, used: u64, room: u64, widest: u64, filled: u64) -> 
     Some(((384 << 20) + over).saturating_sub(room).max(filled.saturating_sub(floor - floor / 8)))
 }
 
-/// [`blocks_short`] of the pool and the copies as they are now.
+/// [`blocks_short`] of the pool and the copies as they are now. With
+/// [`holes_room_on`] the copies' bytes do not count: the holes are what new
+/// textures go into, and eviction keeps them, not a cap on the copies.
 #[cfg(windows)]
 fn blocks_short_now(budget: u64, used: u64) -> Option<u64> {
-    let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
+    let filled = if holes_room_on() {
+        0
+    } else {
+        KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total()
+    };
     blocks_short(budget, used, crate::pool::texture_room(), crate::pool::texture_widest_free(), filled)
+}
+
+/// `VICTORY_HOLES_ROOM=1` (off unless 1): the free part of the texture blocks
+/// is room for new textures ([`room`]) while it holds [`HOLES_KEPT`] and what
+/// the card is over its budget by past [`OVER_BUDGET_LET`], and its widest
+/// range 16 MB; and eviction keeps that much free in the blocks
+/// ([`blocks_short_now`]) instead of holding the copies under seven eighths of
+/// [`texture_floor_bytes`].
+///
+/// Why: a texture placed in a hole of a block takes none of the card's memory
+/// the system does not count already. Drive 20264 (2026-12-19, 6 GB): the
+/// blocks held 1.15 GB free in 4,400 ranges while the copies were held near
+/// 1.1 GB (the floor's seven eighths), so eviction let go 10,000-18,000
+/// textures a minute that the scene came back to (52-63 % made again, up to
+/// 1,400 a minute within 2 s), each shown as nothing until made again.
+#[cfg(windows)]
+fn holes_room_on() -> bool {
+    crate::asked_for!("VICTORY_HOLES_ROOM")
+}
+
+/// Whether [`room`] finds room in the holes of the texture blocks now
+/// ([`holes_room_on`]), for the log of the queue's room.
+#[cfg(windows)]
+pub(crate) fn holes_room_now(memory: Option<[u64; 4]>) -> bool {
+    holes_room_on() && memory.is_some_and(|[budget, used, ..]| holes_give_room_now(budget, used))
+}
+
+/// The free bytes of the texture blocks [`holes_room_on`] keeps for new textures.
+#[cfg(any(windows, test))]
+const HOLES_KEPT: u64 = 384 << 20;
+
+/// Whether the holes of the texture blocks give room ([`holes_room_on`]):
+/// `free` at least [`HOLES_KEPT`] and what `used` is past `budget` and
+/// [`OVER_BUDGET_LET`], and the widest range 16 MB (else the free space is
+/// splinters, as for [`blocks_short`]).
+#[cfg(any(windows, test))]
+fn holes_give_room(budget: u64, used: u64, free: u64, widest: u64) -> bool {
+    widest >= 16 << 20 && free >= HOLES_KEPT + used.saturating_sub(budget.saturating_add(OVER_BUDGET_LET))
+}
+
+/// [`holes_give_room`] of the pool now, as it was at most a tenth of a second
+/// ago (the widest range is a walk of every block's ranges).
+#[cfg(windows)]
+fn holes_give_room_now(budget: u64, used: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    // The tenth of a second of the last look, counted from 1, and its answer
+    // in the lowest bit.
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tenth = crate::host::now_ms() / 100 + 1;
+    let last = LAST.load(Relaxed);
+    if last >> 1 == tenth {
+        return last & 1 != 0;
+    }
+    let give = holes_give_room(budget, used, crate::pool::texture_room(), crate::pool::texture_widest_free());
+    LAST.store((tenth << 1) | u64::from(give), Relaxed);
+    give
 }
 
 /// What an eviction pass lets go past what is short, so that it does not start again at once.
@@ -5453,13 +5581,22 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     static NEXT_SLOT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
-    let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
+    let calm = calm_evict_on();
+    let over_budget = video.is_some_and(|[budget, used, ..]| over_for_eviction(budget, used, crate::pool::texture_room(), calm));
     let evict_idle_ms = if over_budget {
         3_000
     } else {
         idle_ms.clamp(4_000, 15_000)
     };
     let cutoff = record_frame_ring(frame, now_ms, evict_idle_ms);
+    // The frame before which a slot shaders pick by index must have had no
+    // mark ([`sampled_long_on`]): unknown (no frame that long ago yet), none
+    // may be taken.
+    let marks_cutoff = if sampled_long_on() {
+        record_frame_ring(frame, now_ms, SAMPLED_LONG_MS.max(evict_idle_ms)).unwrap_or(u64::MAX)
+    } else {
+        cutoff.unwrap_or(u64::MAX)
+    };
     // (After the ring above, which a flush reads with the switch off too.)
     // A flush needs neither the switch nor the card's numbers.
     let settings = slot_evict_settings().zip(video);
@@ -5514,7 +5651,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         return (0, 0);
     }
     let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
-    let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, protect_ms, flush };
+    let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, marks_cutoff, protect_ms, flush };
     // A flush (F7, F8) says at once what it let go, so it looks here.
     if !forced && slot_evict_aside() {
         slot_look_aside(job);
@@ -5548,8 +5685,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
 
 /// What a [`slot_evict`] pass asks for: the bytes to let go, how long and
 /// for how many frames a copy must have been unused, the frame of the pass
-/// and the frame `evict_idle_ms` before it, how long a texture that came
-/// back is not taken again, and the flush asked for (0: none).
+/// and the frame `evict_idle_ms` before it, the frame since which a slot
+/// shaders pick by index must have had no mark ([`sampled_long_on`]), how
+/// long a texture that came back is not taken again, and the flush asked
+/// for (0: none).
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 struct SlotJob {
@@ -5558,9 +5697,49 @@ struct SlotJob {
     frames: u64,
     frame: u64,
     cutoff: u64,
+    marks_cutoff: u64,
     protect_ms: u64,
     flush: u8,
 }
+
+/// `VICTORY_CALM_EVICT=1` (off unless 1): slot eviction counts the card as
+/// over its budget, and lets go of copies unused 3 s and textures back 10 s
+/// ago then, only by its use less the free part of the texture blocks
+/// ([`over_for_eviction`]). Without it the free part counts as use: drive
+/// 20264 (2026-12-19, 6 GB) was over its budget from its fifth minute with
+/// 0.8-1.2 GB free in the blocks, and letting textures go only made more
+/// holes there (the blocks did not empty), so the hard rule stayed on and
+/// took textures the scene came back to within seconds.
+#[cfg(windows)]
+fn calm_evict_on() -> bool {
+    crate::asked_for!("VICTORY_CALM_EVICT")
+}
+
+/// Whether slot eviction counts the card as over its budget: its use
+/// (`used`), less the blocks' free part (`free`) with [`calm_evict_on`]
+/// (`calm`), at the budget or past it.
+#[cfg(any(windows, test))]
+fn over_for_eviction(budget: u64, used: u64, free: u64, calm: bool) -> bool {
+    let used = if calm { used.saturating_sub(free) } else { used };
+    used >= budget
+}
+
+/// `VICTORY_SAMPLED_LONG=1` (off unless 1, with `VICTORY_SAMPLED_EVICT=1`):
+/// a slot shaders pick by index is put back to null only when no shader
+/// marked it for [`SAMPLED_LONG_MS`] (or eviction's idle time, if longer).
+/// Put back to null it shows nothing until a shader's mark has it queued
+/// again and its texture is made: drive 20264 (2026-12-19) put 165,983 such
+/// slots back to null at eviction's 3-15 s, and 105,324 of them (63 %) were
+/// read again by a shader, each showing nothing meanwhile.
+#[cfg(windows)]
+fn sampled_long_on() -> bool {
+    crate::sampled::evict_on() && crate::asked_for!("VICTORY_SAMPLED_LONG")
+}
+
+/// How long a slot shaders pick by index goes unmarked before
+/// [`sampled_long_on`] lets it go.
+#[cfg(windows)]
+const SAMPLED_LONG_MS: u64 = 20_000;
 
 /// What [`slot_look`] found: the idle copies (address, last use, bytes) and
 /// the host texture of each (raw pointer to address).
@@ -5621,7 +5800,9 @@ fn slot_choose(look: SlotLook, job: &SlotJob) -> Vec<SlotVictim> {
     if copies.is_empty() {
         return Vec::new();
     }
-    let Some((mut slots, kept, blocked, cold)) = crate::descriptor::evictable_slots(&raws, job.frame, job.cutoff) else {
+    let Some((mut slots, kept, blocked, cold)) =
+        crate::descriptor::evictable_slots(&raws, job.frame, job.cutoff, job.marks_cutoff)
+    else {
         SLOT_EVICT[7].fetch_add(1, Relaxed);
         return Vec::new();
     };
@@ -5810,7 +5991,13 @@ fn slot_still_victim(victim: &SlotVictim, job: &SlotJob) -> bool {
         }
     };
     // (The slots after the table, as in the look.)
-    same && crate::descriptor::slots_still_evictable(victim.raw, &victim.slots, crate::frame::current(), job.cutoff)
+    same && crate::descriptor::slots_still_evictable(
+        victim.raw,
+        &victim.slots,
+        crate::frame::current(),
+        job.cutoff,
+        job.marks_cutoff,
+    )
 }
 
 /// Lets go of the host copies of `victims` with their slots; how many and
@@ -7974,6 +8161,7 @@ mod tests {
             frames: 4,
             frame: 100,
             cutoff: 50,
+            marks_cutoff: 50,
             protect_ms: super::PROTECT_MS,
             flush: 0,
         };
@@ -8011,6 +8199,7 @@ mod tests {
             frames: 0,
             frame: 0,
             cutoff: 0,
+            marks_cutoff: 0,
             protect_ms: 0,
             flush: 0,
         };
@@ -8068,7 +8257,16 @@ mod tests {
                 assert!(host.mirror(0, handle, true).is_some());
                 assert_ne!(crate::descriptor::record_at(handle).unwrap(), before);
                 super::resource(original).host.used.store(crate::host::moment().max(1), Relaxed);
-                let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, protect_ms: 0, flush: 0 };
+                let job = super::SlotJob {
+                    need: 1,
+                    evict_idle_ms: 0,
+                    frames: 0,
+                    frame: 0,
+                    cutoff: 0,
+                    marks_cutoff: 0,
+                    protect_ms: 0,
+                    flush: 0,
+                };
                 let result = super::slot_apply(vec![victim], &job, false);
                 let (texture, _) = super::hosted(replacement, false).expect("replacement host texture");
                 let preserved = host.texture_slot_made_from(0, handle)
@@ -8129,6 +8327,43 @@ mod tests {
         assert_eq!(short(4_787, 1_000, 64, 640), Some(0));
         assert_eq!(short(4_787, 210, 64, 640), Some(mb(174)));
         assert_eq!(short(4_787, 1_000, 2, 640), None);
+    }
+
+    /// `VICTORY_HOLES_ROOM`: drive 20264's end (5,125 MB budget, 5,469 in use, 1,150 free in the
+    /// blocks) has room in the holes; what eviction keeps free is where the room ends, and the
+    /// card far over its budget asks for more of it.
+    #[test]
+    fn holes_in_the_texture_blocks_give_room_down_to_what_eviction_keeps() {
+        let mb = |n: u64| n << 20;
+        let budget = mb(5_125);
+        assert!(super::holes_give_room(budget, mb(5_469), mb(1_150), mb(64)));
+        // Splinters say nothing.
+        assert!(!super::holes_give_room(budget, mb(5_469), mb(1_150), mb(8)));
+        // 88 MB past the budget and what is let pass: 384 + 88 MB kept.
+        assert!(super::holes_give_room(budget, mb(5_469), mb(472), mb(64)));
+        assert!(!super::holes_give_room(budget, mb(5_469), mb(471), mb(64)));
+        // Under the budget, 384 MB.
+        assert!(super::holes_give_room(budget, mb(4_000), mb(384), mb(64)));
+        assert!(!super::holes_give_room(budget, mb(4_000), mb(383), mb(64)));
+        // Without the copies' term, eviction makes up just what the holes are short of.
+        assert_eq!(super::blocks_short(budget, mb(5_469), mb(400), mb(64), 0), Some(mb(72)));
+        assert_eq!(super::blocks_short(budget, mb(5_469), mb(472), mb(64), 0), Some(0));
+    }
+
+    /// `VICTORY_BACK_SMALL` and `VICTORY_CALM_EVICT`, with drive 20264's numbers.
+    #[test]
+    fn small_copies_and_the_hard_eviction_rule_follow_their_switches() {
+        let mb = |n: u64| n << 20;
+        let budget = mb(5_125);
+        // 97 % is 4,971 MB: refused there before, made up to the budget and 256 MB with the switch.
+        assert!(!super::small_room_for(budget, mb(5_000), false));
+        assert!(super::small_room_for(budget, mb(5_000), true));
+        assert!(super::small_room_for(budget, mb(5_380), true));
+        assert!(!super::small_room_for(budget, mb(5_381), true));
+        // 5,469 MB in use with 1,150 MB free in the blocks: over for the old rule, not the calm one.
+        assert!(super::over_for_eviction(budget, mb(5_469), mb(1_150), false));
+        assert!(!super::over_for_eviction(budget, mb(5_469), mb(1_150), true));
+        assert!(super::over_for_eviction(budget, mb(5_469), mb(300), true));
     }
 
     /// The drive after it (20:42, the card up to 760 MB over its budget): textures at the most

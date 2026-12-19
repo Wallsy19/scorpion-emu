@@ -5027,9 +5027,80 @@ struct Deferred {
     /// once the list has run its last time: let go when it is reset
     /// ([`HostList::hold`]).
     held: Vec<Box<dyn Send>>,
+    /// The most each collection [`list_shrink`] looks after held lately:
+    /// copies, kept, held, writes, bound, refreshed, gpu_written, filled,
+    /// constants, textures.
+    peaks: [usize; 10],
+}
+
+/// Whether a list's collections give back, when it is reset, what room they
+/// have past twice the most they held lately (`VICTORY_LIST_SHRINK=0`: each
+/// keeps the room of its busiest recording for good, as before).
+///
+/// Why: `clear` keeps a collection's room, so each of the 1,050 to 1,175
+/// lists alive in a busy city kept what its busiest recording ever needed;
+/// our blocks of 64 KiB to 1 MiB held 497 to 624 MB (runs 12240, 16840).
+/// The most a collection held decays by an eighth a reset, so a list that
+/// records as much each time keeps its room and grows nothing again.
+fn list_shrink() -> bool {
+    crate::toggled!("VICTORY_LIST_SHRINK")
+}
+
+/// The room a collection that held `len` keeps at a reset, with `peak` the
+/// most it held lately (raised to `len`, decayed by an eighth): twice the
+/// peak, 64 at least. `None`: keep what it has (not twice that again).
+fn kept_room(len: usize, peak: &mut usize, capacity: usize) -> Option<usize> {
+    *peak = len.max(*peak - *peak / 8);
+    let room = (*peak * 2).max(64);
+    (capacity > room * 2).then_some(room)
+}
+
+#[cfg(test)]
+mod kept_room_tests {
+    use super::kept_room;
+
+    /// After a busy recording the room comes down as quiet ones follow; a
+    /// list that records as much each time keeps what it has.
+    #[test]
+    fn room_follows_the_recent_peak() {
+        let mut peak = 0;
+        assert_eq!(kept_room(10_000, &mut peak, 16_384), None);
+        assert_eq!(peak, 10_000);
+        let room = (0..40).find_map(|_| kept_room(100, &mut peak, 16_384));
+        assert!(room.is_some_and(|r| (200..8_192).contains(&r)), "{room:?}");
+        let mut steady = 500;
+        for _ in 0..20 {
+            assert_eq!(kept_room(500, &mut steady, 1_024), None);
+        }
+    }
 }
 
 impl Deferred {
+    /// Clears the collections [`list_shrink`] looks after but `held` (let
+    /// go last, as before), giving back room past twice the most they held
+    /// lately.
+    fn clear_and_shrink(&mut self) {
+        macro_rules! shrink {
+            ($field:ident, $i:expr) => {{
+                let len = self.$field.len();
+                let room = kept_room(len, &mut self.peaks[$i], self.$field.capacity());
+                self.$field.clear();
+                if let Some(room) = room {
+                    self.$field.shrink_to(room);
+                }
+            }};
+        }
+        shrink!(copies, 0);
+        shrink!(kept, 1);
+        shrink!(writes, 3);
+        shrink!(bound, 4);
+        shrink!(refreshed, 5);
+        shrink!(gpu_written, 6);
+        shrink!(filled, 7);
+        shrink!(constants, 8);
+        shrink!(textures, 9);
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -5042,6 +5113,10 @@ impl Deferred {
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
+        // (What they held counts for the room they keep at the reset.)
+        for (i, len) in [(5, self.refreshed.len()), (6, self.gpu_written.len()), (7, self.filled.len()), (8, self.constants.len())] {
+            self.peaks[i] = self.peaks[i].max(len);
+        }
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
@@ -5058,19 +5133,23 @@ impl Deferred {
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
-        self.copies.clear();
+        if list_shrink() {
+            self.clear_and_shrink();
+        } else {
+            self.copies.clear();
+            self.kept.clear();
+            self.bound.clear();
+            self.refreshed.clear();
+            self.gpu_written.clear();
+            self.filled.clear();
+            self.constants.clear();
+            self.textures.clear();
+            self.writes.clear();
+        }
         self.uploads.clear();
         self.prelude_uploads.clear();
         self.upload_bytes = 0;
-        self.kept.clear();
-        self.bound.clear();
-        self.refreshed.clear();
-        self.gpu_written.clear();
-        self.filled.clear();
-        self.constants.clear();
         self.batch_writes = None;
-        self.textures.clear();
-        self.writes.clear();
         self.backs.clear();
         self.back_wanted.clear();
         self.texture_backs.clear();
@@ -5080,7 +5159,11 @@ impl Deferred {
         self.detiles.clear();
         self.placed_written.clear();
         self.placed_cbv = None;
+        let room = if list_shrink() { kept_room(self.held.len(), &mut self.peaks[2], self.held.capacity()) } else { None };
         self.held.clear();
+        if let Some(room) = room {
+            self.held.shrink_to(room);
+        }
     }
 }
 
@@ -7731,6 +7814,7 @@ fn late_line(frames: f64) {
                 t[2],
                 t[3] / 1000.0,
             );
+            fetch::line(frames);
         }
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if t[0] > 0.0 {
@@ -7826,6 +7910,8 @@ fn recycled(
     recycle::keep(kind, class, &buffer, data);
     Some((buffer, data))
 }
+mod fetch;
+pub(crate) use fetch::forget as fetch_forget;
 mod send;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 #[cfg(feature = "diagnostics")]
@@ -10611,6 +10697,14 @@ impl Host {
             ahead.part(0);
             first
         });
+        // `VICTORY_ASK_VIEWS`: the one look at the guarded memory of those
+        // ranges begun now as well; waited for ahead of the refreshes.
+        let mut looked = (late && crate::watch::views_once() && !upcheck::on()).then(|| {
+            if asked_first.is_none() {
+                batch.copy_spans(runs);
+            }
+            crate::watch::look_at_views(batch.guarded_spans())
+        });
         // Whether flights were settled for the sweep meanwhile.
         let mut settled_for_sweep = false;
         next("submit: steps given to the card");
@@ -10747,7 +10841,11 @@ impl Host {
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             if asked_first.is_none() || own.is_some() {
-                batch.copy_spans(runs);
+                // (Walked already for the look at guarded memory, if there is
+                // no list more since.)
+                if looked.is_none() || own.is_some() {
+                    batch.copy_spans(runs);
+                }
                 let Batch { spans, ranges, .. } = &mut batch;
                 ranges.clear();
                 ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -10795,6 +10893,19 @@ impl Host {
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
         }
+        if let Some(look) = &looked {
+            next("submit: the look at guarded memory");
+            look.wait();
+            // What flights that were waited for landed is title memory
+            // written: looked at again.
+            if waited_for_flights || settled_for_sweep || !settled.is_zero() {
+                // (Ended before the next begins: its end would end that one.)
+                drop(looked.take());
+                let again = crate::watch::look_at_views(batch.guarded_spans());
+                again.wait();
+                looked = Some(again);
+            }
+        }
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
@@ -10838,6 +10949,7 @@ impl Host {
         batch.fill();
         next("submit: the last refreshes");
         batch.flush();
+        drop(looked);
         crate::watch::ask_once_end();
         split.part(2);
         next("submit: snapshots");
@@ -13960,6 +14072,8 @@ fn split_line(frames: f64) {
         s[3],
     );
     crate::watch::protect_line(frames);
+    crate::watch::gameonly::line(frames);
+    crate::watch::views_line(frames);
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
          first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close (or submission)",
@@ -14547,6 +14661,12 @@ impl Batch {
                 (span.1, span.2) = (span.1.min(from), span.2.max(to));
             }
         }
+    }
+
+    /// Of [`Batch::copy_spans`]: those of view memory, which the guards answer
+    /// for.
+    fn guarded_spans(&self) -> Vec<(usize, usize)> {
+        self.spans.iter().filter(|s| !s.0.asked_ahead() && !s.0.unwatched()).map(|s| (s.1, s.2)).collect()
     }
 
     /// [`stale_under_flights`] of the submission's refreshes, from
@@ -15170,6 +15290,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         return;
     }
     if title_dst {
+        // Ahead of the card: not fetched by it any more (`VICTORY_CARD_FETCH`).
+        fetch::noted(dst as usize, len);
         // The kernel writes the destination: it must not be guarded, and it
         // must be a mapping of the host's.
         crate::watch::materialize(dst as usize, len);
@@ -16789,6 +16911,7 @@ impl Meter {
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
+        crate::resource::flicker_line();
         card_clock_line(frames, ms);
         crate::cardmeter::line(frames);
         two_queues::line(frames);
@@ -16937,8 +17060,9 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
+                let memory = host().and_then(|h| h.video_memory());
                 if let Some([budget, used, blocks, buffers, targets, line, effective, filled]) =
-                    crate::resource::room_terms(host().and_then(|h| h.video_memory()))
+                    crate::resource::room_terms(memory)
                 {
                     let weighed = used.saturating_sub(blocks) + buffers + targets;
                     tracing::info!(
@@ -16947,7 +17071,13 @@ impl Meter {
                          {line} MB ({:.1} % of a budget of {budget} MB; {effective} MB after face headroom, {filled} MB in texture \
                          copies): {}",
                         line as f64 * 100.0 / budget.max(1) as f64,
-                        if weighed < effective { "room" } else { "no room, new textures wait" }
+                        if weighed < effective {
+                            "room"
+                        } else if crate::resource::holes_room_now(memory) {
+                            "room in the holes of the texture blocks (VICTORY_HOLES_ROOM)"
+                        } else {
+                            "no room, new textures wait"
+                        }
                     );
                     {
                         let s = crate::resource::SMALL_COUNTS.each_ref().map(|n| n.load(Ordering::Relaxed));
@@ -17225,6 +17355,26 @@ impl Meter {
                          again), {:.1} MB more left out of refreshes that copied",
                         look_bytes / 1e6,
                         kept / 1e6
+                    );
+                }
+                // Tables with entries picked by index left as they were
+                // (`crate::draw::ready_picked`).
+                let [left, again] = [0, 1].map(|i| crate::draw::READY_PICKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if left != 0.0 || again != 0.0 {
+                    tracing::info!(
+                        "tables with entries picked by index read again, per frame (VICTORY_READY_PICKED=0: gone through \
+                         every time): {left:.0} left as they were, {again:.0} gone through"
+                    );
+                }
+                // What taking pages held in part by their 4 KiB parts saved
+                // (`crate::shadow::part_stamps`).
+                let [left_out, taken] = [0, 1].map(|i| crate::shadow::PARTS_SAVED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if left_out != 0.0 || taken != 0.0 {
+                    tracing::info!(
+                        "pages refreshes held in part, per frame (VICTORY_PART_STAMPS=0: copied whole each time): {:.1} MB \
+                         left out as their 4 KiB parts were taken since their last write, {:.1} MB copied",
+                        left_out / 1e6,
+                        taken / 1e6
                     );
                 }
             }

@@ -262,6 +262,9 @@ fn adopt_now(start: usize, count: usize) -> bool {
         slots,
         marks,
     });
+    drop(adopted);
+    // Its memory is to stay guarded: nothing of it is fed from here on.
+    crate::watch::unfeed_range(start, start + len);
     tracing::info!(
         start = format_args!("{start:#x}"),
         count,
@@ -311,7 +314,7 @@ pub(crate) fn hooked_heap() -> (usize, usize) {
 
 /// Whether `[at, at + n)` touches the hooked heap.
 #[inline]
-fn touches(at: usize, n: usize) -> bool {
+pub(crate) fn touches(at: usize, n: usize) -> bool {
     let (base, len) = heap();
     len != 0 && n != 0 && at < base + len && base < at.saturating_add(n)
 }
@@ -1007,6 +1010,10 @@ pub(crate) fn place(address: usize) -> String {
     }
 }
 
+/// The bit of a context's flags that says an extended state follows it
+/// (`CONTEXT_XSTATE` less `CONTEXT_AMD64`).
+const CONTEXT_XSTATE_BIT: u32 = 0x40;
+
 /// The return address of the function the fault is in, by its unwind data;
 /// the word at the stack pointer where it has none.
 pub(crate) fn caller(
@@ -1020,6 +1027,13 @@ pub(crate) fn caller(
     }
     // SAFETY: the context the system passed for the faulting thread.
     let mut copy = unsafe { *context };
+    // The system's context says it has an extended (AVX) state, whose place
+    // its CONTEXT_EX after the CONTEXT gives; the copy has no such tail, and
+    // the unwind looked for the state at an offset read from the stack
+    // beyond the copy (runs 8984 and 6208 of 12-18: an access violation in
+    // the system's code, the title's crash handler, the game gone). The
+    // unwind needs the integer and control registers alone.
+    copy.ContextFlags &= !CONTEXT_XSTATE_BIT;
     let mut base = 0u64;
     // SAFETY: a lookup in the loaded images' tables.
     let entry = unsafe { RtlLookupFunctionEntry(copy.Rip, &mut base, std::ptr::null_mut()) };
@@ -1208,6 +1222,29 @@ mod tests {
         assert!(take(start as u64 + BLOCK as u64).is_none(), "another heap");
         // Each block noted for the watch once; the flag says so.
         assert_eq!(CELLS.any.load(Relaxed), 1);
+    }
+
+    /// The hooked heap's memory is never fed from the title's statements
+    /// (`crate::watch::feed`): its guards are the hooks', and what was fed
+    /// before the heap came is guarded again.
+    #[test]
+    fn the_hooked_heap_is_not_fed() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let room = vec![0u8; 5 * BLOCK];
+        let at = (room.as_ptr() as usize).next_multiple_of(BLOCK);
+        let fed = |from: usize, to: usize| crate::watch::feed(at + from * BLOCK, (to - from) * BLOCK).is_some();
+        assert!(fed(0, 4), "no heap there");
+        {
+            // Blocks 0 and 1.
+            let _heap = Adopted::new(at, SLOTS_A_BLOCK + 1);
+            assert!(!crate::watch::fed_in(at, at + 4 * BLOCK), "fed when the heap came");
+            assert!(!fed(0, 4) && !fed(1, 2));
+            assert!(fed(2, 4), "beside it");
+            crate::watch::unfeed_range(at, at + 4 * BLOCK);
+        }
+        assert!(fed(0, 4), "the heap went");
+        crate::watch::unfeed_range(at, at + 4 * BLOCK);
+        drop(room);
     }
 
     /// A change by others notes every slot of its range in the heap; a change

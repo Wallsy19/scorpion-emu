@@ -3397,6 +3397,28 @@ impl Player {
                 all.1 = n;
             }
         }
+        // `VICTORY_REPLAY_TIMES=<file>`: each timed command of the last loop, a line each
+        // (submission, list, kind, pipeline, microseconds): how the times of one kind spread,
+        // whether many small commands each cost the same.
+        if let Some(path) = std::env::var_os("VICTORY_REPLAY_TIMES")
+            && let Some(stamps) = loops.last()
+        {
+            let mut out = String::new();
+            for (s, (_, lists)) in built.steps.iter().enumerate() {
+                for (n, l) in lists.iter().enumerate() {
+                    let mut before = stamps[l.first as usize];
+                    for &(at, kind, pso) in &l.stamps {
+                        let us = stamps[at].saturating_sub(before) as f64 * 1e6 / self.frequency;
+                        before = before.max(stamps[at]);
+                        let name = if pso == NONE || pso & COPY_TO != 0 { String::new() } else { self.pipeline_name(pso) };
+                        let _ = writeln!(out, "{s}\t{n}\t{kind}\t{name}\t{us:.2}");
+                    }
+                }
+            }
+            if let Err(e) = std::fs::write(&path, out) {
+                tracing::warn!(error = %e, "VICTORY_REPLAY_TIMES: the times were not written");
+            }
+        }
         let kinds = kinds.into_iter().map(|(k, (ms, n))| (k, (median(&ms), n)));
         let shaders = shaders.into_iter().map(|(k, (ms, n))| (k, (median(&ms), n)));
         report.categories = kinds

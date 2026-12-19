@@ -1,5 +1,7 @@
 //! Hooks that listen to the title's streamed memory, for the exact copies of
-//! its geometry on the card (`victory_gpu::pieces`, `VICTORY_PIECES=1`).
+//! its geometry on the card (`victory_gpu::pieces`, `VICTORY_PIECES=1`), and
+//! for what of it the title's code alone reads (`victory_gpu::gameonly`,
+//! `VICTORY_GAME_ONLY=1`).
 //!
 //! Four functions of the title are detoured. Each runs as it is; what it was
 //! given, or left in the object it filled, is passed on:
@@ -16,6 +18,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use victory_gpu::gameonly;
 use victory_gpu::pieces::{self, Windows};
 
 /// The retail 1.0.2.1 executable's BLAKE3.
@@ -133,19 +136,29 @@ unsafe fn buffer_at(buffer: *const u8) -> Buffer {
     }
 }
 
-/// The physical chunks of a resource map (address, bytes): the counts of its
-/// virtual and physical chunks are its first two bytes, chunks of 24 bytes
-/// `{source, address, bytes}` begin at +16, the physical ones last.
+/// The chunks of a resource map (address, bytes, whether a physical one): the
+/// counts of its virtual and physical chunks are its first two bytes, chunks
+/// of 24 bytes `{source, address, bytes}` begin at +16, the physical ones
+/// last.
 ///
 /// # Safety
 /// `map` is a resource map, alive while the answer is used.
-unsafe fn physical_chunks(map: *const u8) -> impl Iterator<Item = (u64, u64)> {
+unsafe fn chunks(map: *const u8) -> impl Iterator<Item = (u64, u64, bool)> {
     // SAFETY: the caller's promise: the header and the chunks it counts.
     let (first, count) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
-    (first..first + count).map(move |i| unsafe {
+    (0..first + count).map(move |i| unsafe {
         let chunk = map.add(16 + 24 * i).cast::<u64>();
-        (chunk.add(1).read_unaligned(), chunk.add(2).read_unaligned())
+        (chunk.add(1).read_unaligned(), chunk.add(2).read_unaligned(), i >= first)
     })
+}
+
+/// The physical ones of [`chunks`].
+///
+/// # Safety
+/// As there.
+unsafe fn physical_chunks(map: *const u8) -> impl Iterator<Item = (u64, u64)> {
+    // SAFETY: the caller's.
+    unsafe { chunks(map) }.filter(|chunk| chunk.2).map(|(at, bytes, _)| (at, bytes))
 }
 
 /// In place of the making of a buffer object: the function, then what it made.
@@ -164,12 +177,17 @@ extern "system" fn created(buffer: *const u8, init: usize) -> u64 {
     };
     let result = original(buffer, init);
     if result & 0xFF != 0 {
-        if pieces::on()
+        if (pieces::on() || gameonly::heard())
             && let Some(windows) = windows()
         {
             // SAFETY: the object the title passed, alive for this call.
             let made = unsafe { buffer_at(buffer) };
-            pieces::made(windows, made.memory, made.bytes, made.bind);
+            if pieces::on() {
+                pieces::made(windows, made.memory, made.bytes, made.bind);
+            }
+            if gameonly::heard() {
+                gameonly::made(windows, made.memory, made.bytes);
+            }
         }
         if allocates {
             // SAFETY: as above.
@@ -192,12 +210,18 @@ extern "system" fn placing(map: *const u8) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(*const u8) -> u64 = unsafe { original(PLACE) };
     let result = original(map);
-    if pieces::on()
+    if (pieces::on() || gameonly::heard())
         && !map.is_null()
         && let Some(windows) = windows()
     {
-        // SAFETY: the map the title passed, alive for this call.
-        pieces::placed(windows, unsafe { physical_chunks(map) });
+        if pieces::on() {
+            // SAFETY: the map the title passed, alive for this call.
+            pieces::placed(windows, unsafe { physical_chunks(map) });
+        }
+        if gameonly::heard() {
+            // SAFETY: as above.
+            gameonly::placed(windows, unsafe { chunks(map) });
+        }
     }
     result
 }
@@ -207,11 +231,16 @@ extern "system" fn releasing(address: u64, bytes: u64, is_physical: u64) -> u64 
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64, u64, u64) -> u64 = unsafe { original(RELEASE) };
     // (A byte, in the low byte of its register.)
-    if is_physical & 0xFF != 0
-        && pieces::on()
+    let physical = is_physical & 0xFF != 0;
+    if (physical && pieces::on() || gameonly::heard())
         && let Some(windows) = windows()
     {
-        pieces::released(windows, address, bytes);
+        if physical && pieces::on() {
+            pieces::released(windows, address, bytes);
+        }
+        if gameonly::heard() {
+            gameonly::released(windows, address, bytes);
+        }
     }
     original(address, bytes, is_physical)
 }
@@ -223,23 +252,26 @@ extern "system" fn releasing(address: u64, bytes: u64, is_physical: u64) -> u64 
 extern "system" fn releasing_map(manager: usize, map: *const u8) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, *const u8) -> u64 = unsafe { original(RELEASE_MAP) };
-    if pieces::on()
+    if (pieces::on() || gameonly::heard())
         && !map.is_null()
         && let Some(windows) = windows()
     {
         // SAFETY: the map the title passed, alive for this call.
-        for (address, bytes) in unsafe { physical_chunks(map) } {
-            if address != 0 {
+        for (address, bytes, physical) in unsafe { chunks(map) } {
+            if address != 0 && physical && pieces::on() {
                 pieces::released(windows, address, bytes);
+            }
+            if address != 0 && gameonly::heard() {
+                gameonly::released(windows, address, bytes);
             }
         }
     }
     original(manager, map)
 }
 
-/// With `VICTORY_PIECES=1`, in the retail 1.0.2.1 image at `base` (BLAKE3
-/// `hash_hex`): places the hooks, and tells `victory_gpu::pieces` when all are
-/// in. A function whose first bytes differ is not hooked, nor those after it,
+/// With `VICTORY_PIECES=1` or `VICTORY_GAME_ONLY=1`, in the retail 1.0.2.1
+/// image at `base` (BLAKE3 `hash_hex`): places the hooks, and tells
+/// `victory_gpu::pieces` and `victory_gpu::gameonly` when all are in. A function whose first bytes differ is not hooked, nor those after it,
 /// and nothing is copied: draws read as without the switch.
 ///
 /// # Safety
@@ -247,7 +279,7 @@ extern "system" fn releasing_map(manager: usize, map: *const u8) -> u64 {
 pub unsafe fn install(base: usize, hash_hex: &str) {
     // The creation is detoured for the write-combined heap's final ranges
     // too (`crate::wc_final`), with or without the geometry.
-    let geometry = pieces::wanted();
+    let geometry = pieces::wanted() || gameonly::wanted();
     if !geometry && !victory_gpu::finals::wanted() {
         return;
     }
@@ -280,7 +312,10 @@ pub unsafe fn install(base: usize, hash_hex: &str) {
         }
     }
     if geometry {
-        pieces::hooked();
+        if pieces::wanted() {
+            pieces::hooked();
+        }
+        gameonly::hooked();
     }
 }
 
@@ -329,7 +364,10 @@ mod tests {
             map[at + 16..at + 24].copy_from_slice(&(0x100 + i).to_le_bytes());
         }
         // SAFETY: the map counts three chunks and holds three.
-        let chunks: Vec<_> = unsafe { physical_chunks(map.as_ptr()) }.collect();
-        assert_eq!(chunks, [(0x2000, 0x101), (0x3000, 0x102)]);
+        let physical: Vec<_> = unsafe { physical_chunks(map.as_ptr()) }.collect();
+        assert_eq!(physical, [(0x2000, 0x101), (0x3000, 0x102)]);
+        // SAFETY: as above.
+        let all: Vec<_> = unsafe { chunks(map.as_ptr()) }.collect();
+        assert_eq!(all, [(0x1000, 0x100, false), (0x2000, 0x101, true), (0x3000, 0x102, true)]);
     }
 }

@@ -31,7 +31,7 @@ pub(crate) fn own() -> bool {
 const SHORT: usize = 256;
 
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
-fn short(at: usize, len: usize) -> bool {
+pub(super) fn short(at: usize, len: usize) -> bool {
     len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
 }
 
@@ -158,6 +158,9 @@ pub(super) struct Memory {
     /// While a submission has it, not the spares: the bytes its request
     /// needed, at the size made for it ([`IN_USE`]).
     lent: Option<u64>,
+    /// The runs of title memory the card fetches out of for the submission
+    /// ([`super::fetch`]), held until it has run.
+    held: Vec<std::sync::Arc<super::fetch::Source>>,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -564,6 +567,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
                 data: data as usize,
                 size,
                 lent: None,
+                held: Vec::new(),
             }
         }
     };
@@ -579,6 +583,7 @@ pub(super) fn give_back(mut memory: Memory) {
     if let Some(need) = memory.lent.take() {
         IN_USE.back(memory.size, need);
     }
+    memory.held.clear();
     if memory.size > BIG {
         let_go(vec![memory]);
         return;
@@ -774,6 +779,9 @@ pub(super) struct Own {
     /// The long runs, still being copied on the kept threads
     /// ([`beside`]); [`Own::copied`] waits for them.
     copying: std::sync::Mutex<Option<crate::shadow::Beside>>,
+    /// The long runs the card fetches out of title memory itself
+    /// ([`super::fetch`]), in the order of the copies.
+    fetches: Vec<super::fetch::Fetch>,
 }
 
 /// Whether a submission's long runs are copied into its memory on the kept
@@ -922,13 +930,24 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     pass(host)?;
     let mut scratch = TakeScratchGuard::take();
     let mut plan = PlanBuffers::take();
+    // The long runs the card fetches out of title memory itself
+    // (`VICTORY_CARD_FETCH`) leave the copies' lists here.
+    let mut fetches = Vec::new();
+    let left: Vec<Option<Vec<(usize, usize)>>> = if super::fetch::on() {
+        dirty.iter().enumerate().map(|(i, (shadow, ranges))| super::fetch::split(host, i, shadow, ranges, &mut fetches)).collect()
+    } else {
+        Vec::new()
+    };
+    let lists: Vec<&[(usize, usize)]> =
+        dirty.iter().enumerate().map(|(i, (_, ranges))| left.get(i).and_then(|l| l.as_deref()).unwrap_or(ranges.as_slice())).collect();
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let summary = plan_dirty_ranges(dirty.iter().map(|(_, ranges)| ranges.as_slice()), &mut plan, &mut scratch.0.chunk_plans);
-    if summary.used == 0 {
+    let summary = plan_dirty_ranges(lists.iter().copied(), &mut plan, &mut scratch.0.chunk_plans);
+    if summary.used == 0 && fetches.is_empty() {
         return None;
     }
-    let memory = memory(host, summary.used)?;
+    // (Some made even if all is fetched: the submission's plan goes by it.)
+    let memory = memory(host, summary.used.max(16))?;
     scratch.0.moves.reserve(plan.runs.len());
     for ((shadow, _), copy) in dirty.iter().zip(&plan.copies) {
         let copy_runs = plan.copy_runs(copy);
@@ -941,7 +960,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let copies = &plan.copies;
     let run_scatter = |i: usize| {
         let (dirty_idx, start, end, rel_bytes) = chunk_plans[i];
-        let (shadow, ranges) = &dirty[dirty_idx];
+        let (shadow, ranges) = (&dirty[dirty_idx].0, lists[dirty_idx]);
         let from = shadow.card_data() as usize;
         let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
         let mut to = to as *mut [u32; 2];
@@ -1006,7 +1025,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     }
     STATS[2].fetch_add(summary.total_pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, plan, used: summary.used, copying: std::sync::Mutex::new(copying) })
+    Some(Own { memory, plan, used: summary.used, copying: std::sync::Mutex::new(copying), fetches })
 }
 
 impl Own {
@@ -1048,13 +1067,24 @@ impl Own {
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let mut scratch = RecordScratchGuard::take();
         let (first, last) = (&mut scratch.0.first, &mut scratch.0.last);
-        for ((shadow, _), copy) in dirty.iter().zip(&self.plan.copies) {
+        let mut fetches = self.fetches.iter().peekable();
+        for (i, ((shadow, _), copy)) in dirty.iter().zip(&self.plan.copies).enumerate() {
             let copy_runs = self.plan.copy_runs(copy);
             for &(a, from, n) in copy_runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
-            let mut state = (looked(shadow) || !copy_runs.is_empty()).then_some(dest);
+            // Out of title memory, by the card ([`super::fetch`]).
+            let mut fetched = false;
+            while let Some(f) = fetches.next_if(|f| f.copy == i) {
+                // SAFETY: the caller's; a live buffer of the copy, and one over
+                // our view of the title's run, held by the memory until the
+                // submission has run ([`Own::memory`]); ranges inside both.
+                unsafe { list.CopyBufferRegion(&shadow.buffer, f.at, f.source.buffer(), f.from, f.len) };
+                fetched = true;
+            }
+            let copied = !copy_runs.is_empty() || fetched;
+            let mut state = (looked(shadow) || copied).then_some(dest);
             if copy.pairs.1 > 0 {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
@@ -1064,7 +1094,7 @@ impl Own {
             let hashed = shadow.card_has_before();
             if let Some(was) = state
                 && hashed
-                && (!copy_runs.is_empty() || copy.pairs.1 > 0)
+                && (copied || copy.pairs.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
             }
@@ -1100,10 +1130,15 @@ impl Own {
         }
     }
 
-    /// The memory, to be kept until the submission has run.
+    /// The memory, to be kept until the submission has run (and with it the
+    /// runs of title memory the card fetches out of).
     pub(super) fn memory(self) -> Memory {
         self.copied();
-        self.memory
+        let mut memory = self.memory;
+        memory.held.extend(self.fetches.into_iter().map(|f| f.source));
+        memory.held.sort_unstable_by_key(|s| std::sync::Arc::as_ptr(s) as usize);
+        memory.held.dedup_by(|a, b| std::sync::Arc::ptr_eq(a, b));
+        memory
     }
 }
 

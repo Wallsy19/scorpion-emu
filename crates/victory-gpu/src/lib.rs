@@ -517,6 +517,8 @@ pub use watch::{
 
 #[doc(hidden)]
 pub use watch::set_range_lock;
+#[cfg(windows)]
+pub use watch::gameonly;
 
 #[cfg(test)]
 mod world_tests {

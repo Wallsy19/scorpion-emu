@@ -390,9 +390,32 @@ fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<(ID3D12Heap, s
 /// The title shows other pages at `[at, at + len)`: the region heaps there are dropped (what was
 /// placed over them is let go by the caller); a view stays mapped while a placed buffer holds it.
 fn forget_regions(at: usize, len: usize) {
+    // The card's fetches out of title memory there too (`crate::host`).
+    crate::host::fetch_forget(at, len);
     let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     regions.retain(|r| r.end <= at || r.start >= end);
+}
+
+/// The whole run of one section that the title shows around `[at, at + len)`, as one buffer
+/// placed over our own view of it (the card's fetches out of title memory, `crate::host`): the
+/// title address of the run's first byte, its bytes (at most [`REGION_MOST`]) and the buffer,
+/// whose first byte is that address's. `Err`: why not.
+pub(crate) fn place_run(device: &ID3D12Device, at: usize, len: usize) -> Result<(u64, u64, Placed), String> {
+    if !part_opening(device) {
+        return Err("the host cannot open part of an allocation as a heap".to_owned());
+    }
+    let (first, bytes) = {
+        let Some(stretch) = native_stretch(at, len) else {
+            return Err(format!("not one run of one importable section: {:?}", cover(at, len)));
+        };
+        (stretch.first as u64, (stretch.bytes as u64).min(REGION_MOST))
+    };
+    if first + bytes < (at + len) as u64 {
+        return Err(format!("the run {first:#x}+{bytes:#x} is cut short of it"));
+    }
+    let placed = place_view_part(device, first, bytes).map_err(|(_, why)| why)?;
+    Ok((first, bytes, placed))
 }
 
 /// [`place_view_checked`]'s work: the shared heap of the section run that holds
@@ -728,6 +751,8 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 pub(crate) fn views_gone(at: usize, len: usize) {
     // The hooked view heap's way to our view there goes too.
     crate::heap_hooks::views_gone(at, len);
+    // And the card's fetches out of what was shown there.
+    crate::host::fetch_forget(at, len);
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -2654,6 +2679,152 @@ pub(crate) mod tests {
             mem::UnmapViewOfFile(view);
             windows_sys::Win32::Foundation::CloseHandle(handle);
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// How fast the card copies scattered pieces out of each kind of the PC's memory into its own:
+    /// an upload heap (what our threads fill today), a heap the driver makes, and the title's kinds
+    /// of memory opened in place, which shaders read ~100 times slower ([`reads_by_kind_of_memory`]:
+    /// the card caches none of it). A copy reads each byte once, so that may not matter here. Beside
+    /// them what one thread of ours takes to copy the same pieces into the upload heap: the work a
+    /// copy out of the title's memory would save. The bytes that arrive are compared. A benchmark on
+    /// the PC's card, not a check: `cargo test -p victory-gpu --lib copies_by_kind_of_memory --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark on the card"]
+    fn copies_by_kind_of_memory() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU: skipped");
+            return;
+        };
+        // More than the processor's cache holds; a quarter of it is copied.
+        const SIZE: usize = 128 << 20;
+        const TAKEN: usize = 32 << 20;
+        let device = host.device.clone();
+        let pattern = |i: usize| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        // The pieces of `piece` bytes, scattered over the whole: each once.
+        let pieces = |piece: usize| -> Vec<usize> {
+            let n = SIZE / piece;
+            (0..TAKEN / piece).map(|i| (i * 4 + i % 3).wrapping_mul(2_654_435_761) % n * piece).collect::<std::collections::BTreeSet<_>>().into_iter().rev().collect()
+        };
+        // SAFETY (the whole test): objects and memory made and released here.
+        unsafe {
+            let buffer = |heap: D3D12_HEAP_PROPERTIES, size: usize, state| {
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc(size as u64, D3D12_RESOURCE_FLAG_NONE), state, None, &mut r).expect("a buffer");
+                r.expect("a buffer")
+            };
+            let plain = |kind| D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let mapped = |r: &ID3D12Resource| {
+                let mut at = std::ptr::null_mut();
+                r.Map(0, None, Some(&mut at)).expect("map");
+                at.cast::<u64>()
+            };
+            let fill = |at: *mut u64| (0..SIZE / 8).for_each(|i| at.add(i).write(pattern(i)));
+            let upload = buffer(plain(D3D12_HEAP_TYPE_UPLOAD), SIZE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let up = mapped(&upload);
+            fill(up);
+            let write_back = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let driver = buffer(write_back, SIZE, D3D12_RESOURCE_STATE_COMMON);
+            fill(mapped(&driver));
+            // The title's private memory, and its page pool's kind: a reserved section committed
+            // through the title's view, opened on a view of ours.
+            let base = mem::VirtualAlloc(std::ptr::null(), SIZE, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE);
+            assert!(!base.is_null());
+            fill(base.cast());
+            let started = std::time::Instant::now();
+            let heap = open(&device, From::Part(base as usize, SIZE)).expect("opened");
+            let private = place(&device, &heap, 0, SIZE as u64).expect("placed");
+            eprintln!("private memory opened in {:.1} ms for {} MB", started.elapsed().as_secs_f64() * 1000.0, SIZE >> 20);
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, SIZE as u32, std::ptr::null());
+            assert!(!handle.is_null());
+            let title = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, SIZE);
+            let ours = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, SIZE);
+            assert!(!title.Value.is_null() && !ours.Value.is_null());
+            assert!(!mem::VirtualAlloc(title.Value, SIZE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            fill(title.Value.cast());
+            let view_heap = open(&device, From::Part(ours.Value as usize, SIZE)).expect("opened");
+            let view = place(&device, &view_heap, 0, SIZE as u64).expect("placed");
+            // Our guards go on working on the title's view with ours open.
+            let mut old = 0;
+            assert!(mem::VirtualProtect(title.Value, SIZE, mem::PAGE_READONLY, &mut old) != 0, "the title's view can be guarded");
+            assert!(mem::VirtualProtect(title.Value, SIZE, mem::PAGE_READWRITE, &mut old) != 0, "and opened");
+
+            let card = buffer(plain(D3D12_HEAP_TYPE_DEFAULT), TAKEN, D3D12_RESOURCE_STATE_COMMON);
+            let back = buffer(plain(D3D12_HEAP_TYPE_READBACK), TAKEN, D3D12_RESOURCE_STATE_COPY_DEST);
+            let seen = mapped(&back);
+            let event = CreateEventW(None, false, false, None).expect("event");
+            eprintln!("{} MB in pieces; ms until the card is done (median of 7), and of them ours to record and send", TAKEN >> 20);
+            for (queue_name, kind) in [("direct queue", D3D12_COMMAND_LIST_TYPE_DIRECT), ("copy queue", D3D12_COMMAND_LIST_TYPE_COPY)] {
+                let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).expect("queue");
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).expect("allocator");
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).expect("list");
+                list.Close().expect("closed");
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+                let mut done = 0;
+                let mut run = |record: &dyn Fn(&ID3D12GraphicsCommandList)| -> (f64, f64) {
+                    allocator.Reset().expect("reset");
+                    list.Reset(&allocator, None).expect("reset");
+                    let started = std::time::Instant::now();
+                    record(&list);
+                    list.Close().expect("closed");
+                    queue.ExecuteCommandLists(&[Some(list.cast().expect("list"))]);
+                    let ours = started.elapsed().as_secs_f64() * 1000.0;
+                    done += 1;
+                    queue.Signal(&fence, done).expect("signal");
+                    fence.SetEventOnCompletion(done, event).expect("event");
+                    assert_eq!(WaitForSingleObject(event, 10_000).0, 0, "the card answers");
+                    device.GetDeviceRemovedReason().expect("the card stands");
+                    (started.elapsed().as_secs_f64() * 1000.0, ours)
+                };
+                for piece in [K64, 4096] {
+                    let from = pieces(piece);
+                    let bytes = from.len() * piece;
+                    for (what, source) in [("an upload heap", &upload), ("a driver heap, write-back", &driver), ("private memory in place", &private), ("a title-like view in place", &view)] {
+                        let copy = |list: &ID3D12GraphicsCommandList| {
+                            for (i, &at) in from.iter().enumerate() {
+                                list.CopyBufferRegion(&card, (i * piece) as u64, source, at as u64, piece as u64);
+                            }
+                        };
+                        let mut runs: Vec<(f64, f64)> = (0..7).map(|_| run(&copy)).collect();
+                        runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        let (all, ours) = runs[3];
+                        run(&|list| list.CopyBufferRegion(&back, 0, &card, 0, bytes as u64));
+                        let right = from.iter().enumerate().all(|(i, &at)| {
+                            (0..piece / 8).all(|w| seen.add((i * piece) / 8 + w).read() == pattern(at / 8 + w))
+                        });
+                        assert!(right, "{what}: the bytes that arrived");
+                        eprintln!("  {all:7.2} ({ours:5.2})  {:5.1} GB/s  {queue_name}, {} pieces of {} KB, {what}", bytes as f64 / all / 1e6, from.len(), piece >> 10);
+                    }
+                }
+            }
+            // What one thread of ours takes to do it from the title's memory into the upload heap.
+            for piece in [K64, 4096] {
+                let from = pieces(piece);
+                let mut runs: Vec<f64> = (0..7)
+                    .map(|_| {
+                        let started = std::time::Instant::now();
+                        for (i, &at) in from.iter().enumerate() {
+                            std::ptr::copy_nonoverlapping(title.Value.cast::<u8>().add(at), up.cast::<u8>().add(i * piece), piece);
+                        }
+                        started.elapsed().as_secs_f64() * 1000.0
+                    })
+                    .collect();
+                runs.sort_by(f64::total_cmp);
+                eprintln!("  {:7.2}  {:5.1} GB/s  one thread of ours, {} pieces of {} KB into the upload heap", runs[3], (from.len() * piece) as f64 / runs[3] / 1e6, from.len(), piece >> 10);
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            drop((view, view_heap, private, heap, driver, upload));
+            mem::UnmapViewOfFile(ours);
+            mem::UnmapViewOfFile(title);
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+            mem::VirtualFree(base, 0, mem::MEM_RELEASE);
         }
     }
 }
