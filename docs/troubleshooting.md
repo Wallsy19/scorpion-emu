@@ -6,6 +6,21 @@ Before opening a new issue, update to the
 and look for your error below, then in the README's
 [Known bugs](../README.md#known-bugs).
 
+## 0.3.0 and later
+
+- **Report a problem**: start the game with **Dev launch**, make the fault
+  happen, close the game, then press **Report a problem** in the launcher. It
+  fills in your PC, your settings and the log.
+- **Where things are**: all in the storage folder, which the launcher shows under
+  **Game and emulator**. Logs in `logs`, saves and settings in `data`, mods in
+  `play`.
+- **A setting made it worse**: F10 in the game, or set it back under **Settings**
+  in the launcher.
+- **The game changed its speed after an update**: press **Preload, then PLAY**
+  once.
+
+**Everything below is about 0.2.2 and older**, which ran another engine.
+
 ## Before you report a problem
 
 **With the Scorpion AIO Launcher**, start the game with **Dev launch**, make

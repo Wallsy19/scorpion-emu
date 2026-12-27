@@ -44,10 +44,12 @@ GitHub issue page for the user to post.
 ## Build
 
 The launcher is a workspace of its own, with its own lockfile. It embeds the
-engine, so build that first, in a checkout of branch `scorpion-next`:
+engine, so build that first, in a checkout of branch `scorpion-next` (the releases
+are built this way; it needs the Windows SDK's `dxc.exe`):
 
 ```
-cargo build --locked --release
+$env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+cargo build --locked --release -p larp
 ```
 
 Then pack it for the launcher, and build the launcher and its setup (the setup
@@ -71,6 +73,7 @@ fetches them from Microsoft, NVIDIA and AMD, each checked by its SHA-256.
 | --- | --- |
 | `src/main.rs` | The window: PC check, recommended settings, game finder, requirements, PLAY, Preload and Dev launch, What's new |
 | `src/engine.rs` | The carried engine, the storage folder, each start's switches, the settings file and the checked downloads |
+| `src/logo.rs`, `scorpion.ico` | The Scorpion logo, on the windows and the programs |
 | `src/specs.rs` | Reads the graphics card, video memory, CPU, RAM, Windows version and display |
 | `src/preload.rs` | The preload screen: how far the shader preload is |
 | `src/mods.rs` | The Mods and Scripts sections: PortWatch's list, with each mod's authors, page and source |
@@ -79,6 +82,7 @@ fetches them from Microsoft, NVIDIA and AMD, each checked by its SHA-256.
 | `src/report.rs` | Makes a crash report with user and PC names taken out and opens an issue page |
 | `src/uninstall.rs` | Removes the launcher, its shortcuts and its Windows Apps entry |
 | `setup/src/main.rs` | The setup: install folder, shortcuts, Windows Apps entry |
+| `build.rs`, `setup/build.rs`, `resources.rs` | Give both programs their icon and version details |
 
 ## License
 

@@ -770,6 +770,56 @@ mod tests {
         assert!(place.logs().join("next-1.txt").is_file());
     }
 
+    /// The whole way (curl, tar, checksums, putting in place), from files on this PC.
+    #[test]
+    fn parts_are_fetched_checked_and_put_in_place() {
+        let d = Temp::new("fetch");
+        let still = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let there = d.0.join("maker");
+        write(&there.join("a.dll"), "one");
+        write(&there.join("bin/x64/b.dll"), "two");
+        let zip = Command::new(system32("tar.exe")).args(["-a", "-cf", "all.zip", "a.dll", "bin"]).current_dir(&there).status().unwrap();
+        assert!(zip.success());
+        let sum = |f: &str| still(crate::sha256(&there.join(f)).unwrap());
+        let url = |f: &str| still(format!("file:///{}{f}", there.display().to_string().replace('\\', "/")));
+        let files = |b: &'static str| -> &'static [(&'static str, &'static str, &'static str)] {
+            Box::leak(Box::new([("a.dll", "a.dll", sum("a.dll")), ("b.dll", "bin/x64/b.dll", b)]))
+        };
+        let part = |from: Source, files| Part { id: "t", folder: "t", from, files };
+        let get = |p: &Part, to: &str| {
+            let tmp = d.0.join("tmp");
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).unwrap();
+            fetch_into(p, &tmp, &d.0.join(to))
+        };
+
+        get(&part(Source::Archive(url("/all.zip")), files(sum("bin/x64/b.dll"))), "zip").unwrap();
+        assert_eq!(std::fs::read_to_string(d.0.join("zip/a.dll")).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(d.0.join("zip/b.dll")).unwrap(), "two");
+
+        // One file is not what it should be: none is installed.
+        let e = get(&part(Source::Archive(url("/all.zip")), files(sum("a.dll"))), "wrong").unwrap_err();
+        assert!(e.starts_with("b.dll is not the file expected"), "{e}");
+        assert!(!d.0.join("wrong").exists());
+
+        let one: &'static [_] = Box::leak(Box::new([("a.dll", "", sum("a.dll"))]));
+        get(&part(Source::Files(url("")), one), "single").unwrap();
+        assert_eq!(std::fs::read_to_string(d.0.join("single/a.dll")).unwrap(), "one");
+        assert!(get(&part(Source::Files(url("/nowhere")), one), "gone").is_err());
+    }
+
+    /// The makers' own files, as a new player gets them. `SCORPION_FETCH_TEST`: an empty folder for them.
+    #[test]
+    #[ignore = "downloads 175 MB"]
+    fn the_makers_files_arrive() {
+        let to = PathBuf::from(std::env::var_os("SCORPION_FETCH_TEST").expect("SCORPION_FETCH_TEST"));
+        for id in ["d3d12", "dlss", "fsr"] {
+            assert!(!has(id, &to), "{id} is there already");
+            fetch(id, &to).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert!(has(id, &to), "{id}");
+        }
+    }
+
     #[test]
     fn every_fetched_file_has_a_checksum_and_a_safe_name() {
         for p in &PARTS {

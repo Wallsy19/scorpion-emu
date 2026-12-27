@@ -45,6 +45,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "tools/native-dstorage-bridge/bridge.cpp",
         "C++ source of the opt-in DirectStorage bridge DLL from PR #2157 (nawnie), merged by the owner: our own code, no title bytes; only its .cpp type is off the allowlist",
     ),
+    (
+        "extras/scorpion-launcher/scorpion.ico",
+        "the Scorpion logo, the icon of the launcher and its setup: the owner's own picture, nothing from the game (owner's decision, 2026-12-27; docs/asset-policy.md)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.

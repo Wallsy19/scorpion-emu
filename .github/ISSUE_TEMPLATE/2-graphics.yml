@@ -33,15 +33,15 @@ body:
     id: release
     attributes:
       label: Scorpion EMU release or commit
-      description: F3 shows it on the panel (BUILD ...).
-      placeholder: 0.2.2
+      description: The launcher's title bar shows it.
+      placeholder: 0.3.0
     validations:
       required: true
   - type: textarea
     id: settings
     attributes:
       label: Settings
-      description: Series X or S, resolution, DLSS mode, frame generation, ray tracing, and anything else you changed in F1.
+      description: Series X or S, resolution, DLSS mode, frame generation, ray tracing, and anything else you changed in the game's menu (F10).
   - type: textarea
     id: logs
     attributes:

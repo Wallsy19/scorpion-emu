@@ -2,6 +2,9 @@
 //! with Start menu and desktop shortcuts and an entry in Windows' installed apps.
 #![windows_subsystem = "windows"]
 
+#[path = "../../src/logo.rs"]
+mod logo;
+
 use eframe::egui::{self, Color32, RichText};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -25,7 +28,7 @@ fn main() -> eframe::Result {
         }
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: logo::on_window(egui::ViewportBuilder::default())
             .with_title(format!("{APP} Setup {VERSION} (WIP)"))
             .with_inner_size([620.0, 520.0])
             .with_resizable(false),
@@ -33,7 +36,7 @@ fn main() -> eframe::Result {
     };
     eframe::run_native("Scorpion AIO Launcher Setup", options, Box::new(|cc| {
         cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
-        let mut setup = Setup::new();
+        let mut setup = Setup::new(&cc.egui_ctx);
         setup.result = failed;
         Ok(Box::new(setup))
     }))
@@ -137,14 +140,15 @@ struct Setup {
     menu: bool,
     result: Option<Result<PathBuf, String>>,
     upgrade: bool,
+    logo: Option<egui::TextureHandle>,
 }
 
 impl Setup {
-    fn new() -> Self {
+    fn new(ctx: &egui::Context) -> Self {
         let before = installed_before();
         let upgrade = before.is_some();
         let dir = before.unwrap_or_else(|| env_path("LOCALAPPDATA").join("Programs").join(APP));
-        Setup { dir: dir.display().to_string(), desk: true, menu: true, result: None, upgrade }
+        Setup { dir: dir.display().to_string(), desk: true, menu: true, result: None, upgrade, logo: logo::texture(ctx) }
     }
 }
 
@@ -152,6 +156,9 @@ impl eframe::App for Setup {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::Frame::central_panel(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
+                if let Some(t) = &self.logo {
+                    ui.image((t.id(), egui::vec2(48.0, 48.0)));
+                }
                 ui.label(RichText::new(format!("{APP} Setup")).size(24.0).strong());
                 ui.label(RichText::new(" WORK IN PROGRESS ").background_color(Color32::from_rgb(235, 190, 80)).color(Color32::BLACK).strong());
             });

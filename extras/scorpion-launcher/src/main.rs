@@ -4,6 +4,7 @@
 
 mod engine;
 mod install;
+mod logo;
 mod mods;
 mod preload;
 mod report;
@@ -51,7 +52,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: logo::on_window(egui::ViewportBuilder::default())
             .with_title(format!("Scorpion AIO Launcher {VERSION} (WIP)"))
             .with_inner_size([900.0, 700.0])
             .with_min_inner_size([700.0, 500.0]),
@@ -712,6 +713,7 @@ struct App {
     preload_start: std::time::Instant,
     picture: Option<PathBuf>,
     picture_tex: Option<egui::TextureHandle>,
+    logo: Option<egui::TextureHandle>,
     picture_note: Option<String>,
     /// The emulator's console window shown (console=1 in launcher.txt; hidden by default), a stop
     /// the player asked for (not reported as a crash), and when it is no longer waited for.
@@ -774,6 +776,7 @@ impl App {
             preload_start: std::time::Instant::now(),
             picture: load_list("preload_picture").into_iter().next(),
             picture_tex: None,
+            logo: logo::texture(ctx),
             picture_note: None,
             show_console: std::fs::read_to_string(launcher_file()).unwrap_or_default().lines().any(|l| l.trim() == "console=1"),
             stopped_by_user: false,
@@ -1112,6 +1115,9 @@ impl eframe::App for App {
 impl App {
     fn body(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            if let Some(t) = &self.logo {
+                ui.image((t.id(), egui::vec2(48.0, 48.0)));
+            }
             ui.label(RichText::new("Scorpion AIO Launcher").size(28.0).strong());
             ui.label(RichText::new(" WORK IN PROGRESS ").background_color(Level::Warn.color()).color(Color32::BLACK).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

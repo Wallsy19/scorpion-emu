@@ -34,6 +34,13 @@ by the project owner's decision (2026-11-23), entered as an exception in
 repository's licence does not cover them. Nothing else of this kind is
 accepted.
 
+## The logo
+
+`extras/scorpion-launcher/scorpion.ico` is the project's own logo, the icon of
+the launcher and its setup. It is the owner's picture and holds nothing from the
+game. Picture files are refused otherwise, so it has an entry of its own in
+`xtask/src/policy.rs` (owner's decision, 2026-12-27).
+
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the
