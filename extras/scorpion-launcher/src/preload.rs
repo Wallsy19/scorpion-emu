@@ -1,61 +1,48 @@
-//! The preload screen: how far the emulator's preload is (`preload-progress.txt`,
-//! which `victory preload` rewrites twice a second in its settings folder), drawn
-//! over a picture: one the player picked on their own PC, or ours, drawn here.
-//! No picture is shipped with the launcher.
+//! The preload screen: how far preparing the shaders is (the engine's `prepare-shaders`
+//! says `PROGRESS done/total` as it goes), drawn over a picture: one the player picked on
+//! their own PC, or ours, drawn here. No picture is shipped with the launcher.
 
 use std::path::Path;
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke};
 
-/// The file `victory preload` writes (its `progress::FILE`).
-pub const FILE: &str = "preload-progress.txt";
-
-/// One reading of the file.
+/// How far it is, after how many seconds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Progress {
-    pub step: u32,
-    pub steps: u32,
-    pub title: String,
     pub done: u64,
     pub total: u64,
-    pub detail: String,
     pub elapsed: f64,
-    pub updated: u64,
+}
+
+/// The two numbers of a `PROGRESS done/total` line; none of any other.
+pub fn counted(line: &str) -> Option<(u64, u64)> {
+    let (done, total) = line.trim().strip_prefix("PROGRESS ")?.split_once('/')?;
+    Some((done.trim().parse().ok()?, total.trim().parse().ok()?))
+}
+
+/// `1234567` as `1,234,567`.
+fn grouped(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl Progress {
-    pub fn parse(text: &str) -> Option<Self> {
-        let mut p = Progress::default();
-        for line in text.lines() {
-            let Some((k, v)) = line.split_once(' ') else { continue };
-            match k {
-                "step" => p.step = v.trim().parse().ok()?,
-                "steps" => p.steps = v.trim().parse().ok()?,
-                "title" => p.title = v.trim().to_owned(),
-                "done" => p.done = v.trim().parse().ok()?,
-                "total" => p.total = v.trim().parse().ok()?,
-                "detail" => p.detail = v.trim().to_owned(),
-                "elapsed" => p.elapsed = v.trim().parse().ok()?,
-                "updated" => p.updated = v.trim().parse().ok()?,
-                _ => {}
-            }
-        }
-        (p.step > 0 && p.steps > 0).then_some(p)
-    }
-
-    /// The file in `home`, if a preload wrote it in the last minute (one that
-    /// was stopped leaves its last reading behind).
-    pub fn read(home: &Path) -> Option<Self> {
-        let p = Self::parse(&std::fs::read_to_string(home.join(FILE)).ok()?)?;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        (now.saturating_sub(p.updated) <= 60).then_some(p)
+    fn detail(&self) -> String {
+        if self.total == 0 { "Looking for the game's shaders".to_owned() } else { format!("{} of {} shaders", grouped(self.done), grouped(self.total)) }
     }
 
     pub fn share(&self) -> f32 {
         if self.total == 0 { 0.0 } else { (self.done as f64 / self.total as f64).clamp(0.0, 1.0) as f32 }
     }
 
-    /// Seconds left in this step at its pace so far, once it has one.
+    /// Seconds left at its pace so far, once it has one.
     pub fn time_left(&self) -> Option<f64> {
         (self.done > 0 && self.done < self.total && self.elapsed >= 5.0)
             .then(|| self.elapsed * (self.total - self.done) as f64 / self.done as f64)
@@ -182,14 +169,13 @@ pub fn paint_cover(painter: &egui::Painter, rect: Rect, texture: &egui::TextureH
 
 /// The screen's text and bar over the picture, in `ui` (a child of the card).
 pub fn show_text(ui: &mut egui::Ui, p: &Progress) {
-    ui.label(RichText::new("Preloading shaders").size(30.0).strong().color(Color32::WHITE));
-    ui.label(RichText::new(format!("Step {} of {}: {}", p.step, p.steps, p.title)).size(18.0).color(Color32::WHITE));
+    ui.label(RichText::new("Preparing shaders").size(30.0).strong().color(Color32::WHITE));
     ui.add_space(8.0);
     let pct = p.share() * 100.0;
     ui.add(egui::ProgressBar::new(p.share()).desired_height(22.0).text(RichText::new(format!("{pct:.0}%")).strong()).fill(Color32::from_rgb(255, 94, 91)));
     ui.add_space(4.0);
     let left = p.time_left().map_or_else(|| "working out the time left".to_owned(), said);
-    ui.label(RichText::new(format!("{}  ·  {left}", p.detail)).size(15.0).color(Color32::WHITE));
+    ui.label(RichText::new(format!("{}  ·  {left}", p.detail())).size(15.0).color(Color32::WHITE));
     ui.add_space(6.0);
     ui.label(
         RichText::new("The game starts by itself when this is done. Stopped (Stop, below), what is done is kept and the next preload goes on from there.")
@@ -203,17 +189,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_what_victory_preload_writes() {
-        let p = Progress::parse(
-            "step 2\nsteps 3\ntitle Building the pipelines\ndone 1234\ntotal 5000\ndetail 1,234 of 5,000 pipelines\nelapsed 60\nupdated 99\n",
-        )
-        .unwrap();
-        assert_eq!((p.step, p.steps, p.done, p.total, p.updated), (2, 3, 1234, 5000, 99));
-        assert_eq!(p.title, "Building the pipelines");
-        assert_eq!(p.detail, "1,234 of 5,000 pipelines");
+    fn reads_what_the_engine_says_while_it_prepares() {
+        assert_eq!(counted("PROGRESS 1234/5000"), Some((1234, 5000)));
+        assert_eq!(counted("PROGRESS 0/0\r"), Some((0, 0)));
+        for other in ["prepared     10/10 shaders (0 cached)", "PROGRESS x/5", "PROGRESS 5", ""] {
+            assert_eq!(counted(other), None, "{other}");
+        }
+        let p = Progress { done: 1234, total: 5000, elapsed: 60.0 };
+        assert_eq!(p.detail(), "1,234 of 5,000 shaders");
         assert!((p.share() - 0.2468).abs() < 1e-4);
         assert!((p.time_left().unwrap() - 60.0 * 3766.0 / 1234.0).abs() < 1e-6);
-        assert_eq!(Progress::parse("nothing here"), None);
+        assert_eq!((Progress::default().share(), Progress::default().time_left()), (0.0, None));
+        assert_eq!((grouped(7), grouped(1_234_567)), ("7".to_owned(), "1,234,567".to_owned()));
         assert_eq!(said(30.0), "under a minute left");
         assert_eq!(said(600.0), "about 10 min left");
     }

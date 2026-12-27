@@ -2,6 +2,7 @@
 //! fetches what the emulator needs and starts it. Source in extras/scorpion-launcher of the emulator repository (GPL-3.0-or-later).
 #![windows_subsystem = "windows"]
 
+mod engine;
 mod install;
 mod mods;
 mod preload;
@@ -11,16 +12,16 @@ mod uninstall;
 mod update;
 
 use eframe::egui::{self, Color32, RichText};
+use engine::{Place, Run};
 use specs::{GpuKind, Specs};
 use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const GAME_EXE: &str = "game_scarlett_master.exe";
-const EMU_EXE: &str = "victory.exe";
 const NO_WINDOW: u32 = 0x0800_0000;
 const NEW_CONSOLE: u32 = 0x0000_0010;
 const REPO: &str = "https://github.com/Wallsy19/scorpion-emu";
@@ -33,50 +34,16 @@ const KOFI_RED: Color32 = Color32::from_rgb(255, 94, 91);
 fn open_link(url: &str) {
     let _ = Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn();
 }
-/// The emulator (Scorpion EMU, GPL-3.0, source at REPO), carried inside this exe.
-static EMULATOR: &[u8] = include_bytes!("../emulator/victory.exe");
-/// The same emulator as its debug build (`--features diagnostics`), for Dev launch. Unpacked beside
-/// the other, so both use the same mods, Direct3D files and preloaded shaders.
-static EMULATOR_DEV: &[u8] = include_bytes!("../emulator/victory-dev.exe");
-const DEV_EXE: &str = "victory-dev.exe";
-/// The mod menu (F4 in game), loaded by the emulator from beside it or `VICTORY_MENU_PLUGIN`.
-static MOD_MENU: &[u8] = include_bytes!("../emulator/scorpion-menu.dll");
-const MENU_DLL: &str = "scorpion-menu.dll";
+
 /// What this version brings, shown under "What's new" (open the first time it starts).
-const NEWS: [&str; 4] = [
-    "0.2.2: Dev launch runs as fast as PLAY now (it timed the graphics card at every step, which cost about a quarter of its time). From 0.2.1: the night city about twice as fast.",
-    "No new preload: the shaders are the same as in 0.2.0.",
-    "From 0.2.0: reflections without squares or daylight blotches, and Ray tracing under Settings (RTX cards; slow and unfinished, off unless you turn it on).",
+const NEWS: [&str; 5] = [
+    "0.3.0: a new engine. PLAY and Dev launch now run Scorpion on VODKA's engine, with our own changes for cards with little memory. Thank you to VODKA's authors.",
+    "Everything lies in one storage folder: prepared shaders, saves, settings and mods (see Game and emulator). One you already have is found and used as it is, so nothing is prepared twice.",
+    "Mods install to where this engine loads them, and the build made for it is picked. Mods of the older Scorpion stay in its own folder: install those you want again from the list.",
+    "The game has its own settings menu: F10. The launcher shows the same settings and changes only what you change here.",
     "Questions or ideas? The project has Discussions on GitHub. Something wrong in the game? Start it with Dev launch, then press Report a problem.",
 ];
 
-/// Writes `bytes` to `file` unless it holds them already.
-fn unpack(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let same = std::fs::metadata(file).is_ok_and(|m| m.len() == bytes.len() as u64) && std::fs::read(file).is_ok_and(|b| b == bytes);
-    if !same {
-        let part = file.with_extension("part");
-        std::fs::write(&part, bytes)?;
-        std::fs::rename(&part, file)?;
-    }
-    Ok(())
-}
-
-/// Puts the carried debug build beside the emulator (`emulator`). Returns its path.
-fn unpack_dev(emulator: &Path) -> std::io::Result<PathBuf> {
-    let exe = emulator.with_file_name(DEV_EXE);
-    unpack(&exe, EMULATOR_DEV)?;
-    Ok(exe)
-}
-
-/// Puts the carried emulator where it runs from (again if it changed). Returns its path.
-fn unpack_emulator() -> std::io::Result<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("ScorpionLauncher").join("emulator");
-    std::fs::create_dir_all(&dir)?;
-    unpack(&dir.join(MENU_DLL), MOD_MENU)?;
-    let exe = dir.join(EMU_EXE);
-    unpack(&exe, EMULATOR)?;
-    Ok(exe)
-}
 
 fn main() -> eframe::Result {
     if std::env::args().any(|a| a == "--uninstall") {
@@ -95,57 +62,64 @@ fn main() -> eframe::Result {
 
 // ---------------------------------------------------------------- settings
 
-/// The choices the emulator's F1 menu keeps, plus the switches given at each start.
-#[derive(Clone, PartialEq)]
+/// The choices of the Settings section. All but the console and the keyboard are the game's own
+/// menu's (F10), by its names and values.
+#[derive(Clone, PartialEq, Debug)]
 struct Choice {
     series_s: bool,
-    res: &'static str,
-    dlss: &'static str,
-    framegen: u32,
-    fg_type: &'static str,
-    fps: u32,
-    hair: bool,
-    mod_menu: bool,
-    /// The game's own network open (`VICTORY_NET=1`), for multiplayer mods that use it.
-    net: bool,
-    /// Hardware ray tracing (`VICTORY_HW_RT=1`): the game's ray-traced light and reflections on the
-    /// card's RT cores. Off by default; kept in launcher.txt (`ray_tracing=1`).
-    ray_tracing: bool,
-    display: String,
+    upscaler: String,
+    upscaler_mode: String,
+    frame_generation: String,
+    frame_generator: String,
+    frame_rate: String,
+    display_mode: String,
+    keyboard: bool,
 }
+
+impl Choice {
+    /// The settings file's keys and their values.
+    fn ini(&self) -> [(&'static str, &str); 6] {
+        [
+            ("upscaler", &self.upscaler),
+            ("upscaler_mode", &self.upscaler_mode),
+            ("frame_generation", &self.frame_generation),
+            ("frame_generator", &self.frame_generator),
+            ("frame_rate", &self.frame_rate),
+            ("display_mode", &self.display_mode),
+        ]
+    }
+
+    /// The player's own choices: their settings file and switches in `place`, else `rec`.
+    fn of(place: &Place, rec: &Choice, series_s: Option<bool>) -> Choice {
+        let mut c = Choice { series_s: series_s.unwrap_or(rec.series_s), keyboard: engine::keyboard(place), ..rec.clone() };
+        if let Ok(text) = std::fs::read_to_string(place.settings()) {
+            let have = engine::read_settings(&text);
+            let get = |k: &str| have.get(k).cloned().unwrap_or_else(|| "default".into());
+            c.upscaler = get("upscaler");
+            c.upscaler_mode = get("upscaler_mode");
+            c.frame_generation = get("frame_generation");
+            c.frame_generator = get("frame_generator");
+            c.frame_rate = get("frame_rate");
+            c.display_mode = get("display_mode");
+        }
+        c
+    }
+}
+
+/// What a card of 6 GB or less starts with besides: as tested on one.
+const FIRST_ON_SMALL_CARDS: [(&str, &str); 2] = [("texture_detail", "2 levels down"), ("draw_scale", "70%")];
 
 /// How the game is started.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Start {
-    /// For playing: errors alone are logged, nothing of the debugging is on the picture.
+    /// For playing.
     Play,
-    /// [`Start::Play`] once every shader is made.
+    /// [`Start::Play`] once every shader is prepared.
     Preload,
-    /// The debug build with all it can tell, for finding a problem and reporting it.
+    /// The same program with its console window, the numbers on the picture and a fuller log, for
+    /// finding a problem and reporting it.
     Dev,
 }
-
-/// The switches of a start for playing: what stopped it is still written down, and no more.
-const PLAY_SETS: [&str; 3] = [PLAY_LOG, "VICTORY_ADVISOR=0", "VICTORY_PANEL=0"];
-/// Marks the log of a start for playing ([`report::make`] passes it over: there is nothing in it).
-const PLAY_LOG: &str = "VICTORY_LOG=error";
-/// Dev launch's log: all of it but the four parts that name every texture and frame (90 MB a minute
-/// between them, 2026-12-15: a report's last 5 MB were the last few seconds).
-const DEV_LOG: &str =
-    "VICTORY_LOG=debug,victory_gpu::draw=info,victory_gpu::frame=info,victory_gpu::resource=info,victory_gpu::texture=info";
-/// Dev launch's: the log, what limits the frame rate and the numbers on the picture, the
-/// card's time by pipeline (in one frame of sixteen: timed in every frame it cost the card about
-/// a quarter of its time, so Dev launch ran slower than PLAY until 2026-12-17), barrier counts,
-/// and every thread's stack if the game stops itself.
-const DEV_SETS: [&str; 7] = [
-    DEV_LOG,
-    "VICTORY_ADVISOR=1",
-    "VICTORY_PANEL=1",
-    "VICTORY_FPS_LINE=1",
-    "VICTORY_CARD_METER_PIPELINES=1",
-    "VICTORY_BARRIER_STATS=1",
-    "VICTORY_STACKS_AT_KILL=1",
-];
 
 /// How the Mods section orders PortWatch's list.
 #[derive(Clone, Copy, PartialEq)]
@@ -218,10 +192,12 @@ fn short(text: &str, max: usize) -> String {
     format!("{}\u{2026}", cut.trim_end_matches([',', '.', ';', ':', ' ']))
 }
 
-const DLSS_MODES: [&str; 6] =["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
-const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
-const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
-const FPS_CAPS: [u32; 4] = [30, 60, 120, 1000];
+const UPSCALERS: [&str; 4] = ["default", "dlss", "fsr", "off"];
+const UPSCALER_MODES: [&str; 7] = ["default", "native", "ultra quality", "quality", "balanced", "performance", "ultra performance"];
+const FRAME_GENERATIONS: [&str; 5] = ["default", "off", "2x", "3x", "4x"];
+const FRAME_GENERATORS: [&str; 3] = ["default", "dlss", "fsr"];
+const FRAME_RATES: [&str; 6] = ["default", "20", "30", "40", "60", "120"];
+const DISPLAY_MODES: [&str; 3] = ["default", "borderless", "windowed"];
 
 /// Dark mode on (the launcher's own setting, kept in theme.txt).
 static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -279,31 +255,29 @@ impl Level {
     }
 }
 
+/// The card's memory in whole GB.
+fn vram_gb(s: &Specs) -> u64 {
+    (s.vram_mb + 512) / 1024
+}
+
 /// The best settings known for this PC today. A first guess from tests on one RTX 2060:
 /// it needs reports from other PCs.
 fn recommend(s: &Specs) -> (Choice, Vec<(Level, String)>) {
-    let vram = (s.vram_mb + 512) / 1024;
+    let vram = vram_gb(s);
     let mut notes = Vec::new();
     let kind = s.gpu_kind();
-    let (series_s, dlss, framegen, fg_type) = match kind {
-        GpuKind::NvidiaRtx(generation) => {
-            let dlss = match vram {
-                0..=6 => "performance",
-                7..=9 => "balanced",
-                _ => "quality",
-            };
-            let series_s = !(vram >= 16 && generation >= 40);
-            let fg = if generation >= 40 { "auto" } else { "fsr" };
-            (series_s, dlss, 2, fg)
-        }
-        GpuKind::NvidiaGtx | GpuKind::NvidiaGtxOld | GpuKind::Other => (true, "off", 0, "auto"),
+    let (series_s, upscaler, framegen, generator) = match kind {
+        GpuKind::NvidiaRtx(g) if g >= 40 => (vram < 16, "dlss", "2x", "dlss"),
+        GpuKind::NvidiaRtx(_) => (true, "dlss", "2x", "fsr"),
+        GpuKind::NvidiaGtx | GpuKind::NvidiaGtxOld | GpuKind::Other => (true, "fsr", "off", "default"),
     };
+    let mode = if vram < 10 { "balanced" } else { "quality" };
     match kind {
         GpuKind::NvidiaRtx(g) if g >= 40 => notes.push((Level::Good, "RTX 40/50: DLSS upscaling and DLSS frame generation.".into())),
-        GpuKind::NvidiaRtx(_) => notes.push((Level::Good, "RTX card: DLSS upscaling, with AMD FSR 3 frame generation (DLSS frame generation needs RTX 40 or later).".into())),
-        GpuKind::NvidiaGtx => notes.push((Level::Warn, "GTX 16 card: it runs, without DLSS, frame generation or ray tracing. Expect a low frame rate.".into())),
+        GpuKind::NvidiaRtx(_) => notes.push((Level::Good, "RTX card: DLSS upscaling, with AMD FSR frame generation (DLSS frame generation needs RTX 40 or later).".into())),
+        GpuKind::NvidiaGtx => notes.push((Level::Warn, "GTX 16 card: no DLSS and no ray tracing. AMD FSR upscales instead. Expect a low frame rate.".into())),
         GpuKind::NvidiaGtxOld => notes.push((Level::Bad, "GTX 10 card or older: it cannot run the game, which draws with mesh shaders these cards lack. A GTX 16 or RTX card is needed.".into())),
-        GpuKind::Other => notes.push((Level::Bad, "This build is made for NVIDIA cards. Other cards may not start it or may draw wrong.".into())),
+        GpuKind::Other => notes.push((Level::Warn, "Not an NVIDIA card: this build has only been tested on NVIDIA. It may not start or may draw wrong.".into())),
     }
     match vram {
         0..=5 => notes.push((Level::Bad, format!("{vram} GB of video memory: below the 6 GB it was tested on."))),
@@ -312,117 +286,113 @@ fn recommend(s: &Specs) -> (Choice, Vec<(Level, String)>) {
     }
     let ram = s.ram_gb.round() as u64;
     match ram {
-        0..=15 => notes.push((Level::Bad, format!("{ram} GB RAM: the emulator uses about 23 GB in busy areas. It will likely stall or crash."))),
+        0..=15 => notes.push((Level::Bad, format!("{ram} GB RAM: too little for busy areas. It will likely stall or crash."))),
         16..=30 => notes.push((Level::Warn, format!("{ram} GB RAM: below the 32 GB it was tested on. Close other programs; the page file will be used."))),
         _ => notes.push((Level::Good, format!("{ram} GB RAM."))),
     }
     if s.threads < 12 {
         notes.push((Level::Warn, format!("{} CPU threads: the emulator likes 12 or more (6 cores).", s.threads)));
     }
-    if s.win_build < 22000 {
-        notes.push((Level::Note, "Windows 10: needs Microsoft's newer Direct3D 12 runtime (in Requirements below).".into()));
-    }
-    let res = if !series_s && s.disp_h >= 2160 { "4k" } else { "1440" };
-    let hair = vram >= 12 && matches!(kind, GpuKind::NvidiaRtx(g) if g >= 40);
-    let display = if s.disp_w > 0 { format!("{}x{}", s.disp_w, s.disp_h) } else { "1920x1080".into() };
-    (Choice { series_s, res, dlss, framegen, fg_type, fps: 1000, hair, mod_menu: true, net: false, ray_tracing: false, display }, notes)
+    let choice = Choice {
+        series_s,
+        upscaler: upscaler.into(),
+        upscaler_mode: mode.into(),
+        frame_generation: framegen.into(),
+        frame_generator: generator.into(),
+        frame_rate: "default".into(),
+        display_mode: "default".into(),
+        keyboard: true,
+    };
+    (choice, notes)
 }
 
-/// The emulator's settings folder (`VICTORY_HOME`, else %LOCALAPPDATA%\victory).
-fn victory_home() -> PathBuf {
-    if let Some(h) = std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(h);
-    }
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("victory")
+/// The data folder of the engine Scorpion had until 0.2 (its saves are brought along once).
+fn old_data() -> PathBuf {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("VICTORY_DATA_DIR")
+        .or_else(|| var("VICTORY_HOME").map(|h| h.join("data")))
+        .unwrap_or_else(|| var("LOCALAPPDATA").unwrap_or_default().join("victory").join("data"))
 }
 
-/// Series S scene height for each DLSS mode (the emulator keeps the two matched).
-fn s_res(dlss: &str) -> &'static str {
-    match dlss {
-        "balanced" => "626",
-        "performance" => "540",
-        "ultraperformance" => "360",
-        _ => "720",
+/// The storage folder: the one saved, else one made earlier, else a new one where there is room.
+fn storage(saved: Option<PathBuf>, say: &mut Vec<String>) -> Place {
+    if let Some(s) = saved {
+        if s.is_dir() {
+            return Place::new(s);
+        }
+        say.push(format!("The storage folder {} is not there (is its drive connected?).", s.display()));
+    }
+    let drives = specs::fixed_drives();
+    if let Some(p) = engine::find(&drives) {
+        say.push(format!("Found your storage folder {}: its shaders, saves, settings and mods are used as they are.", p.root.display()));
+        return p;
+    }
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+    engine::default_place(&local, &drives, engine::free)
+}
+
+/// Puts the carried build into `place`, and the older Scorpion's saves if it has none. Returns the program.
+fn settle(place: &Place, say: &mut Vec<String>) -> Option<PathBuf> {
+    let exe = match engine::unpack(place) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            say.push(format!("Could not put the emulator into {}: {e}", place.play().display()));
+            Some(place.exe()).filter(|p| p.is_file())
+        }
+    };
+    match engine::bring_saves(place, &old_data()) {
+        Ok(0) => {}
+        Ok(n) => say.push(format!("Your saves of the older Scorpion were copied here ({n} files; the old ones stay where they are).")),
+        Err(e) => say.push(format!("Could not copy the older Scorpion's saves: {e}")),
+    }
+    exe
+}
+
+/// The storage folder a player means by `dir`: itself, or the one its `cache` or `play` folder is in.
+fn storage_of(dir: &Path) -> Place {
+    let inner = dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("cache") || n.eq_ignore_ascii_case("play"));
+    match dir.parent().filter(|_| inner).map(Place::new) {
+        Some(p) if p.prepared().is_some() || p.exe().is_file() => p,
+        _ => Place::new(dir),
     }
 }
 
-/// Writes the choices into the emulator's menu file, which wins over start options.
-fn write_menu(c: &Choice) -> std::io::Result<()> {
-    let home = victory_home();
-    std::fs::create_dir_all(&home)?;
-    let file = home.join("victory-settings.txt");
-    let old = std::fs::read_to_string(&file).unwrap_or_default();
-    let backup = home.join("victory-settings.before-launcher.txt");
-    if !old.is_empty() && !backup.exists() {
-        std::fs::write(&backup, &old)?;
+/// Starts the game. Its log is `log`: written by the engine itself if it has a console `window`.
+fn start_game(run: &Run, log: &Path, window: bool) -> std::io::Result<Child> {
+    let mut c = run.command(run.play_args());
+    if window {
+        c.env("LARP_LOG_FILE", log).creation_flags(NEW_CONSOLE);
+    } else {
+        // With no window it has no one to answer its questions either, so its input is empty.
+        let out = std::fs::File::create(log)?;
+        c.stdout(out.try_clone()?).stderr(out).stdin(Stdio::null()).creation_flags(NO_WINDOW);
     }
-    let ours = [
-        ("VICTORY_MENU_CONSOLE", if c.series_s { "series-s" } else { "series-x" }.to_string()),
-        ("VICTORY_MENU_RES", c.res.to_string()),
-        ("VICTORY_MENU_DLSS", c.dlss.to_string()),
-        ("VICTORY_MENU_S_RES", s_res(c.dlss).to_string()),
-        ("VICTORY_MENU_FRAMEGEN", c.framegen.to_string()),
-        ("VICTORY_MENU_FG_TYPE", c.fg_type.to_string()),
-        ("VICTORY_MENU_FPS", c.fps.to_string()),
-    ];
-    let mut out: Vec<String> = old
-        .lines()
-        .filter(|l| !ours.iter().any(|(k, _)| l.split_once('=').is_some_and(|(n, _)| n.trim() == *k)))
-        .map(str::to_owned)
-        .collect();
-    out.extend(ours.iter().map(|(k, v)| format!("{k}={v}")));
-    std::fs::write(&file, out.join("\r\n") + "\r\n")
+    c.spawn()
 }
 
-/// The start's command line after `victory.exe`.
-fn play_args(game: &Path, c: &Choice, start: Start, bridge: &[PathBuf]) -> Vec<String> {
-    let mut a = vec!["play".to_string(), game.to_string_lossy().into_owned()];
-    if c.series_s {
-        a.push("--series-s".into());
+/// Starts preparing every shader; how far it is comes back as [`Msg::Progress`].
+fn start_preparing(run: &Run, log: &Path, tx: Sender<Msg>, ctx: egui::Context) -> std::io::Result<Child> {
+    let mut child = run
+        .command(run.prepare_args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(log)?)
+        .creation_flags(NO_WINDOW)
+        .spawn()?;
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let m = match preload::counted(&line) {
+                    Some((done, total)) => Msg::Progress(done, total),
+                    None if line.trim().is_empty() => continue,
+                    None => Msg::Line(line),
+                };
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            }
+        });
     }
-    a.extend(["--res".into(), c.res.into(), "--dlss".into(), c.dlss.into(), "--fg-type".into(), c.fg_type.into()]);
-    if c.framegen >= 2 {
-        a.extend(["--framegen".into(), c.framegen.to_string()]);
-    }
-    a.extend(["--fps".into(), c.fps.to_string()]);
-    let mut sets = vec![
-        format!("VICTORY_DISPLAY_MODE={}", c.display),
-        "VICTORY_CARD_BUFFERS_MIN_KB=64".into(),
-        "VICTORY_CARD_AWAKE=0".into(),
-        "VICTORY_ALLOCATOR_TRIM=1".into(),
-        "VICTORY_BUDGET_PACK=1".into(),
-        "VICTORY_GUARD_HOT=50".into(),
-        "VICTORY_AHEAD_GAP_KB=65536".into(),
-    ];
-    if c.hair {
-        sets.push("VICTORY_THIN=0".into());
-    }
-    if c.net {
-        sets.push("VICTORY_NET=1".into());
-    }
-    if c.ray_tracing {
-        sets.push("VICTORY_HW_RT=1".into());
-    }
-    // Other emulators whose mods load in ours, where they are.
-    let from: Vec<String> = bridge.iter().filter(|p| p.is_file()).map(|p| p.display().to_string()).collect();
-    if !from.is_empty() {
-        sets.push(format!("VICTORY_MODS_FROM={}", from.join(";")));
-    }
-    let dll = launcher_file().with_file_name("emulator").join(MENU_DLL);
-    if !c.mod_menu {
-        sets.push("VICTORY_MENU_PLUGIN=0".into());
-    } else if dll.is_file() {
-        sets.push(format!("VICTORY_MENU_PLUGIN={}", dll.display()));
-    }
-    let mode: &[&str] = if start == Start::Dev { &DEV_SETS } else { &PLAY_SETS };
-    sets.extend(mode.iter().map(|s| s.to_string()));
-    for s in sets {
-        a.extend(["--set".into(), s]);
-    }
-    if start == Start::Preload {
-        a.push("--preload".into());
-    }
-    a
+    Ok(child)
 }
 
 // ---------------------------------------------------------------- saved paths
@@ -431,16 +401,20 @@ fn launcher_file() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("ScorpionLauncher").join("launcher.txt")
 }
 
-fn load_paths() -> (Option<PathBuf>, Option<PathBuf>) {
+/// The game, the player's own build of the engine and the storage folder, as saved.
+fn load_paths() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+    let get = |k: &str| load_list(k).into_iter().next();
+    (get("game").filter(|p| p.is_file()), get("engine").filter(|p| p.is_file()), get("storage"))
+}
+
+/// The console profile last chosen (`console_profile` in launcher.txt).
+fn console_saved() -> Option<bool> {
     let text = std::fs::read_to_string(launcher_file()).unwrap_or_default();
-    let get = |k: &str| {
-        text.lines()
-            .filter_map(|l| l.split_once('='))
-            .find(|(n, _)| *n == k)
-            .map(|(_, v)| PathBuf::from(v.trim()))
-            .filter(|p| p.is_file())
-    };
-    (get("game"), get("emulator"))
+    text.lines().find_map(|l| match l.trim() {
+        "console_profile=series-s" => Some(true),
+        "console_profile=series-x" => Some(false),
+        _ => None,
+    })
 }
 
 /// Rewrites launcher.txt's `keys` with `lines`, keeping its other lines.
@@ -462,21 +436,6 @@ fn save_keys(keys: &[&str], lines: Vec<String>) {
     let _ = std::fs::write(f, t);
 }
 
-fn save_paths(game: &Option<PathBuf>, emu: &Option<PathBuf>) {
-    let mut lines = Vec::new();
-    if let Some(g) = game {
-        lines.push(format!("game={}", g.display()));
-    }
-    if let Some(e) = emu {
-        lines.push(format!("emulator={}", e.display()));
-    }
-    save_keys(&["game", "emulator"], lines);
-}
-
-/// Ray tracing as last chosen (`ray_tracing=1` in launcher.txt).
-fn ray_tracing_saved() -> bool {
-    std::fs::read_to_string(launcher_file()).unwrap_or_default().lines().any(|l| l.trim() == "ray_tracing=1")
-}
 
 /// launcher.txt's paths under `key` (one line each).
 fn load_list(key: &str) -> Vec<PathBuf> {
@@ -499,6 +458,8 @@ enum Msg {
     Found(PathBuf),
     SearchDone,
     JobDone(String, bool),
+    /// Shaders prepared so far, of how many.
+    Progress(u64, u64),
     /// A newer release is on GitHub.
     UpdateFound(update::Release),
     /// Its setup is downloaded and its SHA-256 checked.
@@ -506,8 +467,6 @@ enum Msg {
     UpdateFailed(String),
     /// PortWatch's mod list, or why it could not be fetched.
     Mods(Result<Vec<mods::Mod>, String>),
-    /// Other emulators found on this PC.
-    Others(Vec<mods::Other>),
     /// What Install would do for a mod, or why it can't.
     Plan(String, Result<install::Plan, String>),
     /// A mod installed (or removed), or why not.
@@ -671,32 +630,39 @@ struct Need {
     job: &'static str,
 }
 
-fn needs(s: &Specs, emu: Option<&Path>) -> Vec<Need> {
-    let home = victory_home();
-    let d3d12 = emu.and_then(Path::parent).is_some_and(|d| d.join("D3D12").join("D3D12Core.dll").is_file());
-    let dlss = home.join("nvidia-sdk").join("Streamline").join("bin").join("x64").join("sl.interposer.dll").is_file();
-    let fsr_dir = home.join("amd-fidelityfx");
-    let fsr = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"].iter().all(|f| fsr_dir.join(f).is_file());
-    let rtx = matches!(s.gpu_kind(), GpuKind::NvidiaRtx(_));
+/// What a start needs in `play` (the program's folder) and on this PC.
+fn needs(s: &Specs, play: Option<&Path>) -> Vec<Need> {
+    let have = |id: &str| play.is_some_and(|p| engine::has(id, p));
+    let (rtx, rtx40) = match s.gpu_kind() {
+        GpuKind::NvidiaRtx(g) => (true, g >= 40),
+        _ => (false, false),
+    };
     vec![
         Need { name: "Visual C++ runtime", why: "Microsoft's runtime the emulator is built with", have: specs::has_vc_runtime(), needed: true, job: "vc" },
-        Need { name: "Direct3D 12 runtime", why: "Microsoft's newer D3D12 (Windows 10 only, ~22 MB)", have: d3d12, needed: s.win_build < 22000, job: "get-d3d12" },
-        Need { name: "NVIDIA DLSS files", why: "DLSS upscaling and frame generation (RTX, ~70 MB)", have: dlss, needed: rtx, job: "get-dlss" },
-        Need { name: "AMD FSR 3 files", why: "frame generation on RTX 20/30 (~30 MB)", have: fsr, needed: rtx, job: "get-fsr" },
+        Need { name: "Direct3D 12 runtime", why: "Microsoft's newer Direct3D 12", have: have("d3d12"), needed: true, job: "d3d12" },
+        Need { name: "NVIDIA DLSS", why: "DLSS upscaling (RTX, 56 MB)", have: have("dlss"), needed: rtx, job: "dlss" },
+        Need { name: "NVIDIA Streamline", why: "DLSS frame generation (RTX 40 and later)", have: have("streamline"), needed: rtx40, job: "streamline" },
+        Need { name: "AMD FSR", why: "FSR upscaling and frame generation (83 MB)", have: have("fsr"), needed: !rtx40, job: "fsr" },
     ]
 }
 
 /// Runs one requirement's job.
-fn do_job(tx: &Sender<Msg>, ctx: &egui::Context, emu: Option<&Path>, job: &str) -> bool {
+fn do_job(tx: &Sender<Msg>, ctx: &egui::Context, play: Option<&Path>, job: &str) -> bool {
     if job == "vc" {
         return install_vc(tx, ctx);
     }
-    let Some(e) = emu else {
-        let _ = tx.send(Msg::Line("Locate victory.exe first.".into()));
+    let Some(play) = play else {
+        let _ = tx.send(Msg::Line("The emulator has no folder yet: see Game and emulator.".into()));
         return false;
     };
-    let _ = tx.send(Msg::Line(format!("Running victory.exe {job}...")));
-    run_logged(tx, ctx, e, &[job])
+    let _ = tx.send(Msg::Line(format!("Downloading {job} from its maker...")));
+    match engine::fetch(job, play) {
+        Ok(()) => true,
+        Err(e) => {
+            let _ = tx.send(Msg::Line(format!("{job}: {e}")));
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------- the window
@@ -707,10 +673,11 @@ struct App {
     notes: Vec<(Level, String)>,
     choice: Choice,
     game: Option<PathBuf>,
+    /// Where the emulator, its mods, prepared shaders and saves lie.
+    place: Place,
+    /// The program in use: the carried one in `place`, or the player's own.
     emu: Option<PathBuf>,
     builtin: Option<PathBuf>,
-    /// The debug build Dev launch starts (always the carried one).
-    dev: Option<PathBuf>,
     custom: Option<PathBuf>,
     found: Vec<PathBuf>,
     tested: Option<(PathBuf, bool)>,
@@ -734,30 +701,23 @@ struct App {
     mods_note: Option<String>,
     mods_view: ListView,
     scripts_view: ListView,
-    /// Other emulators found on this PC, whose mods load in ours (`bridge`) unless turned off
-    /// (`bridge_off`); both saved in launcher.txt.
-    others: Vec<mods::Other>,
-    others_started: bool,
-    others_searching: bool,
-    bridge: Vec<PathBuf>,
-    bridge_off: Vec<PathBuf>,
     /// Installs under way, by mod id, and the mods installed from here (id, release tag).
     inst: std::collections::HashMap<String, Inst>,
     /// Each mod's last Install or Remove result: worked, and what it says.
     inst_note: std::collections::HashMap<String, (bool, String)>,
     installed: std::collections::HashMap<String, String>,
-    /// The preload's progress while one runs (read twice a second), and the picture behind it:
+    /// How far the shaders are while they are prepared, and since when; and the picture behind it:
     /// one the player picked (preload_picture in launcher.txt), else ours, drawn.
     preload: Option<preload::Progress>,
-    preload_read: std::time::Instant,
-    preload_focused: bool,
+    preload_start: std::time::Instant,
     picture: Option<PathBuf>,
     picture_tex: Option<egui::TextureHandle>,
     picture_note: Option<String>,
-    /// The emulator's console window shown (console=1 in launcher.txt; hidden by default),
-    /// and a stop the player asked for (not reported as a crash).
+    /// The emulator's console window shown (console=1 in launcher.txt; hidden by default), a stop
+    /// the player asked for (not reported as a crash), and when it is no longer waited for.
     show_console: bool,
     stopped_by_user: bool,
+    stop_by: Option<std::time::Instant>,
     log: Vec<String>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -770,36 +730,24 @@ impl App {
         let specs = Specs::read();
         let (rec, notes) = recommend(&specs);
         let (tx, rx) = channel();
-        let (saved_game, saved_emu) = load_paths();
+        let (saved_game, custom, saved_place) = load_paths();
         let mut first = vec![format!("Scorpion AIO Launcher {VERSION}: work in progress. Settings are the best known today and need feedback from more PCs.")];
-        let built_in = match unpack_emulator() {
-            Ok(p) => Some(p),
-            Err(e) => {
-                first.push(format!("Could not unpack the built-in emulator: {e}"));
-                None
-            }
-        };
-        let dev = match built_in.as_deref().map(unpack_dev) {
-            Some(Ok(p)) => Some(p),
-            Some(Err(e)) => {
-                first.push(format!("Could not unpack the debug build (Dev launch): {e}"));
-                None
-            }
-            None => None,
-        };
-        let custom = saved_emu.filter(|s| Some(s) != built_in.as_ref());
-        let emu = custom.clone().or(built_in.clone());
+        let place = storage(saved_place, &mut first);
+        let builtin = settle(&place, &mut first);
+        first.push(format!("Storage folder: {} ({} GB free on its drive).", place.root.display(), engine::free(&place.root) >> 30));
+        let emu = custom.clone().or(builtin.clone());
         let local = here().join(GAME_EXE);
         let game = saved_game.or_else(|| local.is_file().then_some(local));
+        let installed = install::installed(emu.as_deref().and_then(Path::parent));
         let mut app = App {
-            choice: Choice { ray_tracing: ray_tracing_saved(), ..rec.clone() },
+            choice: Choice::of(&place, &rec, console_saved()),
             specs,
             rec,
             notes,
             game,
+            place,
             emu,
-            builtin: built_in,
-            dev,
+            builtin,
             custom,
             found: Vec::new(),
             tested: None,
@@ -819,22 +767,17 @@ impl App {
             mods_note: None,
             mods_view: ListView::new(),
             scripts_view: ListView::new(),
-            others: Vec::new(),
-            others_started: false,
-            others_searching: false,
-            bridge: load_list("bridge"),
-            bridge_off: load_list("bridge_off"),
             inst: std::collections::HashMap::new(),
             inst_note: std::collections::HashMap::new(),
-            installed: install::installed(),
+            installed,
             preload: None,
-            preload_read: std::time::Instant::now(),
-            preload_focused: false,
+            preload_start: std::time::Instant::now(),
             picture: load_list("preload_picture").into_iter().next(),
             picture_tex: None,
             picture_note: None,
             show_console: std::fs::read_to_string(launcher_file()).unwrap_or_default().lines().any(|l| l.trim() == "console=1"),
             stopped_by_user: false,
+            stop_by: None,
             log: first,
             tx,
             rx,
@@ -895,12 +838,12 @@ impl App {
             return;
         }
         self.busy = true;
-        let emu = self.emu.clone();
+        let play = self.emulator_folder();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let mut all = true;
             for job in jobs {
-                let ok = do_job(&tx, &ctx, emu.as_deref(), job);
+                let ok = do_job(&tx, &ctx, play.as_deref(), job);
                 all &= ok;
                 let _ = tx.send(Msg::Line(format!("{job}: {}", if ok { "done" } else { "FAILED (see the lines above)" })));
             }
@@ -909,40 +852,93 @@ impl App {
         });
     }
 
+    /// Saves the game, the storage folder and the player's own build in launcher.txt.
+    fn save_paths(&self) {
+        let mut lines = vec![format!("storage={}", self.place.root.display())];
+        if let Some(g) = &self.game {
+            lines.push(format!("game={}", g.display()));
+        }
+        if let Some(e) = self.custom.as_ref().filter(|c| self.emu.as_ref() == Some(*c)) {
+            lines.push(format!("engine={}", e.display()));
+        }
+        save_keys(&["game", "engine", "storage"], lines);
+    }
+
+    /// The settings a first start writes: every choice, and what a small card needs besides.
+    fn first_settings(&self) -> std::io::Result<()> {
+        let mut all = self.choice.ini().to_vec();
+        if vram_gb(&self.specs) <= 6 {
+            all.extend(FIRST_ON_SMALL_CARDS);
+        }
+        engine::save_settings(&self.place, &all)
+    }
+
+    /// Keeps what changed since `before` in the Settings section, and nothing else.
+    fn keep_choice(&mut self, before: &Choice) {
+        let now = &self.choice;
+        if now.series_s != before.series_s {
+            save_keys(&["console_profile"], vec![format!("console_profile={}", if now.series_s { "series-s" } else { "series-x" })]);
+        }
+        let mut kept = Ok(());
+        if now.keyboard != before.keyboard {
+            kept = engine::set_keyboard(&self.place, now.keyboard);
+        }
+        if now.ini() != before.ini() {
+            let changed: Vec<_> = now.ini().into_iter().zip(before.ini()).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
+            let wrote = if self.place.settings().exists() { engine::save_settings(&self.place, &changed) } else { self.first_settings() };
+            kept = kept.and(wrote);
+        }
+        if let Err(e) = kept {
+            self.log.push(format!("Could not save the settings: {e}"));
+        }
+    }
+
     fn launch(&mut self, how: Start) {
-        let emu = if how == Start::Dev { self.dev.clone() } else { self.emu.clone() };
-        let (Some(game), Some(emu)) = (self.game.clone(), emu) else {
-            self.log.push("Locate the game and victory.exe first.".into());
+        let (Some(game), Some(emu)) = (self.game.clone(), self.emu.clone()) else {
+            self.log.push("Locate the game first (Game and emulator).".into());
             return;
         };
-        if let Err(e) = write_menu(&self.choice) {
+        if engine::in_use(&emu) {
+            self.log.push("The game is already running: close it first.".into());
+            return;
+        }
+        if !self.place.settings().exists()
+            && let Err(e) = self.first_settings()
+        {
             self.log.push(format!("Could not save the settings: {e}"));
             return;
         }
-        save_paths(&self.game, &self.emu);
-        let args = play_args(&game, &self.choice, how, &self.bridge);
-        let dir = game.parent().map(Path::to_path_buf).unwrap_or_default();
-        // Hidden unless asked for: its log is in the logs folder, and the launcher shows the preload.
-        // With no window it has no one to answer its questions either, so its input is empty.
-        let mut start = Command::new(&emu);
-        start.args(&args).current_dir(&dir);
-        if self.show_console || how == Start::Dev {
-            start.creation_flags(NEW_CONSOLE);
-        } else {
-            start.creation_flags(NO_WINDOW).stdin(std::process::Stdio::null());
-        }
+        self.save_paths();
+        let run = Run {
+            place: &self.place,
+            exe: &emu,
+            game: &game,
+            series_s: self.choice.series_s,
+            rtx: matches!(self.specs.gpu_kind(), GpuKind::NvidiaRtx(_)),
+            small_card: vram_gb(&self.specs) <= 8,
+            dev: how == Start::Dev,
+        };
+        let started = engine::new_log(&self.place, run.dev).and_then(|log| match how {
+            Start::Preload => start_preparing(&run, &log, self.tx.clone(), self.ctx.clone()),
+            _ => start_game(&run, &log, self.show_console || run.dev),
+        });
         self.stopped_by_user = false;
-        match start.spawn() {
+        self.stop_by = None;
+        match started {
             Ok(c) => {
                 self.child = Some(c);
                 self.started = how;
                 self.crashed = None;
+                if how == Start::Preload {
+                    self.preload_start = std::time::Instant::now();
+                    self.preload = Some(preload::Progress::default());
+                }
                 let what = match how {
-                    Start::Play => "Game",
-                    Start::Preload => "Shader preload (the game starts after it)",
-                    Start::Dev => "Dev launch (the debug build, with its console window)",
+                    Start::Play => "The game started in its own window.",
+                    Start::Preload => "Preparing the shaders; the game starts after it.",
+                    Start::Dev => "Dev launch started: the game, its console window and a fuller log.",
                 };
-                self.log.push(format!("{what} started in its own window."));
+                self.log.push(what.into());
             }
             Err(e) => self.log.push(format!("Could not start {}: {e}", emu.display())),
         }
@@ -950,15 +946,24 @@ impl App {
 
     fn pc_report(&self) -> String {
         let s = &self.specs;
-        let c = &self.choice;
+        let text = std::fs::read_to_string(self.place.settings()).unwrap_or_default();
+        let mut own: Vec<String> = engine::read_settings(&text).into_iter().filter(|(_, v)| v != "default").map(|(k, v)| format!("{k}={v}")).collect();
+        own.sort();
         format!(
-            "Scorpion AIO Launcher {VERSION}\nTested build: {}\nGPU: {} ({} MB)\nCPU: {} ({} threads)\nRAM: {:.0} GB\nWindows: {} (build {})\nDisplay: {}x{}\nSettings: {} | DLSS {} | frame gen {}x {} | fps cap {} | strand hair {} | mod menu {} | ray tracing {}\n",
+            "Scorpion AIO Launcher {VERSION}\nTested build: {}\nGPU: {} ({} MB)\nCPU: {} ({} threads)\nRAM: {:.0} GB\nWindows: {} (build {})\nDisplay: {}x{}\nSettings: {} | {}\nReport at: {REPO}/issues\n",
             if self.tested.as_ref().is_some_and(|(_, t)| *t) { "yes" } else { "no" },
-            s.gpu, s.vram_mb, s.cpu, s.threads, s.ram_gb, s.win_name, s.win_build, s.disp_w, s.disp_h,
-            if c.series_s { "Series S" } else { "Series X" }, c.dlss, c.framegen, c.fg_type, c.fps, if c.hair { "on" } else { "off" }, if c.mod_menu { "on" } else { "off" },
-            if c.ray_tracing { "on" } else { "off" }
-        ) + &format!("Report at: {REPO}/issues
-")
+            s.gpu,
+            s.vram_mb,
+            s.cpu,
+            s.threads,
+            s.ram_gb,
+            s.win_name,
+            s.win_build,
+            s.disp_w,
+            s.disp_h,
+            if self.choice.series_s { "Series S" } else { "Series X" },
+            if own.is_empty() { "all default".into() } else { own.join(" | ") }
+        )
     }
 
     fn drain(&mut self) {
@@ -970,11 +975,16 @@ impl App {
                     self.log.push(format!("Found: {}", p.display()));
                     if self.game.is_none() {
                         self.game = Some(p.clone());
-                        save_paths(&self.game, &self.emu);
+                        self.save_paths();
                     }
                     self.found.push(p);
                 }
                 Msg::SearchDone => self.searching = false,
+                Msg::Progress(done, total) => {
+                    if self.preload.is_some() {
+                        self.preload = Some(preload::Progress { done, total, elapsed: self.preload_start.elapsed().as_secs_f64() });
+                    }
+                }
                 Msg::UpdateFound(r) => {
                     self.log.push(format!("Update available: {} (this is {VERSION}).", r.tag));
                     self.new_release = Some(r);
@@ -1008,29 +1018,6 @@ impl App {
                         format!("Showing the list saved last time ({e}).")
                     });
                 }
-                Msg::Others(list) => {
-                    self.others_searching = false;
-                    // One found for the first time, with mods or VISE, is used unless turned off.
-                    let mut added = false;
-                    for o in list.iter().filter(|o| o.mods > 0 || o.vise) {
-                        if !self.bridge.contains(&o.exe) && !self.bridge_off.contains(&o.exe) {
-                            self.log.push(format!(
-                                "Found {} at {} with {} mod(s){}: they load in ours too (untick it under Mods to stop).",
-                                o.kind,
-                                o.exe.display(),
-                                o.mods,
-                                if o.vise { " and VISE" } else { "" }
-                            ));
-                            self.bridge.push(o.exe.clone());
-                            added = true;
-                        }
-                    }
-                    if added {
-                        save_list("bridge", &self.bridge);
-                    }
-                    self.log.push(format!("Other emulators on this PC: {} found.", list.len()));
-                    self.others = list;
-                }
                 Msg::Plan(id, Ok(p)) => {
                     self.inst.insert(id, Inst::Ready(p));
                 }
@@ -1041,7 +1028,7 @@ impl App {
                 }
                 Msg::Installed(id, r) => {
                     self.inst.remove(&id);
-                    self.installed = install::installed();
+                    self.installed = install::installed(self.emulator_folder().as_deref());
                     match r {
                         Ok(done) => {
                             self.log.push(format!("{id}: {done}."));
@@ -1072,29 +1059,29 @@ impl App {
         {
             let code = status.code().unwrap_or(0) as u32;
             self.child = None;
+            self.preload = None;
+            self.stop_by = None;
+            // The menu in the game may have changed them.
+            self.choice = Choice::of(&self.place, &self.rec, Some(self.choice.series_s));
+            let prepared = self.started == Start::Preload;
             if std::mem::take(&mut self.stopped_by_user) {
                 self.log.push("Stopped. What it made is kept.".into());
+            } else if code != 0 && prepared {
+                self.log.push(format!("Preparing the shaders ended with code {code:#x}: PLAY makes the rest as you go. Its log is in the logs folder."));
             } else if code != 0 {
                 self.crashed = Some(code);
                 self.log.push(format!("The emulator ended with code {code:#x}."));
+            } else if prepared {
+                self.launch(Start::Play);
             } else {
                 self.log.push("The game closed.".into());
             }
         }
         if self.child.is_some() {
-            if self.preload_read.elapsed() >= std::time::Duration::from_millis(450) {
-                self.preload_read = std::time::Instant::now();
-                self.preload = preload::Progress::read(&victory_home());
-                // In front of the preload's console window once, for its bar.
-                if self.preload.is_some() && !self.preload_focused {
-                    self.preload_focused = true;
-                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
+            if self.stop_by.is_some_and(|t| std::time::Instant::now() >= t) {
+                self.end_child();
             }
-            let every = if self.preload.is_some() { 500 } else { 1000 };
-            self.ctx.request_repaint_after(std::time::Duration::from_millis(every));
-        } else if self.preload.take().is_some() {
-            self.preload_focused = false;
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(1000));
         }
         if self.log.len() > 2000 {
             self.log.drain(..self.log.len() - 2000);
@@ -1204,7 +1191,7 @@ impl App {
             egui::Frame::group(ui.style()).fill(Level::Bad.color().gamma_multiply(0.25)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new(format!("The game stopped with an error (code {code:#x}).")).size(17.0).strong());
-                ui.label("PLAY keeps no debug log. If it happens again, start it with Dev launch below: that finds out why and can make a report.");
+                ui.label("If it happens again, start it with Dev launch below: that writes down more about why and can make a report.");
                 if ui.button("OK").clicked() {
                     self.crashed = None;
                 }
@@ -1237,10 +1224,11 @@ impl App {
                 };
                 step(&mut cols[0], "1", "We find your game", "Searches your drives for your copy, even if it was renamed.");
                 step(&mut cols[1], "2", "You press PLAY", "Settings are picked for your PC, and anything missing is downloaded first.");
-                step(&mut cols[2], "3", "Something wrong?", "Start it with Dev launch: the debug build logs everything and fills out a report.");
+                step(&mut cols[2], "3", "Something wrong?", "Start it with Dev launch: it writes down more and fills out a report.");
             });
             ui.add_space(10.0);
-            let missing: Vec<&'static str> = needs(&self.specs, self.emu.as_deref()).into_iter().filter(|n| n.needed && !n.have).map(|n| n.job).collect();
+            let missing: Vec<&'static str> = needs(&self.specs, self.emulator_folder().as_deref()).into_iter().filter(|n| n.needed && !n.have).map(|n| n.job).collect();
+            let prepared = self.place.prepared().is_some();
             let chip = |ui: &mut egui::Ui, ok: bool, yes: &str, no: &str| {
                 let (c, t) = if ok { (Level::Good, format!("\u{2714} {yes}")) } else { (Level::Warn, format!("\u{2022} {no}")) };
                 ui.label(RichText::new(t).color(c.color()).size(15.0));
@@ -1255,7 +1243,7 @@ impl App {
                 ui.add_space(14.0);
                 chip(ui, missing.is_empty(), "Everything installed", "A few downloads on first PLAY");
                 ui.add_space(14.0);
-                chip(ui, true, "Settings tuned for your PC", "");
+                chip(ui, prepared, "Shaders ready", "Shaders are prepared on the first start");
             });
             ui.add_space(12.0);
             let ready = self.game.is_some() && self.emu.is_some() && !self.busy && !self.running() && !self.updating;
@@ -1265,7 +1253,7 @@ impl App {
                 let play = egui::Button::new(RichText::new(label).size(30.0).strong().color(Color32::WHITE))
                     .fill(Color32::from_rgb(34, 139, 72))
                     .min_size(egui::vec2(250.0, 64.0));
-                if ui.add_enabled(ready, play).on_hover_text("Start playing now. Shaders are made as you go: some stutter at first.").clicked() {
+                if ui.add_enabled(ready, play).on_hover_text("Start playing now. Shaders already prepared are used; new ones are made as you go.").clicked() {
                     go = Some(Start::Play);
                 }
                 let pre = egui::Button::new(RichText::new("  Preload, then PLAY  ").size(20.0).strong().color(Color32::WHITE))
@@ -1273,7 +1261,7 @@ impl App {
                     .min_size(egui::vec2(230.0, 64.0));
                 if ui
                     .add_enabled(ready, pre)
-                    .on_hover_text("Recommended the first time with this build: builds every shader first so play is smooth. A long wait once (hours on a slow PC); it can be stopped and goes on later.")
+                    .on_hover_text("For the first time only: prepares every shader first so play is smooth. Shaders already prepared are kept and not made again. A long wait once (hours on a slow PC); it can be stopped and goes on later.")
                     .clicked()
                 {
                     go = Some(Start::Preload);
@@ -1285,7 +1273,7 @@ impl App {
                 if self.running()
                     && ui
                         .button("Stop")
-                        .on_hover_text("Ends the preload or the game at once. In the game, closing it from its own menu keeps the shaders it made that session.")
+                        .on_hover_text("Closes the game (it is ended after 10 seconds if it does not answer), or ends the preload. What was made is kept.")
                         .clicked()
                 {
                     self.stop_child();
@@ -1295,8 +1283,8 @@ impl App {
             ui.horizontal(|ui| {
                 let dev = egui::Button::new(RichText::new("  Dev launch  ").size(16.0).strong().color(Color32::WHITE)).fill(Color32::from_rgb(120, 84, 24)).min_size(egui::vec2(140.0, 34.0));
                 if ui
-                    .add_enabled(ready && self.dev.is_some(), dev)
-                    .on_hover_text("The debug build of the same emulator: its console window, the whole log, what limits the frame rate and the numbers on the picture. Slower than PLAY. Its first start loads shaders for a few minutes more: the graphics driver prepares them once for each build.")
+                    .add_enabled(ready, dev)
+                    .on_hover_text("The same emulator with its console window, the numbers on the picture and a fuller log. It uses the same shaders, saves and mods as PLAY, so it needs no preload of its own.")
                     .clicked()
                 {
                     go = Some(Start::Dev);
@@ -1308,7 +1296,7 @@ impl App {
                 {
                     self.send_report();
                 }
-                ui.label(RichText::new("For testing and bug reports: everything logged, slower than PLAY.").color(Color32::GRAY));
+                ui.label(RichText::new("For testing and bug reports: numbers on the picture and a fuller log.").color(Color32::GRAY));
             });
             if let Some(how) = go {
                 if missing.is_empty() {
@@ -1320,7 +1308,12 @@ impl App {
                 }
             }
             ui.add_space(6.0);
-            ui.label(RichText::new("New to this build? Press \"Preload, then PLAY\" once: smooth play after. In game: F1 settings, F4 mod menu.").color(Level::Note.color()));
+            let hint = if prepared {
+                "Your prepared shaders are in use: no preload needed. In game: F10 settings, F9 performance."
+            } else {
+                "New to this build? Press \"Preload, then PLAY\" once: smooth play after. In game: F10 settings, F9 performance."
+            };
+            ui.label(RichText::new(hint).color(Level::Note.color()));
         });
     }
 
@@ -1395,30 +1388,34 @@ impl App {
         }
         // A look at it now, smaller.
         egui::CollapsingHeader::new("Show the preload screen").show(ui, |ui| {
-            let sample = preload::Progress {
-                step: 2,
-                steps: 3,
-                title: "Building the pipelines".into(),
-                done: 2468,
-                total: 5000,
-                detail: "2,468 of 5,000 pipelines".into(),
-                elapsed: 600.0,
-                updated: 0,
-            };
+            let sample = preload::Progress { done: 2468, total: 5000, elapsed: 600.0 };
             self.preload_card(ui, &sample);
         });
     }
 
-    /// Ends the emulator and what it started (the preload and its helpers): `taskkill /T`.
+    /// Asks the game to close, so it writes its saves and shaders to the end; [`App::end_child`] follows if
+    /// it does not. Preparing shaders has no window to ask, and each one is kept as it is made.
     fn stop_child(&mut self) {
+        let Some(c) = &self.child else { return };
+        self.stopped_by_user = true;
+        if self.started == Start::Preload {
+            self.end_child();
+            return;
+        }
+        let _ = Command::new("taskkill").args(["/PID", &c.id().to_string()]).creation_flags(NO_WINDOW).status();
+        self.stop_by = Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+    }
+
+    /// Ends the emulator and what it started: `taskkill /T`.
+    fn end_child(&mut self) {
+        self.stop_by = None;
         if let Some(c) = &self.child {
-            self.stopped_by_user = true;
             let _ = Command::new("taskkill").args(["/PID", &c.id().to_string(), "/T", "/F"]).creation_flags(NO_WINDOW).status();
         }
     }
 
     fn send_report(&mut self) {
-        match report::make(&victory_home(), &self.pc_report(), REPO) {
+        match report::make(&self.place.logs(), &self.pc_report(), REPO) {
             Ok(m) => self.log.push(m),
             Err(e) => self.log.push(format!("Could not make the report: {e}")),
         }
@@ -1477,7 +1474,7 @@ impl App {
                 let named = p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(GAME_EXE));
                 if named || p.parent().and_then(game_in).is_some() {
                     self.game = Some(p);
-                    save_paths(&self.game, &self.emu);
+                    self.save_paths();
                 } else {
                     self.log.push(format!("That is not the game: pick {GAME_EXE} (or its renamed copy) in the game's folder."));
                 }
@@ -1495,23 +1492,44 @@ impl App {
                 let sel = self.game.as_ref() == Some(&p);
                 if ui.radio(sel, p.display().to_string()).clicked() {
                     self.game = Some(p);
-                    save_paths(&self.game, &self.emu);
+                    self.save_paths();
                 }
             }
         }
         ui.add_space(4.0);
+        ui.label(RichText::new("Storage folder").strong());
+        let free = engine::free(&self.place.root) >> 30;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(self.place.root.display().to_string()).color(Level::Good.color()));
+            let color = if free < 10 { Level::Warn.color() } else { Color32::GRAY };
+            ui.label(RichText::new(format!("{free} GB free")).color(color));
+            if self.place.prepared().is_some() {
+                ui.label(RichText::new("\u{2714} prepared shaders found, in use").color(Level::Good.color()));
+            }
+        });
+        ui.label(RichText::new("Holds the emulator, your mods, prepared shaders and textures (12 GB or more in time), saves and settings.").color(Color32::GRAY));
+        let mut pick = false;
+        let mut open = false;
+        ui.horizontal(|ui| {
+            pick = ui
+                .add_enabled(!self.running() && !self.busy, egui::Button::new("Use another folder..."))
+                .on_hover_text("Pick a storage folder you already have, and its shaders, saves and mods are used as they are; or an empty folder, to start anew there. Nothing is moved or deleted.")
+                .clicked();
+            open = ui.button("\u{1F4C2} Open").clicked();
+        });
+        if open {
+            self.open_folder(Some(self.place.root.clone()), "Storage folder");
+        }
+        if pick && let Some(dir) = rfd::FileDialog::new().set_title("Storage folder").pick_folder() {
+            self.change_place(&dir);
+        }
+        ui.add_space(4.0);
         ui.label(RichText::new("Emulator").strong());
         let using_builtin = self.emu.is_some() && self.emu == self.builtin;
+        let mut switch = None;
         ui.horizontal(|ui| {
             if ui.radio(using_builtin, "Built-in (recommended)").clicked() && !using_builtin {
-                match &self.builtin {
-                    Some(b) => {
-                        self.emu = Some(b.clone());
-                        save_paths(&self.game, &self.emu);
-                        self.log.push("Now using the built-in emulator.".into());
-                    }
-                    None => self.log.push("The built-in emulator could not be unpacked (see the first lines of the log).".into()),
-                }
+                switch = Some(self.builtin.clone());
             }
             if using_builtin {
                 ui.label(RichText::new("✔ in use").color(Level::Good.color()));
@@ -1519,15 +1537,8 @@ impl App {
         });
         ui.horizontal(|ui| {
             let using_custom = self.emu.is_some() && !using_builtin;
-            if ui.radio(using_custom, "My own victory.exe (for testing other builds)").clicked() && !using_custom {
-                match &self.custom {
-                    Some(c) => {
-                        self.emu = Some(c.clone());
-                        save_paths(&self.game, &self.emu);
-                        self.log.push(format!("Now using {}.", c.display()));
-                    }
-                    None => self.log.push("Pick your own victory.exe with Browse first.".into()),
-                }
+            if ui.radio(using_custom, "My own vodka.exe (for testing other builds; its mods are those beside it)").clicked() && !using_custom {
+                switch = Some(self.custom.clone());
             }
             if using_custom {
                 ui.label(RichText::new("✔ in use").color(Level::Good.color()));
@@ -1540,20 +1551,55 @@ impl App {
                 None => ui.label(RichText::new("none picked").color(Color32::GRAY)),
             };
             if ui.button("Browse...").clicked()
-                && let Some(p) = rfd::FileDialog::new().set_title("Find victory.exe").add_filter("Emulator", &["exe"]).pick_file()
+                && let Some(p) = rfd::FileDialog::new().set_title("Find vodka.exe").add_filter("Emulator", &["exe"]).pick_file()
             {
-                self.log.push(format!("Now using {}.", p.display()));
                 self.custom = Some(p.clone());
-                self.emu = Some(p);
-                save_paths(&self.game, &self.emu);
+                switch = Some(Some(p));
             }
         });
+        match switch {
+            Some(Some(_)) if self.running() => self.log.push("Close the game first.".into()),
+            Some(Some(p)) => {
+                self.log.push(format!("Now using {}.", p.display()));
+                self.emu = Some(p);
+                self.installed = install::installed(self.emulator_folder().as_deref());
+                self.save_paths();
+            }
+            Some(None) => self.log.push("There is none yet: pick your own with Browse, or see the first lines of the log.".into()),
+            None => {}
+        }
+    }
 
+    /// Uses the storage folder the player picked. The one before stays as it is.
+    fn change_place(&mut self, dir: &Path) {
+        let mut place = storage_of(dir);
+        let ours = place.prepared().is_some() || place.exe().is_file();
+        // Not in among someone's other files.
+        if !ours && std::fs::read_dir(&place.root).is_ok_and(|mut d| d.next().is_some()) {
+            place = Place::new(place.root.join("Scorpion EMU"));
+        }
+        let mut say = Vec::new();
+        let builtin = settle(&place, &mut say);
+        self.log.append(&mut say);
+        if builtin.is_none() {
+            self.log.push(format!("Still using {}.", self.place.root.display()));
+            return;
+        }
+        if self.emu == self.builtin {
+            self.emu = builtin.clone();
+        }
+        self.builtin = builtin;
+        self.place = place;
+        self.choice = Choice::of(&self.place, &self.rec, Some(self.choice.series_s));
+        self.installed = install::installed(self.emulator_folder().as_deref());
+        self.save_paths();
+        let shaders = if self.place.prepared().is_some() { "its prepared shaders, saves, settings and mods are used as they are" } else { "shaders are prepared anew here" };
+        self.log.push(format!("Storage folder: {}: {shaders}.", self.place.root.display()));
     }
 
     fn sec_req(&mut self, ui: &mut egui::Ui) {
         // ---- requirements
-        let list = needs(&self.specs, self.emu.as_deref());
+        let list = needs(&self.specs, self.emulator_folder().as_deref());
         let busy = self.busy;
         let mut clicked = None;
         egui::Grid::new("needs").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
@@ -1592,120 +1638,71 @@ impl App {
                 ui.label("working...");
             }
         });
-        ui.label(RichText::new("Downloads come from Microsoft and from NVIDIA's and AMD's own GitHub pages.").color(Color32::GRAY));
+        ui.label(RichText::new("Downloads come from Microsoft, NVIDIA and AMD themselves, each checked by its SHA-256.").color(Color32::GRAY));
 
     }
 
     fn sec_settings(&mut self, ui: &mut egui::Ui) {
         // ---- settings
+        let before = self.choice.clone();
+        let running = self.running();
+        let r = self.rec.clone();
         let c = &mut self.choice;
-        let r = &self.rec;
-        let tag = |same: bool| if same { RichText::new("recommended").color(Level::Good.color()) } else { RichText::new("changed").color(Level::Warn.color()) };
-        egui::Grid::new("settings").num_columns(3).spacing([20.0, 6.0]).show(ui, |ui| {
-            ui.label("Console profile");
-            egui::ComboBox::from_id_salt("console").selected_text(if c.series_s { "Series S (faster)" } else { "Series X (sharper, more memory)" }).show_ui(ui, |ui| {
-                ui.selectable_value(&mut c.series_s, true, "Series S (faster)");
-                ui.selectable_value(&mut c.series_s, false, "Series X (sharper, more memory)");
-            });
-            ui.label(tag(c.series_s == r.series_s));
-            ui.end_row();
-
-            ui.label("DLSS");
-            egui::ComboBox::from_id_salt("dlss").selected_text(c.dlss).show_ui(ui, |ui| {
-                for m in DLSS_MODES {
-                    ui.selectable_value(&mut c.dlss, m, m);
-                }
-            });
-            ui.label(tag(c.dlss == r.dlss));
-            ui.end_row();
-
-            ui.label("Frame generation");
-            egui::ComboBox::from_id_salt("fg").selected_text(if c.framegen == 0 { "off".to_string() } else { format!("{}x", c.framegen) }).show_ui(ui, |ui| {
-                ui.selectable_value(&mut c.framegen, 0, "off");
-                for n in 2..=4 {
-                    ui.selectable_value(&mut c.framegen, n, format!("{n}x"));
-                }
-            });
-            ui.label(tag(c.framegen == r.framegen));
-            ui.end_row();
-
-            ui.label("Frame generation type");
-            egui::ComboBox::from_id_salt("fgt").selected_text(c.fg_type).show_ui(ui, |ui| {
-                for t in FG_TYPES {
-                    ui.selectable_value(&mut c.fg_type, t, t);
-                }
-            });
-            ui.label(tag(c.fg_type == r.fg_type));
-            ui.end_row();
-
-            if !c.series_s {
-                ui.label("Series X resolution");
-                egui::ComboBox::from_id_salt("res").selected_text(c.res).show_ui(ui, |ui| {
-                    for t in RESOLUTIONS {
-                        ui.selectable_value(&mut c.res, t, t);
-                    }
+        let tag = |same: bool| if same { RichText::new("recommended").color(Level::Good.color()) } else { RichText::new("your own").color(Level::Note.color()) };
+        ui.add_enabled_ui(!running, |ui| {
+            egui::Grid::new("settings").num_columns(3).spacing([20.0, 6.0]).show(ui, |ui| {
+                ui.label("Console profile");
+                egui::ComboBox::from_id_salt("console").selected_text(if c.series_s { "Series S (faster)" } else { "Series X (sharper, more memory)" }).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut c.series_s, true, "Series S (faster)");
+                    ui.selectable_value(&mut c.series_s, false, "Series X (sharper, more memory)");
                 });
-                ui.label(tag(c.res == r.res));
+                ui.label(tag(c.series_s == r.series_s));
                 ui.end_row();
-            }
 
-            ui.label("Frame rate cap");
-            egui::ComboBox::from_id_salt("fps").selected_text(if c.fps >= 1000 { "none".to_string() } else { c.fps.to_string() }).show_ui(ui, |ui| {
-                for f in FPS_CAPS {
-                    ui.selectable_value(&mut c.fps, f, if f >= 1000 { "none".to_string() } else { f.to_string() });
-                }
+                let mut row = |name: &str, now: &mut String, rec: &str, values: &[&str]| {
+                    ui.label(name);
+                    egui::ComboBox::from_id_salt(name).selected_text(now.as_str()).show_ui(ui, |ui| {
+                        for v in values {
+                            ui.selectable_value(now, (*v).to_string(), *v);
+                        }
+                    });
+                    ui.label(tag(now == rec));
+                    ui.end_row();
+                };
+                row("Upscaler", &mut c.upscaler, &r.upscaler, &UPSCALERS);
+                row("Upscaler quality", &mut c.upscaler_mode, &r.upscaler_mode, &UPSCALER_MODES);
+                row("Frame generation", &mut c.frame_generation, &r.frame_generation, &FRAME_GENERATIONS);
+                row("Frame generation by", &mut c.frame_generator, &r.frame_generator, &FRAME_GENERATORS);
+                row("Frame rate limit", &mut c.frame_rate, &r.frame_rate, &FRAME_RATES);
+                row("Window", &mut c.display_mode, &r.display_mode, &DISPLAY_MODES);
+
+                ui.label("Keyboard and mouse");
+                let text = if c.keyboard { "on: they play the game too" } else { "off: controller only" };
+                ui.checkbox(&mut c.keyboard, text);
+                ui.label(tag(c.keyboard == r.keyboard));
+                ui.end_row();
             });
-            ui.label(tag(c.fps == r.fps));
-            ui.end_row();
-
-            ui.label("Display size");
-            ui.text_edit_singleline(&mut c.display);
-            ui.label(tag(c.display == r.display));
-            ui.end_row();
-
-            ui.label("Mod menu");
-            let text = if c.mod_menu { "on: F4 in game opens it" } else { "off" };
-            ui.checkbox(&mut c.mod_menu, text);
-            ui.label(tag(c.mod_menu == r.mod_menu));
-            ui.end_row();
-
-            ui.label("Strand hair (slower)");
-            ui.checkbox(&mut c.hair, "hair and every head drawn (~18% fewer fps)");
-            ui.label(tag(c.hair == r.hair));
-            ui.end_row();
-
-            ui.label("Game network");
-            let text = if c.net { "on: the game itself reaches the internet (for multiplayer mods)" } else { "off: the game stays offline" };
-            ui.checkbox(&mut c.net, text)
-                .on_hover_text("VICTORY_NET=1. Only multiplayer mods that use the game's own connection need it; mods with their own connection work without it.");
-            ui.label(tag(c.net == r.net));
-            ui.end_row();
-
-            ui.label("Ray tracing");
-            let text = if c.ray_tracing { "on: ray-traced light and reflections (slower; needs RTX)" } else { "off" };
-            if ui
-                .checkbox(&mut c.ray_tracing, text)
-                .on_hover_text("VICTORY_HW_RT=1: the game's ray tracing on your card's RT cores. Its shaders load once the first time (Preload, then PLAY; about 30 minutes), kept beside the others: turning it off again needs no new preload.")
-                .changed()
-            {
-                save_keys(&["ray_tracing"], if c.ray_tracing { vec!["ray_tracing=1".into()] } else { Vec::new() });
+            if c.frame_generator == "fsr" && matches!(c.frame_generation.as_str(), "3x" | "4x") {
+                ui.label(RichText::new("AMD FSR makes 2x only; 3x and 4x need DLSS frame generation.").color(Level::Warn.color()));
             }
-            ui.label(tag(c.ray_tracing == r.ray_tracing));
-            ui.end_row();
+            if ui.button("Back to recommended").on_hover_text("The settings above only; the others of the F10 menu stay as they are.").clicked() {
+                *c = r.clone();
+            }
         });
-        if c.dlss == "off" && c.framegen > 0 {
-            ui.label(RichText::new("Frame generation needs DLSS on: it will stay off.").color(Level::Warn.color()));
+        if self.choice != before {
+            self.keep_choice(&before);
         }
-        if ui.button("Back to recommended").clicked() {
-            self.choice = self.rec.clone();
-            save_keys(&["ray_tracing"], Vec::new());
-        }
-        ui.label(RichText::new("Saved into the emulator's F1 menu when you press Play; F1 in the game still changes them.").color(Color32::GRAY));
+        let note = if running {
+            "While the game runs, change them in its own menu: F10."
+        } else {
+            "The same settings as the F10 menu in the game, which has many more. \"default\" is the game's own."
+        };
+        ui.label(RichText::new(note).color(Color32::GRAY));
         ui.add_space(8.0);
         self.picture_row(ui);
         if ui
             .checkbox(&mut self.show_console, "Show the emulator's console window (for troubleshooting)")
-            .on_hover_text("Off: the emulator runs without a window of its own; its log is in the logs folder, and the preload shows here.")
+            .on_hover_text("Off: the emulator runs without a window of its own; its log is in the logs folder.")
             .changed()
         {
             save_keys(&["console"], if self.show_console { vec!["console=1".into()] } else { Vec::new() });
@@ -1746,22 +1743,19 @@ impl App {
                 self.log.push("PC info copied.".into());
             }
             if ui.button("Open logs folder").clicked() {
-                let logs = victory_home().join("logs");
-                let _ = std::fs::create_dir_all(&logs);
-                let _ = Command::new("explorer").arg(logs).spawn();
+                self.open_folder(Some(self.place.logs()), "Logs folder");
             }
         });
-        ui.label(RichText::new("Known: up to ~2,000 skipped draws outdoors, a speckled shiny bed indoors in daylight, a white flash on the neck now and then. Fixes are in progress.").color(Level::Note.color()));
+        ui.label(RichText::new("Known: busy places are still slow on cards with 6 GB. Work on that goes on.").color(Level::Note.color()));
+        ui.label(RichText::new("The engine is this project's modified build of VODKA (GPL-3.0-or-later). It is not an official VODKA release.").color(Color32::GRAY));
     }
 
-    /// The mods folder the community's installers use for VIctory and its forks (ViceHook's,
-    /// Kerosene's): `%LOCALAPPDATA%\victory\mods`. It outlives launcher updates; the emulator also
-    /// reads `mods` beside victory.exe.
+    /// The mods folder: beside the program in use, the one place the engine loads native mods from.
     fn mods_folder(&self) -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("victory").join("mods"))
+        self.emulator_folder().map(|d| install::mods_dir(&d))
     }
 
-    /// The folder of the victory.exe in use: where VISE and proxy DLLs go.
+    /// The folder of the program in use: where VISE, its plugins and scripts go.
     fn emulator_folder(&self) -> Option<PathBuf> {
         self.emu.as_ref().or(self.builtin.as_ref()).and_then(|e| e.parent()).map(Path::to_path_buf)
     }
@@ -1773,21 +1767,16 @@ impl App {
                 let _ = Command::new("explorer").arg(&dir).spawn();
                 self.log.push(format!("{what}: {}", dir.display()));
             }
-            None => self.log.push("Locate victory.exe first (Game and emulator).".into()),
+            None => self.log.push("The emulator has no folder yet: see Game and emulator.".into()),
         }
     }
 
-    /// The first time a list section opens: PortWatch's list (the saved copy, then a fresh one)
-    /// and the other emulators on this PC.
+    /// The first time a list section opens: PortWatch's list, the saved copy and then a fresh one.
     fn start_lists(&mut self) {
         if !self.mods_started {
             self.mods_started = true;
             self.mods = mods::cached().unwrap_or_default();
             self.fetch_mods();
-        }
-        if !self.others_started {
-            self.others_started = true;
-            self.find_others();
         }
     }
 
@@ -1800,21 +1789,6 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Mods(mods::fetch()));
-            ctx.request_repaint();
-        });
-    }
-
-    /// Looks for other emulators on this PC in the background (`Msg::Others`), ours left out.
-    fn find_others(&mut self) {
-        if self.others_searching {
-            return;
-        }
-        self.others_searching = true;
-        let mut skip: Vec<PathBuf> = launcher_file().parent().map(Path::to_path_buf).into_iter().collect();
-        skip.extend(self.emulator_folder());
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(Msg::Others(mods::find_others(specs::fixed_drives(), &skip)));
             ctx.request_repaint();
         });
     }
@@ -1843,104 +1817,15 @@ impl App {
         ui.add_space(6.0);
         let mut open_mods = false;
         ui.horizontal_wrapped(|ui| {
-            ui.label("Mods load here as on LarpCity and vodka: put a mod's .dll or .asi files in the mods folder.");
+            ui.label("Install puts each file where this emulator loads it. By hand: a mod's .dll or .asi files go in the mods folder.");
             open_mods = ui.button("\u{1F4C2} Open mods folder").clicked();
         });
         if open_mods {
             self.open_folder(self.mods_folder(), "Mods folder");
         }
-        ui.label(
-            RichText::new("Files that replace the game's own go in mods\\game. A multiplayer mod may ask for Game network (Settings). Script hooks and their scripts: the next section.")
-                .color(Color32::GRAY),
-        );
-        ui.add_space(6.0);
-        self.others_box(ui);
+        ui.label(RichText::new("Mods made for larp or VODKA are the ones that fit. Script hooks and their scripts: the next section.").color(Color32::GRAY));
         ui.add_space(6.0);
         self.mod_list(ui, false);
-    }
-
-    /// Other emulators on this PC: their mods load in ours where they are, each one on or off.
-    fn others_box(&mut self, ui: &mut egui::Ui) {
-        // Those found with something to load, then saved ones this search has not reached.
-        let mut rows: Vec<mods::Other> = self.others.iter().filter(|o| o.mods > 0 || o.vise).cloned().collect();
-        for p in &self.bridge {
-            if !rows.iter().any(|o| &o.exe == p)
-                && p.is_file()
-                && let Some(o) = mods::describe(p)
-            {
-                rows.push(o);
-            }
-        }
-        let quiet = self.others.iter().filter(|o| o.mods == 0 && !o.vise).count();
-        let (mut look, mut toggles, mut open) = (false, Vec::new(), None);
-        egui::Frame::group(ui.style()).inner_margin(10.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Mods you installed for other emulators").strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    look = ui.add_enabled(!self.others_searching, egui::Button::new("\u{27F3} Look again")).clicked();
-                    if self.others_searching {
-                        ui.spinner();
-                    }
-                });
-            });
-            ui.label(
-                RichText::new(
-                    "larp, VODKA and other VIctory builds on this PC: their mods load in ours where they are, nothing copied, and VISE beside one of them too. A mod of the same name in our own mods folder wins; a mod made for one emulator only may not run here.",
-                )
-                .color(Color32::GRAY),
-            );
-            if rows.is_empty() {
-                let text = if self.others_searching {
-                    "Looking for larp, VODKA and other VIctory builds on your drives..."
-                } else if self.others.is_empty() {
-                    "None found on this PC."
-                } else {
-                    "Found, but with no mods in them yet."
-                };
-                ui.label(RichText::new(text).color(Color32::GRAY));
-            }
-            for o in &rows {
-                ui.horizontal(|ui| {
-                    let mut on = self.bridge.contains(&o.exe);
-                    if ui.checkbox(&mut on, RichText::new(o.kind).strong()).on_hover_text("Load its mods in ours").changed() {
-                        toggles.push((o.exe.clone(), on));
-                    }
-                    ui.label(RichText::new(o.exe.display().to_string()).monospace().size(12.0));
-                    let mut facts = vec![format!("{} mod(s)", o.mods)];
-                    if o.vise {
-                        facts.push("VISE".into());
-                    }
-                    ui.label(RichText::new(facts.join("  \u{00B7}  ")).color(Color32::GRAY));
-                    if ui.small_button("\u{1F4C2}").on_hover_text("Open its folder").clicked() {
-                        open = o.exe.parent().map(Path::to_path_buf);
-                    }
-                });
-            }
-            if quiet > 0 && !rows.is_empty() {
-                ui.label(RichText::new(format!("{quiet} more found with no mods in them.")).size(12.0).color(Color32::GRAY));
-            }
-        });
-        if look {
-            self.find_others();
-        }
-        if !toggles.is_empty() {
-            for (exe, on) in toggles {
-                self.bridge.retain(|p| p != &exe);
-                self.bridge_off.retain(|p| p != &exe);
-                self.log.push(format!("{} {}: its mods {} in ours.", if on { "Using" } else { "Not using" }, exe.display(), if on { "load" } else { "no longer load" }));
-                if on {
-                    self.bridge.push(exe);
-                } else {
-                    self.bridge_off.push(exe);
-                }
-            }
-            save_list("bridge", &self.bridge);
-            save_list("bridge_off", &self.bridge_off);
-        }
-        if open.is_some() {
-            self.open_folder(open, "Folder");
-        }
     }
 
     fn sec_scripts(&mut self, ui: &mut egui::Ui) {
@@ -1949,23 +1834,19 @@ impl App {
         ui.add_space(6.0);
         let (mut open_mods, mut open_emu) = (false, false);
         egui::Grid::new("script_hooks").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label(RichText::new("ViceHook").strong());
-            ui.vertical(|ui| {
-                ui.label("ViceHook.dll and its .asi scripts go in the mods folder, its Lua scripts in mods\\scripts\\<name>. Its install.bat finds that folder by itself.");
-                open_mods = ui.button("\u{1F4C2} Open mods folder").clicked();
-            });
-            ui.end_row();
             ui.label(RichText::new("VISE").strong());
             ui.vertical(|ui| {
-                ui.label("Its files go beside victory.exe: Luau scripts in its scripts folder, plugins in plugins. VISE already beside larp or VODKA loads from there when that emulator is ticked under Mods.");
+                ui.label("Install it from the list below: its files go beside the emulator, its plugins in plugins, Luau scripts in scripts.");
                 open_emu = ui.button("\u{1F4C2} Open emulator folder").clicked();
             });
             ui.end_row();
-            ui.label(RichText::new("Others").strong());
-            ui.label("Audacity's mod loader, the modding SDK's runtime and other .dll or .asi script mods go in the mods folder too. Script Hook VI's shvi_core.dll loads when VICTORY_LOAD_DLLS names it.");
+            ui.label(RichText::new("ViceHook").strong());
+            ui.vertical(|ui| {
+                ui.label("ViceHook.dll and its .asi scripts go in the mods folder, its Lua scripts in mods\\scripts\\<name>. With VISE's own ViceHook.dll beside the emulator, they go in plugins instead.");
+                open_mods = ui.button("\u{1F4C2} Open mods folder").clicked();
+            });
             ui.end_row();
         });
-        ui.label(RichText::new("ViceMenu opens with F4, as our mod menu does: if both open, turn ours off in Settings (Mod menu).").color(Level::Warn.color()));
         if open_mods {
             self.open_folder(self.mods_folder(), "Mods folder");
         }
@@ -2201,10 +2082,18 @@ impl App {
         }
         for a in acts {
             let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+            // Also a game started before this launcher was opened.
+            if let Act::Go(id) | Act::Remove(id) = &a
+                && self.emu.as_deref().is_some_and(engine::in_use)
+            {
+                self.inst_note.insert(id.clone(), (false, "Close the game first: its mods are in use.".into()));
+                self.inst.remove(id);
+                continue;
+            }
             match a {
                 Act::Check(m) => {
                     self.inst.insert(m.id.clone(), Inst::Checking);
-                    // What it needs is looked up in the whole list, and against what is beside victory.exe.
+                    // What it needs is looked up in the whole list, and against what is beside the emulator.
                     let (catalogue, emu) = (self.mods.clone(), self.emulator_folder());
                     std::thread::spawn(move || {
                         let plan = install::plan_all(&m, &catalogue, emu.as_deref());
@@ -2214,8 +2103,8 @@ impl App {
                 }
                 Act::Go(id) => {
                     let Some(Inst::Ready(mut plan)) = self.inst.remove(&id) else { continue };
-                    let (Some(mods), Some(emu)) = (self.mods_folder(), self.emulator_folder()) else {
-                        self.log.push("Locate victory.exe first (Game and emulator).".into());
+                    let Some(emu) = self.emulator_folder() else {
+                        self.log.push("The emulator has no folder yet: see Game and emulator.".into());
                         continue;
                     };
                     let first = std::mem::take(&mut plan.before);
@@ -2233,7 +2122,7 @@ impl App {
                                 let _ = tx.send(Msg::Installed(p.id.clone(), Err(format!("not installed: {} failed first", failed.as_ref().unwrap_or(&String::new())))));
                                 continue;
                             }
-                            let r = install::install(p, &mods, &emu);
+                            let r = install::install(p, &emu);
                             if r.is_err() {
                                 failed = Some(p.id.clone());
                             }
@@ -2242,7 +2131,7 @@ impl App {
                         }
                         let r = match &failed {
                             Some(need) => Err(format!("{need}, which it needs, could not be installed, so it was not installed either")),
-                            None => install::install(&plan, &mods, &emu),
+                            None => install::install(&plan, &emu),
                         };
                         let _ = tx.send(Msg::Installed(id, r));
                         ctx.request_repaint();
@@ -2252,9 +2141,10 @@ impl App {
                     self.inst.remove(&id);
                 }
                 Act::Remove(id) => {
+                    let Some(emu) = self.emulator_folder() else { continue };
                     self.inst.insert(id.clone(), Inst::Working);
                     std::thread::spawn(move || {
-                        let r = install::remove(&id);
+                        let r = install::remove(&id, &emu);
                         let _ = tx.send(Msg::Installed(id, r));
                         ctx.request_repaint();
                     });
@@ -2279,41 +2169,63 @@ impl App {
 mod tests {
     use super::*;
 
-    fn choice() -> Choice {
-        Choice {
-            series_s: true,
-            res: "1440",
-            dlss: "performance",
-            framegen: 2,
-            fg_type: "fsr",
-            fps: 1000,
-            hair: false,
-            mod_menu: false,
-            net: false,
-            ray_tracing: false,
-            display: "2560x1440".into(),
+    fn card(gpu: &str, vram_mb: u64) -> Specs {
+        Specs {
+            gpu: gpu.into(),
+            vendor: 0x10DE,
+            vram_mb,
+            cpu: "CPU".into(),
+            threads: 12,
+            ram_gb: 32.0,
+            win_build: 19045,
+            win_name: "Windows 10".into(),
+            disp_w: 2560,
+            disp_h: 1440,
         }
     }
 
     #[test]
-    fn play_logs_errors_alone_and_dev_launch_all_it_can() {
-        let args = |how| play_args(Path::new("game.exe"), &choice(), how, &[]);
-        let has = |a: &[String], set: &str| a.windows(2).any(|w| w[0] == "--set" && w[1] == set);
-        for how in [Start::Play, Start::Preload] {
-            let a = args(how);
-            assert!(PLAY_SETS.iter().all(|s| has(&a, s)), "{how:?}");
-            assert!(!DEV_SETS.iter().any(|s| has(&a, s)), "{how:?}");
-            assert_eq!(a.contains(&"--preload".to_string()), how == Start::Preload);
+    fn recommended_values_are_ones_the_menu_has() {
+        for (gpu, mb) in [("NVIDIA GeForce RTX 2060", 6144), ("NVIDIA GeForce RTX 4080", 16384), ("NVIDIA GeForce GTX 1650", 4096)] {
+            let c = recommend(&card(gpu, mb)).0;
+            let lists: [&[&str]; 6] = [&UPSCALERS, &UPSCALER_MODES, &FRAME_GENERATIONS, &FRAME_GENERATORS, &FRAME_RATES, &DISPLAY_MODES];
+            for ((k, v), all) in c.ini().into_iter().zip(lists) {
+                assert!(all.contains(&v), "{gpu}: {k} = {v}");
+            }
         }
-        let a = args(Start::Dev);
-        assert!(DEV_SETS.iter().all(|s| has(&a, s)));
-        assert!(!PLAY_SETS.iter().any(|s| has(&a, s)));
-        assert!(!a.contains(&"--preload".to_string()));
+        // DLSS frame generation and its files only where the card has it.
+        let job = |gpu: &str, mb, job: &str| needs(&card(gpu, mb), None).into_iter().find(|n| n.job == job).unwrap().needed;
+        assert!(job("NVIDIA GeForce RTX 4080", 16384, "streamline") && !job("NVIDIA GeForce RTX 2060", 6144, "streamline"));
+        assert!(job("NVIDIA GeForce RTX 2060", 6144, "fsr") && !job("NVIDIA GeForce GTX 1650", 4096, "dlss"));
+        for n in needs(&card("NVIDIA GeForce RTX 2060", 6144), None) {
+            assert!(n.job == "vc" || engine::PARTS.iter().any(|p| p.id == n.job), "{}", n.job);
+        }
     }
 
     #[test]
-    fn the_two_emulators_are_different_builds() {
-        assert!(EMULATOR.starts_with(b"MZ") && EMULATOR_DEV.starts_with(b"MZ"));
-        assert_ne!(EMULATOR, EMULATOR_DEV);
+    fn the_players_own_settings_are_shown_and_not_the_recommended() {
+        let root = std::env::temp_dir().join(format!("scorpion-choice-test-{}", std::process::id()));
+        let place = Place::new(&root);
+        let rec = recommend(&card("NVIDIA GeForce RTX 2060", 6144)).0;
+        assert_eq!(Choice::of(&place, &rec, None), rec);
+        std::fs::create_dir_all(place.settings().parent().unwrap()).unwrap();
+        std::fs::write(place.settings(), "[picture]\nupscaler_mode = ultra quality\nupscaler = xess\n").unwrap();
+        std::fs::write(place.switches(), "LARP_MNK=0\r\n").unwrap();
+        let c = Choice::of(&place, &rec, Some(false));
+        assert_eq!((c.upscaler.as_str(), c.upscaler_mode.as_str(), c.frame_generation.as_str()), ("xess", "ultra quality", "default"));
+        assert!(!c.series_s && !c.keyboard);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_storage_folder_is_known_by_its_cache_folder_too() {
+        let root = std::env::temp_dir().join(format!("scorpion-storage-test-{}", std::process::id()));
+        let place = Place::new(&root);
+        std::fs::create_dir_all(place.cache().join("pipelines")).unwrap();
+        assert_eq!(storage_of(&place.cache()), Place::new(place.cache()), "an empty cache is a folder like any other");
+        std::fs::write(place.cache().join("pipelines").join("created-pipelines.bin"), "x").unwrap();
+        assert_eq!(storage_of(&place.cache()), place);
+        assert_eq!(storage_of(&root), place);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

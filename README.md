@@ -9,6 +9,11 @@ fixes and settings on top, started in late November 2026 and last merged with
 that project on 2026-12-01. No files of the title are part of it, and none are
 shared: you need your own dump of a copy you own.
 
+| Version | Engine | How to get it |
+| --- | --- | --- |
+| **0.2.2**, the release | this branch: VIctory-NVIDIA with our changes | the download below |
+| **0.3.0**, the next one | branch [`scorpion-next`](https://github.com/Wallsy19/scorpion-emu/tree/scorpion-next): VODKA 0.9.0 with our changes | source only, no download yet ([more](#next-launcher-030-on-a-new-engine)) |
+
 ## Easiest way to play: Scorpion AIO Launcher
 
 **[Download Scorpion AIO Launcher Setup](https://github.com/Wallsy19/scorpion-emu/releases/latest)**
@@ -43,11 +48,42 @@ It is a **work in progress**: the settings are a first guess from one PC, and
 every report makes them better. Windows SmartScreen or an antivirus may warn
 about it (new, not code-signed, and an emulator rewrites program memory): that
 is a false positive, and the release page gives the SHA-256 to check. If you are
-not sure, don't use it. The launcher is open source too: its code is in
-[extras/scorpion-launcher](extras/scorpion-launcher), with how to build it, and
-the emulator inside is this repository.
+not sure, don't use it. The launcher is open source too: 0.2.2 and the emulator
+in it are this repository at the tag
+[v0.2.2](https://github.com/Wallsy19/scorpion-emu/tree/v0.2.2).
 
-## Where it stands (2026-12-17)
+## Next: launcher 0.3.0, on a new engine
+
+The launcher's source in [extras/scorpion-launcher](extras/scorpion-launcher) is
+already the next version. It runs our modified build of
+[VODKA](https://github.com/skuza-oss/vodka) 0.9.0 by skuza, from the branch
+[`scorpion-next`](https://github.com/Wallsy19/scorpion-emu/tree/scorpion-next).
+That is not an official VODKA release: please report problems here, not there.
+**There is no download yet**, and it has run on one PC so far (RTX 2060 6 GB,
+Windows 10).
+
+- **PLAY and Dev launch start the same program.** Dev launch adds a console
+  window, numbers on the picture and a fuller log. One preload serves both.
+- **One storage folder** holds the emulator, prepared shaders, saves, settings,
+  logs and mods. One you already have is found and used as it is, so nothing is
+  prepared twice.
+- **Mods go where this engine loads them**, and Remove puts back the files a mod
+  replaced. Mods of 0.2.2 are not carried over: install those you want again.
+- **Saves of 0.2.2 are copied** into a storage folder that has none; the old
+  ones stay where they are.
+- **F10 is the settings menu in game**, F9 the performance numbers. The F1 menu
+  and the Scorpion menu (F4) belong to 0.2.2.
+- **Keep 16 GB free** on the storage folder's drive. With less, the engine
+  clears its saved textures at the next start and stops adding to them; they
+  come back as you play once there is room.
+
+How to build it, and what lies where:
+[extras/scorpion-launcher/README.md](extras/scorpion-launcher/README.md).
+
+**The rest of this page describes the release, 0.2.2, and the engine in this
+branch.**
+
+## Where it stands: 0.2.2 (2026-12-17)
 
 Boots, menus, the open world and missions are playable (on foot, driving,
 gunfights). Sessions of two hours and more in the city close normally: the
@@ -189,6 +225,8 @@ Tell us if you still get one:
   and its passes are skipped. They draw nothing on screen and cost no card time.
 
 ### What we are working towards
+
+New work goes into the next engine (above); the aims are the same.
 
 1. **No lost card in sessions over two hours**: card memory kept near its
    budget late in a session, by emptying texture blocks that hold only a few
@@ -743,6 +781,10 @@ and VIctory-MA's mod exports (written anew here). The launcher's mod list is
 links. DLSS, FSR 3 and XeSS are
 loaded at run time from NVIDIA's, AMD's and Intel's own files and are not part
 of this repository.
+
+The next version's engine is a modified [VODKA](https://github.com/skuza-oss/vodka)
+0.9.0 by skuza (GPL-3.0-or-later), itself a fork of `larp`; its credits are kept
+in the branch `scorpion-next`.
 
 ## License
 

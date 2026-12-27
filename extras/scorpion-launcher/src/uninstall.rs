@@ -1,5 +1,5 @@
 //! Windows' "Uninstall" (Settings > Apps): shortcuts, the app list entry, the unpacked
-//! emulator and this exe go; the emulator's settings, saves and caches stay.
+//! emulator of older versions and this exe go; the storage folder (saves, settings, shaders, mods) stays.
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -10,10 +10,11 @@ const NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn run(launcher_data: &Path) {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+    let storage = crate::load_list("storage").pop().map_or_else(|| "the storage folder".to_owned(), |p| p.display().to_string());
     let ask = MessageDialog::new()
         .set_level(MessageLevel::Info)
         .set_title("Uninstall Scorpion AIO Launcher")
-        .set_description("Remove Scorpion AIO Launcher from this PC?\n\nYour game, saves, settings and shader cache (in %LOCALAPPDATA%\\victory) are not touched.")
+        .set_description(format!("Remove Scorpion AIO Launcher from this PC?\n\nYour game is not touched, nor is {storage}: saves, settings, shaders and mods."))
         .set_buttons(MessageButtons::YesNo)
         .show();
     if ask != MessageDialogResult::Yes {

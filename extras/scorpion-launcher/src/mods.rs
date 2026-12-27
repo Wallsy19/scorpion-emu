@@ -1,11 +1,10 @@
 //! The Mods section: the community's mods as PortWatch lists them
 //! (https://portwatch-vi.xyz/mods/), each with its authors, its PortWatch page
 //! and its source. The list is PortWatch's public `data/mods.json`; mods
-//! PortWatch has taken down are left out. Nothing is downloaded or installed
-//! from here: each mod's own page says how to install it.
+//! PortWatch has taken down are left out. `install` puts them in.
 
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 /// PortWatch's mods page, credited as the source of the list.
@@ -153,129 +152,6 @@ pub fn parse(text: &str) -> Option<Vec<Mod>> {
             })
             .collect(),
     )
-}
-
-// ---------------------------------------------------------------- other emulators
-
-/// Another emulator on this PC. Its mods load in ours where they are (the
-/// emulator's `VICTORY_MODS_FROM`), by its own folder rules.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Other {
-    pub exe: PathBuf,
-    pub kind: &'static str,
-    /// `.dll` and `.asi` files in its mods folders.
-    pub mods: usize,
-    /// VISE is installed beside it.
-    pub vise: bool,
-}
-
-/// What kind of emulator an exe is, by its name: larp (and its builds,
-/// `larp-*.exe`), VODKA, or another VIctory build.
-pub fn other_kind(file_name: &str) -> Option<&'static str> {
-    let n = file_name.to_ascii_lowercase();
-    if !n.ends_with(".exe") {
-        return None;
-    }
-    if n == "vodka.exe" {
-        return Some("VODKA");
-    }
-    if n == "victory.exe" {
-        return Some("VIctory");
-    }
-    let helper = ["launcher", "setup", "install", "update", "uninst", "crash", "report"].iter().any(|w| n.contains(w));
-    (n.starts_with("larp") && !helper).then_some("larp")
-}
-
-fn local() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from)
-}
-
-/// An emulator's own mods folders, by its rules (as the emulator reads them):
-/// `mods` beside its exe, and beside its `bin` folder when the exe is in one;
-/// larp's `%LOCALAPPDATA%\larp\mods`, VODKA's `%LOCALAPPDATA%\VODKA\mods`.
-/// (A VIctory build's `%LOCALAPPDATA%\victory\mods` is ours too, so not
-/// counted as its own.)
-pub fn other_mods_folders(exe: &Path, local: Option<&Path>) -> Vec<PathBuf> {
-    let Some(dir) = exe.parent() else { return Vec::new() };
-    let mut dirs = vec![dir.join("mods")];
-    if dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"))
-        && let Some(up) = dir.parent()
-    {
-        dirs.push(up.join("mods"));
-    }
-    let kind = exe.file_name().and_then(|n| other_kind(&n.to_string_lossy()));
-    if let Some(local) = local {
-        match kind {
-            Some("larp") => dirs.push(local.join("larp").join("mods")),
-            Some("VODKA") => dirs.push(local.join("VODKA").join("mods")),
-            _ => {}
-        }
-    }
-    dirs
-}
-
-fn mod_files(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.path().is_file() && e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("dll") || x.eq_ignore_ascii_case("asi")))
-                .count()
-        })
-        .unwrap_or(0)
-}
-
-/// What an emulator's exe has for ours: its kind, its mods, VISE beside it.
-pub fn describe(exe: &Path) -> Option<Other> {
-    let kind = other_kind(&exe.file_name()?.to_string_lossy())?;
-    let dir = exe.parent()?;
-    let mut seen = std::collections::HashSet::new();
-    let mods = other_mods_folders(exe, local().as_deref())
-        .into_iter()
-        .filter(|d| seen.insert(d.to_string_lossy().to_lowercase()))
-        .map(|d| mod_files(&d))
-        .sum();
-    let vise = dir.join("vise_core.dll").is_file() && dir.join("xinput1_4.dll").is_file();
-    Some(Other { exe: exe.to_path_buf(), kind, mods, vise })
-}
-
-/// Looks for other emulators on `drives` and in `%LOCALAPPDATA%`, a few
-/// folders deep (names only, as the game search), leaving out `skip` (our
-/// own emulator's folders). Stops after a minute.
-pub fn find_others(drives: Vec<PathBuf>, skip: &[PathBuf]) -> Vec<Other> {
-    const SKIP: [&str; 21] = [
-        "windows", "programdata", "appdata", "system volume information", "$recycle.bin", "recovery", "node_modules", ".git",
-        "target", "perflogs", "msocache", "windowsapps", "temp", "microsoft", "packages", "google", "mozilla", "nvidia",
-        "nvidia corporation", "d3dscache", "crashdumps",
-    ];
-    let skip: Vec<String> = skip.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
-    let start = std::time::Instant::now();
-    let mut queue: std::collections::VecDeque<(PathBuf, u32)> = drives.into_iter().chain(local()).map(|d| (d, 0)).collect();
-    let mut found: Vec<Other> = Vec::new();
-    while let Some((dir, depth)) = queue.pop_front() {
-        if start.elapsed().as_secs() > 60 {
-            break;
-        }
-        if skip.contains(&dir.to_string_lossy().to_lowercase()) {
-            continue;
-        }
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let Ok(ft) = e.file_type() else { continue };
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            if ft.is_file() {
-                if other_kind(&name).is_some()
-                    && let Some(o) = describe(&e.path())
-                    && !found.iter().any(|f| f.exe == o.exe)
-                {
-                    found.push(o);
-                }
-            } else if ft.is_dir() && depth < 5 && !SKIP.contains(&name.as_str()) && !name.starts_with('$') {
-                queue.push_back((e.path(), depth + 1));
-            }
-        }
-    }
-    found.sort_by(|a, b| b.mods.cmp(&a.mods).then_with(|| a.exe.cmp(&b.exe)));
-    found
 }
 
 /// Just enough JSON for PortWatch's list (no new dependency).
@@ -506,22 +382,5 @@ mod tests {
         ]}"#;
         let names: Vec<String> = parse(text).unwrap().into_iter().map(|m| m.name).collect();
         assert_eq!(names, ["VISE"]);
-    }
-
-    #[test]
-    fn other_emulators_by_name_and_their_mods_folders() {
-        assert_eq!(other_kind("larp.exe"), Some("larp"));
-        assert_eq!(other_kind("larp-coop.exe"), Some("larp"));
-        assert_eq!(other_kind("LarpCity Launcher.exe"), None);
-        assert_eq!(other_kind("VODKA.EXE"), Some("VODKA"));
-        assert_eq!(other_kind("victory.exe"), Some("VIctory"));
-        assert_eq!(other_kind("larp.dll"), None);
-        let local = Path::new("L:\\local");
-        assert_eq!(
-            other_mods_folders(Path::new("E:\\Larp\\bin\\larp.exe"), Some(local)),
-            [PathBuf::from("E:\\Larp\\bin\\mods"), PathBuf::from("E:\\Larp\\mods"), PathBuf::from("L:\\local\\larp\\mods")]
-        );
-        assert_eq!(other_mods_folders(Path::new("D:\\VODKA\\vodka.exe"), Some(local)), [PathBuf::from("D:\\VODKA\\mods"), PathBuf::from("L:\\local\\VODKA\\mods")]);
-        assert_eq!(other_mods_folders(Path::new("F:\\fork\\victory.exe"), Some(local)), [PathBuf::from("F:\\fork\\mods")]);
     }
 }
