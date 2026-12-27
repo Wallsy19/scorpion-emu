@@ -1,4 +1,4 @@
-# Scorpion EMU, next engine (work in progress)
+# Scorpion EMU's engine since 0.3.0 (work in progress)
 
 **This is an unofficial, modified version of [VODKA](https://github.com/skuza-oss/vodka) 0.9.0 by skuza**, which is
 itself a fork of `larp`. It is not made, checked or supported by the VODKA project: please don't report problems with it
@@ -6,8 +6,9 @@ there. All credit for the engine goes to VODKA, `larp` and the people named in t
 under the same licence, [GPL-3.0-or-later](LICENSE).
 
 Changed by Wallsy19 since 2026-12-22. The goal is a steady frame rate in busy places on cards with little memory, first
-of all an RTX 2060 with 6 GB, without giving up picture quality. There is no download of this version yet, only its
-source. The released Scorpion launcher is on the [main branch](https://github.com/Wallsy19/scorpion-emu).
+of all an RTX 2060 with 6 GB, without giving up picture quality. The Scorpion AIO Launcher carries this engine since
+0.3.0: [download](https://github.com/Wallsy19/scorpion-emu/releases/latest), [the launcher's source and how to build it
+all](https://github.com/Wallsy19/scorpion-emu/tree/main/extras/scorpion-launcher).
 
 What is different from VODKA 0.9.0:
 
@@ -18,6 +19,7 @@ What is different from VODKA 0.9.0:
 | The frame's spare memory stays on the card | `LARP_KEEP_FRAME_HEAP` | on under 10 GB |
 | Starting the game only reads the NVIDIA driver profile and no longer changes it | `LARP_NV_PROFILE_WRITE=1` writes it as before | reads only |
 | A log line says when card memory that belongs to no pool has moved | none | on |
+| The program and its window have the Scorpion logo, and the program's details name this version | none | on |
 
 It has been tried on one PC only (RTX 2060 6 GB, Windows 10). Everything below this line is VODKA's own README; its
 downloads, website and chat are VODKA's, not this version's.

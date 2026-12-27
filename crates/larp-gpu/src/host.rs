@@ -25053,6 +25053,8 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             hInstance: instance.into(),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            // The program's own (apps/larp/build.rs); a program without one has none, as before.
+            hIcon: LoadIconW(Some(instance.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassExW(&class);

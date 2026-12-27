@@ -29,6 +29,8 @@ use std::time::SystemTime;
 
 #[path = "build_support/shader_output.rs"]
 mod shader_output;
+#[path = "build_support/resources.rs"]
+mod resources;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -37,6 +39,8 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
+    println!("cargo:rerun-if-changed=build_support/resources.rs");
+    resources::embed("scorpion.ico", "Scorpion EMU (modified VODKA)", "vodka.exe");
     replacements();
     build_id();
 }
