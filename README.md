@@ -85,29 +85,33 @@ do.
 Real frames a second on an RTX 2060 6 GB, Ryzen 5 5600X and 32 GB of RAM.
 Frame generation doubles what you see, and the title's own limit is 30:
 
-| View (draws a frame) | Card within its memory | Card over its memory |
-| --- | --- | --- |
-| Light: country, interiors (1,000-4,000) | ~29 | ~26 |
-| Town (4,000-6,000) | ~28 | ~19 |
-| City (6,000-8,000) | ~27 | ~17 |
-| Busy city (over 8,000) | not reached | ~14 |
+| View (draws a frame) | Card within its memory | Card over its memory | Longest drive, after 90 minutes |
+| --- | --- | --- | --- |
+| Light: country, interiors (1,000-4,000) | ~29 | ~27 | ~23 |
+| Town (4,000-6,000) | ~28 | ~20 | ~17 |
+| City (6,000-8,000) | ~27 | ~18 | ~15 |
+| Busy city (over 8,000) | not reached | ~16 | ~13 |
 
-Left: two short drives on 2026-12-25 and 12-27, about 15 minutes in all. Right:
-a 37-minute drive on 2026-12-24 with the same emulator and two of its switches
-set otherwise. Series S profile, DLSS Balanced to 1920x1080, texture detail two
-levels down, draw distance 70%, people and traffic 75% (all in F10). One PC's
-results from the emulator's own log, not checked by anyone else.
+Averages. The first column is from two short drives on 2026-12-25 and 12-27,
+about 15 minutes in all; the second from three drives with 0.3.0 on 12-27 and
+12-28, 6 hours 20 minutes in all; the third from the last part of the longest of
+those. Series S profile, DLSS Balanced to 1920x1080, texture detail two levels
+down, draw distance 70%, people and traffic 75% (all in F10). One PC's results
+from the emulator's own log, not checked by anyone else.
 
 ## Known bugs
 
-As of 2026-12-27, on the RTX 2060:
+As of 2026-12-28, on the RTX 2060:
 
 - **Busy places slow down once the card's memory is full**, which a 6 GB card
-  reaches in long drives (the right column above). An earlier test build fell to
-  2-3 fps for spells after 25 minutes; the 37-minute drive since had none.
-- **Long sessions are not proven.** The longest drive with this version's engine
-  was those 37 minutes. VODKA 0.9.0 without our changes lost the card once on
-  this PC after 74 minutes; the cause is not known.
+  reaches within minutes (the second column above).
+- **It can get slower the longer you play.** The longest drive lost about a
+  quarter of its speed after 90 minutes (the third column). The cause is not
+  known yet; restarting the game may bring the speed back.
+- **Long sessions**: 0.3.0 ran for 3 hours 14 minutes and for 2 hours 16 minutes
+  at a stretch without a crash, on this one PC. VODKA 0.9.0 without our changes
+  lost the card here once after 74 minutes; that has not come back, but its
+  cause was never found.
 - **Close the game from its own window** (the X, or Alt+F4), not with Task
   Manager: it then finishes writing its saves and shaders.
 - **Mods**: few have been tried with this engine. Packages in `.7z` or `.vmod`,
@@ -125,8 +129,8 @@ see. Questions and ideas are welcome in
 What we are working towards:
 
 1. **Less card memory for the same picture**, so that busy places keep the speed
-   of the left column on a 6 GB card.
-2. **Long sessions** that end only when you end them.
+   of the first column on a 6 GB card.
+2. **Long sessions** that keep their speed and end only when you end them.
 
 ## Mods and scripts
 
