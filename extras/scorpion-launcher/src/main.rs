@@ -37,7 +37,8 @@ fn open_link(url: &str) {
 }
 
 /// What this version brings, shown under "What's new" (open the first time it starts).
-const NEWS: [&str; 5] = [
+const NEWS: [&str; 6] = [
+    "0.3.1: less video memory in use on NVIDIA cards with 8 GB or less. Shaders that were not used for minutes make room for new ones. Dev launch now also notes once a minute what builds up on long drives. Your prepared shaders, saves and mods stay as they are.",
     "0.3.0: a new engine. PLAY and Dev launch now run Scorpion on VODKA's engine, with our own changes for cards with little memory. Thank you to VODKA's authors.",
     "Everything lies in one storage folder: prepared shaders, saves, settings and mods (see Game and emulator). One you already have is found and used as it is, so nothing is prepared twice.",
     "Mods install to where this engine loads them, and the build made for it is picked. Mods of the older Scorpion stay in its own folder: install those you want again from the list.",
@@ -919,6 +920,9 @@ impl App {
             series_s: self.choice.series_s,
             rtx: matches!(self.specs.gpu_kind(), GpuKind::NvidiaRtx(_)),
             small_card: vram_gb(&self.specs) <= 8,
+            nvidia: self.specs.gpu_kind() != GpuKind::Other,
+            // (0: Windows did not say)
+            windows_10: (1..22000).contains(&self.specs.win_build),
             dev: how == Start::Dev,
         };
         let started = engine::new_log(&self.place, run.dev).and_then(|log| match how {

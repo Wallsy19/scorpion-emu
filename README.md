@@ -45,7 +45,7 @@ not sure, don't use it, or build it from the source.
   old ones stay where they are.
 - **Install your mods again** from the list: they go to another place now.
 - The F1 menu and the Scorpion menu (F4) belong to the old engine. F10 takes
-  their place for settings; there is no mod menu of ours in 0.3.0.
+  their place for settings; there is no mod menu of ours since 0.3.0.
 - 0.2.2 is still on the
   [releases page](https://github.com/Wallsy19/scorpion-emu/releases).
 
@@ -78,40 +78,48 @@ play once there is room.
 | GTX 10 and older | cannot run the game: no mesh shaders |
 
 VODKA itself asks for 8 GB of video memory. Our changes are there to make 6 GB
-do.
+do. On NVIDIA cards with 8 GB or less the launcher turns them on by itself:
+
+- Shaders that were not used for minutes make room for new ones, once the card
+  is short of memory.
+- On Windows 10, some 325 MB less is in use if the PC has Resizable BAR and
+  Windows' developer mode is on. This is optional: the launcher does not change
+  either, and without them nothing is different.
 
 ## What to expect
 
 Real frames a second on an RTX 2060 6 GB, Ryzen 5 5600X and 32 GB of RAM.
 Frame generation doubles what you see, and the title's own limit is 30:
 
-| View (draws a frame) | Card within its memory | Card over its memory | Longest drive, after 90 minutes |
-| --- | --- | --- | --- |
-| Light: country, interiors (1,000-4,000) | ~29 | ~27 | ~23 |
-| Town (4,000-6,000) | ~28 | ~20 | ~17 |
-| City (6,000-8,000) | ~27 | ~18 | ~15 |
-| Busy city (over 8,000) | not reached | ~16 | ~13 |
+| View (draws a frame) | Real fps |
+| --- | --- |
+| Light: country, interiors (1,000-4,000) | ~28 |
+| Town (4,000-6,000) | ~22 |
+| City (6,000-8,000) | ~20 |
+| Busy city (over 8,000) | ~16 |
 
-Averages. The first column is from two short drives on 2026-12-25 and 12-27,
-about 15 minutes in all; the second from three drives with 0.3.0 on 12-27 and
-12-28, 6 hours 20 minutes in all; the third from the last part of the longest of
-those. Series S profile, DLSS Balanced to 1920x1080, texture detail two levels
-down, draw distance 70%, people and traffic 75% (all in F10). One PC's results
-from the emulator's own log, not checked by anyone else.
+Averages of two drives of about an hour each on 2026-12-29 and 12-30, with the
+memory changes above on (Resizable BAR and developer mode too). Series S
+profile, DLSS Balanced to 1920x1080, texture detail two levels down, draw
+distance 70%, people and traffic 75% (all in F10). One PC's results from the
+emulator's own log, not checked by anyone else.
 
 ## Known bugs
 
-As of 2026-12-28, on the RTX 2060:
+As of 2026-12-30, on the RTX 2060:
 
-- **Busy places slow down once the card's memory is full**, which a 6 GB card
-  reaches within minutes (the second column above).
-- **It can get slower the longer you play.** The longest drive lost about a
-  quarter of its speed after 90 minutes (the third column). The cause is not
-  known yet; restarting the game may bring the speed back.
-- **Long sessions**: 0.3.0 ran for 3 hours 14 minutes and for 2 hours 16 minutes
-  at a stretch without a crash, on this one PC. VODKA 0.9.0 without our changes
-  lost the card here once after 74 minutes; that has not come back, but its
-  cause was never found.
+- **Busy places are slower once the card's memory is full**, which a 6 GB card
+  reaches within minutes.
+- **It can get slower the longer you play, but not always.** Of the two drives
+  above, one lost about a quarter of its speed in busy places within the hour
+  and the other lost none. With 0.3.0 a drive of 3 hours 14 minutes lost about a
+  quarter after 90 minutes. The cause is not known yet; restarting the game may
+  bring the speed back. **Dev launch** now notes once a minute what builds up, so
+  a report of a long, slowing drive helps us find it.
+- **Long sessions**: the changes of 0.3.1 have run for about an hour at a
+  stretch, twice, without a crash; 0.3.0 ran for 3 hours 14 minutes. VODKA 0.9.0
+  without our changes lost the card here once after 74 minutes; that has not come
+  back, but its cause was never found.
 - **Close the game from its own window** (the X, or Alt+F4), not with Task
   Manager: it then finishes writing its saves and shaders.
 - **Mods**: few have been tried with this engine. Packages in `.7z` or `.vmod`,
@@ -128,8 +136,8 @@ see. Questions and ideas are welcome in
 
 What we are working towards:
 
-1. **Less card memory for the same picture**, so that busy places keep the speed
-   of the first column on a 6 GB card.
+1. **Less card memory for the same picture**, so that busy places run on a 6 GB
+   card as fast as they do before its memory is full.
 2. **Long sessions** that keep their speed and end only when you end them.
 
 ## Mods and scripts

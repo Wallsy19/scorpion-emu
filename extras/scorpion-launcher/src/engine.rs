@@ -202,6 +202,8 @@ pub struct Run<'a> {
     pub rtx: bool,
     /// 8 GB of video memory or less.
     pub small_card: bool,
+    pub nvidia: bool,
+    pub windows_10: bool,
     pub dev: bool,
 }
 
@@ -247,6 +249,15 @@ impl Run<'_> {
             set("LARP_INDIRECT_ADAPTIVE_SPLIT", "1".into());
             set("LARP_RESIDENCY_IDLE_LOW", "1".into());
             set("LARP_TEX_BLOCK_MB", "16".into());
+            if self.nvidia {
+                // Shaders not drawn for minutes make room for others. About NVIDIA's driver, and tried there alone.
+                set("LARP_SHADER_ROOM", "1".into());
+                if self.windows_10 {
+                    // Some 325 MB less on the card with Resizable BAR and Windows' developer mode on; nothing changes
+                    // without them. Newer Windows has this by itself, and more of it.
+                    set("LARP_GPU_UPLOAD_OLD_WINDOWS", "1".into());
+                }
+            }
         }
         if self.dev {
             for (k, v) in DEV {
@@ -274,9 +285,11 @@ impl Run<'_> {
     }
 }
 
-/// What Dev launch adds: the memory account, the numbers on the picture, and what each hitch waited for.
+/// What Dev launch adds: the memory account, the numbers on the picture, what each hitch waited for, and
+/// once a minute what builds up while the game runs (it times the card for 4 seconds of each).
 /// None of them changes a pipeline, so it uses all that PLAY prepared.
-const DEV: [(&str, &str); 3] = [("LARP_MEM_LOG", "1"), ("LARP_PERF_OVERLAY", "1"), ("LARP_LOG_HITCH_DETAIL", "1")];
+const DEV: [(&str, &str); 4] =
+    [("LARP_MEM_LOG", "1"), ("LARP_PERF_OVERLAY", "1"), ("LARP_LOG_HITCH_DETAIL", "1"), ("LARP_LOG_BUILDUP", "1")];
 
 /// The `LARP_NAME=value` lines of the player's own switches.
 pub fn own_switches(text: &str) -> Vec<(String, String)> {
@@ -667,7 +680,7 @@ mod tests {
     }
 
     fn run<'a>(place: &'a Place, exe: &'a Path, dev: bool) -> Run<'a> {
-        Run { place, exe, game: Path::new("E:\\Games\\Title\\game.exe"), series_s: true, rtx: true, small_card: true, dev }
+        Run { place, exe, game: Path::new("E:\\Games\\Title\\game.exe"), series_s: true, rtx: true, small_card: true, nvidia: true, windows_10: true, dev }
     }
 
     #[test]
@@ -679,7 +692,7 @@ mod tests {
         let (play, dev) = (run(&place, &exe, false).environment(), run(&place, &exe, true).environment());
         // The engine's list of switches that change no pipeline has every one of the difference.
         let more: Vec<&str> = dev.iter().filter(|(k, v)| play.get(*k) != Some(*v)).map(|(k, _)| k.as_str()).collect();
-        assert_eq!(more, ["LARP_LOG_HITCH_DETAIL", "LARP_MEM_LOG", "LARP_PERF_OVERLAY"]);
+        assert_eq!(more, ["LARP_LOG_BUILDUP", "LARP_LOG_HITCH_DETAIL", "LARP_MEM_LOG", "LARP_PERF_OVERLAY"]);
         assert!(play.keys().all(|k| dev.contains_key(k)));
         assert_eq!(play["LARP_CACHE_DIR"], place.cache().into_os_string());
         assert_eq!(play["LARP_GAME_DIR"], "E:\\Games\\Title");
@@ -689,6 +702,21 @@ mod tests {
         assert!(!play.contains_key("PATH"));
         let args = run(&place, &exe, false).play_args();
         assert_eq!(args, ["run", "E:\\Games\\Title\\game.exe", "--execute", "--console", "series-s"]);
+    }
+
+    #[test]
+    fn the_memory_switches_go_only_where_they_were_tried() {
+        let t = Temp::new("room");
+        let place = Place::new(&t.0);
+        let exe = place.exe();
+        let has = |small_card, nvidia, windows_10| {
+            let e = Run { small_card, nvidia, windows_10, ..run(&place, &exe, false) }.environment();
+            (e.contains_key("LARP_SHADER_ROOM"), e.contains_key("LARP_GPU_UPLOAD_OLD_WINDOWS"))
+        };
+        assert_eq!(has(true, true, true), (true, true));
+        assert_eq!(has(true, true, false), (true, false));
+        assert_eq!(has(true, false, true), (false, false));
+        assert_eq!(has(false, true, true), (false, false));
     }
 
     #[test]

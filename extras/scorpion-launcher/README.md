@@ -10,8 +10,9 @@ the setup's SHA-256.
 It carries the engine of branch `scorpion-next`: this project's modified build of
 VODKA (GPL-3.0-or-later), not an official VODKA release. **PLAY** starts it with
 no window of its own but the game's. **Dev launch** starts the same program with
-its console window, the numbers on the picture and a fuller log, and can fill out
-a report (user and PC names taken out). Both use the same shaders, saves, mods
+its console window, the numbers on the picture and a fuller log (once a minute also
+what builds up while the game runs), and can fill out a report (user and PC names
+taken out). Both use the same shaders, saves, mods
 and settings, so neither needs a preload of its own.
 
 ## Storage folder
