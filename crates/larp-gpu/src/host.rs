@@ -4092,11 +4092,80 @@ fn hybrid_adapter_selection_prefers_discrete_and_preserves_dxgi_order() {
     assert_eq!(prefer_discrete::<u32>([]), None);
 }
 
+/// Asks the runtime for card memory the CPU maps (`GPUUploadHeapSupported`)
+/// on a Windows older than it is supported on, with
+/// `LARP_GPU_UPLOAD_OLD_WINDOWS=1`. Before the first device: the call takes
+/// away the ones there are.
+///
+/// Windows 10 says no by itself whatever the card and driver can do. Asked
+/// this way it was there on an RTX 2060 with an 8 GB window onto the card
+/// (22H2, driver 610.47): written at 10.5 GB/s and read right by the card, at
+/// 1 us for each read by the CPU. Windows allows the call only with its
+/// developer mode on; without it nothing changes.
+///
+/// (Darner, GPL-3.0, after SergeAx's PR 859 there; the code is ours.)
+///
+/// With `1` only the small buffers use it that are packed together there
+/// (`crate::directslab`): some 325 MB less on a 6 GB card. With `all`
+/// everything does that would on a newer Windows. In a drive with all of it
+/// (RTX 2060, 2026-12-28) preparing 1,000 draws took some 2.0 ms against 1.4.
+/// Which part of it costs that is not known: a small write there takes the CPU
+/// 10 to 15 ns more, a read 1 us.
+fn ask_for_upload_heaps() {
+    /// `D3D12GPUUploadHeapsOnUnsupportedOS` of `d3d12.h`.
+    const FEATURE: windows::core::GUID = windows::core::GUID::from_u128(0x45dc51f3_767f_4588_b206_0baa2b16fbae);
+    static ASK: std::sync::Once = std::sync::Once::new();
+    ASK.call_once(|| {
+        if old_windows_upload() == OldWindowsUpload::Off {
+            return;
+        }
+        // SAFETY: one feature that takes no configuration.
+        match unsafe { D3D12EnableExperimentalFeatures(1, &FEATURE, None, None) } {
+            Ok(()) => tracing::info!("host device: asked for card memory the CPU maps on this Windows"),
+            Err(e) => tracing::warn!(error = %e, "host device: no card memory the CPU maps on this Windows (its developer mode may be off)"),
+        }
+    });
+}
+
+/// What `LARP_GPU_UPLOAD_OLD_WINDOWS` asks for ([`ask_for_upload_heaps`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OldWindowsUpload {
+    Off,
+    /// Only what `crate::directslab` packs.
+    SmallBuffers,
+    All,
+}
+
+impl OldWindowsUpload {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("1") => Self::SmallBuffers,
+            Some("all") => Self::All,
+            _ => Self::Off,
+        }
+    }
+}
+
+fn old_windows_upload() -> OldWindowsUpload {
+    static ASKED: OnceLock<OldWindowsUpload> = OnceLock::new();
+    *ASKED.get_or_init(|| OldWindowsUpload::parse(std::env::var("LARP_GPU_UPLOAD_OLD_WINDOWS").ok().as_deref()))
+}
+
+#[test]
+fn old_windows_upload_is_off_unless_asked_for() {
+    for off in [None, Some(""), Some("0"), Some("yes")] {
+        assert_eq!(OldWindowsUpload::parse(off), OldWindowsUpload::Off, "{off:?}");
+    }
+    assert_eq!(OldWindowsUpload::parse(Some(" 1 ")), OldWindowsUpload::SmallBuffers);
+    assert_eq!(OldWindowsUpload::parse(Some("all")), OldWindowsUpload::All);
+}
+
 fn checked_device(
     adapter: &IDXGIAdapter1,
     vendor: u32,
     usage: HostUse,
 ) -> Result<(ID3D12Device, bool), DeviceFailure> {
+    ask_for_upload_heaps();
     if crate::vendor::Vendor::from(vendor) == crate::vendor::Vendor::Nvidia {
         // NVIDIA's interposers and profile must be ready before its device.
         static PREPARE: std::sync::Once = std::sync::Once::new();
@@ -22041,6 +22110,7 @@ impl Meter {
         self.plots.frame();
         crate::list::thin_frame(now);
         crate::overlay::perf::frame();
+        crate::buildup::frame(now);
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -23493,6 +23563,13 @@ impl Host {
     }
 
     pub(crate) fn card_mapped_supported(&self) -> bool {
+        old_windows_upload() != OldWindowsUpload::SmallBuffers && self.direct_slab_supported()
+    }
+
+    /// Whether the device has such heaps at all: the small buffers
+    /// (`crate::directslab`) take them also where the rest is asked not to
+    /// ([`ask_for_upload_heaps`]).
+    pub(crate) fn direct_slab_supported(&self) -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
@@ -23504,7 +23581,9 @@ impl Host {
                     size_of_val(&options) as u32,
                 )
             };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+            let supported = asked.is_ok() && options.GPUUploadHeapSupported.as_bool();
+            tracing::info!(supported, "host device: card memory the CPU maps");
+            supported
         })
     }
 
@@ -23516,6 +23595,9 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
+        if !self.card_mapped_supported() {
+            return None;
+        }
         self.mapped_buffer(pool, size, uav, None)
     }
 
@@ -23532,7 +23614,7 @@ impl Host {
         uav: bool,
         enhanced: Option<ID3D12Device10>,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        if !self.card_mapped_supported() {
+        if !self.direct_slab_supported() {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };

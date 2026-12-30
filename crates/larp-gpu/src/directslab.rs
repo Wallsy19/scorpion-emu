@@ -332,7 +332,7 @@ fn enabled(host: &crate::host::Host) -> bool {
         // automatic 10 GiB budget threshold does not apply to direct slabs.
         enabled_for(asked, host.adapter_memory())
             && std::env::var("LARP_ALIAS_SHARE").as_deref() != Ok("0")
-            && host.card_mapped_supported()
+            && host.direct_slab_supported()
     })
 }
 
@@ -690,7 +690,7 @@ pub(crate) mod tests {
     #[ignore = "requires a D3D12 adapter with GPU_UPLOAD support"]
     fn d3d12_directslab_gpu_upload_zero_and_reclaim() {
         isolated_gpu_test(|host| {
-            assert!(host.card_mapped_supported());
+            assert!(host.direct_slab_supported());
             assert!(crate::cardmem::share_pool());
             let anchor = alloc(PoolKind::Taken, ALIGN, false).expect("anchor slice");
             let first = alloc(PoolKind::Taken, ALIGN, false).expect("slice to recycle");

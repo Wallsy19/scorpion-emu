@@ -104,14 +104,38 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
+///
+/// Or for the moment ([`window`]).
 #[inline(always)]
 pub(crate) fn times() -> bool {
     static CARDZONES_STATE: AtomicU8 = AtomicU8::new(0);
     static ON: OnceLock<bool> = OnceLock::new();
-    match CARDZONES_STATE.load(Ordering::Relaxed) {
-        0 => times_init(&CARDZONES_STATE, &ON),
-        state => state == 2,
-    }
+    WINDOW.load(Ordering::Relaxed) == OPEN
+        || match CARDZONES_STATE.load(Ordering::Relaxed) {
+            0 => times_init(&CARDZONES_STATE, &ON),
+            state => state == 2,
+        }
+}
+
+/// The sums taken for a few seconds now and then (`LARP_LOG_BUILDUP`,
+/// [`crate::buildup`]): 0 where that is not asked for, else [`SHUT`] or
+/// [`OPEN`].
+static WINDOW: AtomicU8 = AtomicU8::new(0);
+const SHUT: u8 = 1;
+const OPEN: u8 = 2;
+
+/// From here on the sums are taken, or no longer. A list with marks when a
+/// window shuts takes them to its close ([`mark`]), and one that lands after
+/// is still summed. First called, with `false`, before any window: from then
+/// on lists are looked at for marks in every case ([`on`]).
+pub(crate) fn window(open: bool) {
+    WINDOW.store(if open { OPEN } else { SHUT }, Ordering::Relaxed);
+}
+
+/// Whether this run takes the sums in windows.
+#[inline(always)]
+fn windowed() -> bool {
+    WINDOW.load(Ordering::Relaxed) != 0
 }
 
 #[cold]
@@ -130,7 +154,7 @@ fn times_init(state: &AtomicU8, on: &OnceLock<bool>) -> bool {
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || windowed() || times()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -140,9 +164,15 @@ pub(crate) fn draws_by_pipeline() -> bool {
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
-/// pipeline a list marks far more often than for the profiler's zones.
+/// pipeline a list marks far more often than for the profiler's zones. A run
+/// that takes them in windows keeps every list's heap to its end, on cards
+/// short of memory too: fewer, and the report says how many had no room.
 fn limit(timed: bool) -> usize {
-    if timed { 4095 } else { 255 }
+    match (windowed(), timed) {
+        (true, _) => 1023,
+        (_, true) => 4095,
+        _ => 255,
+    }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -278,7 +308,8 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    let timed = times();
+    // (a list marked in a window that has shut since goes on to its close)
+    let timed = times() || (windowed() && list.zones.key.load(Ordering::Relaxed) != 0);
     if !larp_tracy::ON && !timed {
         return;
     }
@@ -684,7 +715,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
-    if times() {
+    if times() || windowed() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
@@ -883,9 +914,27 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
 pub(crate) fn report() {
-    if !times() {
+    if windowed() || !times() {
         return;
     }
+    let frames = said();
+    crate::framewaits::report(frames);
+    crate::tablefill::report(frames);
+    crate::descriptor::stage::ways::report(frames);
+}
+
+/// [`report`] of the window that has shut and landed, without the processor's
+/// side: those counts are of windows too, and not what is asked for.
+pub(crate) fn window_said() {
+    said();
+    // The next window's first list does not stand behind this one's last.
+    for spans in &SPANS {
+        spans.lock().unwrap_or_else(|e| e.into_inner()).reach = 0;
+    }
+}
+
+/// Prints the sums and starts them again; the frames they were over.
+fn said() -> f64 {
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
@@ -981,9 +1030,6 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
-    crate::framewaits::report(frames);
-    crate::tablefill::report(frames);
-    crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \
@@ -991,6 +1037,7 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+    frames
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
@@ -1005,7 +1052,7 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
             return if p.compute { "dispatches" } else { "draws" };
         }
         let names = program_names();
-        let timed = times();
+        let timed = windowed() || times();
         let mut text = String::with_capacity(DRAWS.len() + 32 * p.stages.len());
         if !p.compute {
             text.push_str(DRAWS);

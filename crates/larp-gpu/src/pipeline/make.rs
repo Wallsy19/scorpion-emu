@@ -41,6 +41,7 @@ use super::{Shader, headroom};
 use super::host::{GraphicsState, HostPipeline};
 
 mod prebind;
+pub(crate) mod shaderroom;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
 const TIER_NONE: u8 = 0;
@@ -551,30 +552,8 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        let build = || match &self.base {
-            _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
-                tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
-                None
-            }
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
-                }
-                made
-            }
-        };
-        // Scope both the normal description and the lost-warm-release fallback.
-        let host = || {
-            if super::pso_observer().is_some() {
-                super::host::compiler_guard::with_request(self.key(), startup_active(), &self.asked, build)
-            } else {
-                build()
-            }
-        };
+        // Both the normal description and the lost-warm-release fallback.
+        let host = || self.build_host();
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk` or `super::manifest`): at a
@@ -677,7 +656,17 @@ impl Pending {
             if self.drawn.enabled && let Some(pipeline) = &made {
                 index_pipeline_name(&pipeline.name);
             }
-            let _ = self.made.set(made);
+            // SAFETY: only shared() enables this, and SHARED keeps the Arc
+            // this is in for the run.
+            let lasting = (self.drawn.enabled && shaderroom::enabled())
+                .then(|| unsafe { &*std::ptr::from_ref::<Pending>(self) });
+            if let Some(pipeline) = &mut made {
+                pipeline.owner = lasting;
+            }
+            let listed = lasting.filter(|_| made.is_some());
+            if self.made.set(made).is_ok() && let Some(p) = listed {
+                shaderroom::kept(p);
+            }
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
             // can never miss a wakeup.
@@ -693,6 +682,48 @@ impl Pending {
         if keep {
             self.report_drops();
         }
+    }
+
+    /// Its host pipeline, as described now. What this thread's description
+    /// leaves for the warm manifest is the caller's to take
+    /// ([`forget_described`]).
+    fn build_host(&self) -> Option<HostPipeline> {
+        let build = || match &self.base {
+            _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
+                tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
+                None
+            }
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            Some(base) => {
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                if let Some(p) = &made {
+                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                    #[cfg(feature = "diagnostics")]
+                    crate::draw::quad_variant_made(p.quad_stage);
+                }
+                made
+            }
+        };
+        if super::pso_observer().is_some() {
+            super::host::compiler_guard::with_request(self.key(), startup_active(), &self.asked, build)
+        } else {
+            build()
+        }
+    }
+
+    /// What keeps it from being made again for `old` ([`shaderroom`]), if
+    /// anything does. Its blob is looked for first; then it is made for real
+    /// beside the one that lives, which costs the driver little while both
+    /// share their shaders. Looking for the blob alone was not enough: of
+    /// 4,439 let go in a drive 30 did not come back, and their draws were
+    /// left out.
+    fn not_again(&self, old: &HostPipeline) -> Option<&'static str> {
+        let (mut made, passed) = super::blobs::unless_on_disk(true, || self.build_host());
+        if passed {
+            made = self.build_host();
+        }
+        forget_described();
+        shaderroom::unlike(made.as_ref(), old)
     }
 
     #[cfg(feature = "diagnostics")]

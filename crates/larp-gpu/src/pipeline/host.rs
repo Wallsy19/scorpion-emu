@@ -21,7 +21,7 @@ use windows::core::{Interface, PCSTR};
 use super::{Shader, Translated};
 use super::inline_v2::diagnostics as tracing;
 
-pub(crate) use super::make::{QuadVariant, quad_variant};
+pub(crate) use super::make::{QuadVariant, quad_variant, shaderroom};
 
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
@@ -1015,6 +1015,13 @@ pub(crate) struct FirstBind(AtomicBool);
 /// where the first bind is serialized, so not with
 /// `LARP_PSO_FIRST_BIND_LOCK=0`.
 pub(crate) static FIRST_BINDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What they took, in µs: all, and the longest.
+static FIRST_BIND_US: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// How many first binds there were, their time and the longest's, in µs.
+pub(crate) fn first_binds() -> [u64; 3] {
+    [FIRST_BINDS.load(Relaxed), FIRST_BIND_US[0].load(Relaxed), FIRST_BIND_US[1].load(Relaxed)]
+}
 
 /// Lock stripes for [`FirstBind`]: a power of two.
 const FIRST_BIND_STRIPES: usize = 64;
@@ -1065,31 +1072,80 @@ impl FirstBind {
         // `SetPipelineState` returns nothing and does not call back into the
         // layer, so a poisoned stripe guards nothing broken.
         let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        let start = std::time::Instant::now();
         let result = bind();
         // The ones that waited here for that first bind are none.
         if !self.0.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            FIRST_BINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let us = start.elapsed().as_micros() as u64;
+            FIRST_BINDS.fetch_add(1, Relaxed);
+            FIRST_BIND_US[0].fetch_add(us, Relaxed);
+            FIRST_BIND_US[1].fetch_max(us, Relaxed);
         }
         result
     }
 
-    #[cfg(test)]
-    fn done(&self) -> bool {
+    /// Whether a first bind has returned.
+    pub(crate) fn done(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
-/// Device objects and binding locations produced by the root/PSO builder.
+/// The host's object of a pipeline: what [`shaderroom`] lets go and makes
+/// again, with what holds for that one object.
+pub(crate) struct LivePso {
+    pub(crate) pso: ID3D12PipelineState,
+    /// Pre-cast, as [`BuiltPipeline::root_unk`].
+    pub(crate) unk: Option<windows::core::IUnknown>,
+    /// Whether any thread has finished binding it yet ([`FirstBind`]).
+    pub(crate) first_bind: FirstBind,
+}
+
+/// What the root/PSO builder returns: [`BuiltPipeline`] and its object.
+struct Parts {
+    bind_trace: Option<Box<BindTrace>>,
+    compute: bool,
+    mesh: bool,
+    pso: ID3D12PipelineState,
+    root: ID3D12RootSignature,
+    pso_unk: Option<windows::core::IUnknown>,
+    root_unk: Option<windows::core::IUnknown>,
+    stages: Vec<Stage>,
+    slots: u32,
+    inputs: Arc<[Input]>,
+    input_ranges: [(u8, u8); 32],
+    rects: RectMode,
+    name: Arc<str>,
+    state: String,
+    samples: u32,
+    sample_mask: u32,
+    quad_stage: bool,
+    card_name: std::sync::OnceLock<&'static str>,
+    group_base: Option<(u32, u32)>,
+}
+
+impl Parts {
+    fn split(self) -> (BuiltPipeline, LivePso) {
+        let Parts {
+            bind_trace, compute, mesh, pso, root, pso_unk, root_unk, stages, slots, inputs, input_ranges, rects, name,
+            state, samples, sample_mask, quad_stage, card_name, group_base,
+        } = self;
+        let built = BuiltPipeline {
+            bind_trace, compute, mesh, root, root_unk, stages, slots, inputs, input_ranges, rects, name, state, samples,
+            sample_mask, quad_stage, card_name, group_base,
+        };
+        (built, LivePso { pso, unk: pso_unk, first_bind: FirstBind::default() })
+    }
+}
+
+/// Binding locations and state produced by the root/PSO builder.
 pub(crate) struct BuiltPipeline {
     pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
-    pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`larpcity/larp#4234`).
-    pub(crate) pso_unk: Option<windows::core::IUnknown>,
     pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -1129,8 +1185,10 @@ pub(crate) struct HostPipeline {
     built: BuiltPipeline,
     /// Record-time decisions for the final selection of stages and translations.
     pub(crate) indirect: crate::indirect::PipelineFlags,
-    /// Whether any thread has finished binding the PSO yet ([`FirstBind`]).
-    pub(crate) first_bind: FirstBind,
+    /// The host's object ([`HostPipeline::live`]).
+    pub(crate) live: shaderroom::Kept<LivePso>,
+    /// What makes it again, if it may be let go ([`shaderroom`]).
+    pub(crate) owner: Option<&'static super::make::Pending>,
     pub(crate) static_data_params: u64,
     pub(crate) rtas_params: u64,
     /// Parallel to built.stages, empty unless sharing or content replay needs it.
@@ -1435,7 +1493,7 @@ fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
-fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<BuiltPipeline> {
+fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<Parts> {
     if super::inline_v2::trying_pair() {
         tracing::debug!(?shaders, reason, "inline v2 candidate refused");
         return None;
@@ -1462,14 +1520,14 @@ impl HostPipeline {
             });
         }
         let lean = if guarded { LeanStages::All } else { LeanStages::None };
-        let build = || BuiltPipeline::build(shaders, g, quad, false, lean);
+        let build = || Parts::build(shaders, g, quad, false, lean);
         let inline_only = !guarded && matches!(shaders, [cs] if cs.stage == "compute"
             && (super::inline_cs::enabled() || super::inline_v2::compute())
             && cs.translated().is_some_and(|t| !t.host.has_promotions() && t.plan().inline.is_some()));
         let candidate = if !guarded && !quad && super::inline_v2::graphics()
             && g.is_some_and(|g| g.topology.0 != RECTANGLES)
         {
-            super::inline_v2::try_pair(shaders, |selected| BuiltPipeline::build(selected, g, false, false, lean))
+            super::inline_v2::try_pair(shaders, |selected| Parts::build(selected, g, false, false, lean))
         } else { None };
         let built = match candidate {
             Some(p) => p,
@@ -1477,6 +1535,7 @@ impl HostPipeline {
             None if inline_only => with_inline_retry(build)?,
             None => build()?,
         };
+        let (built, live) = built.split();
         // Derive bind-only metadata after all root-budget and fallback retries.
         for stage in &built.stages {
             stage.plan.promoted_slots.get_or_init(|| {
@@ -1495,8 +1554,36 @@ impl HostPipeline {
         );
         let indirect = crate::indirect::PipelineFlags::new(&built.stages);
         Some(HostPipeline {
-            built, indirect, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,
+            built, indirect, live: shaderroom::Kept::new(live), owner: None, static_data_params, rtas_params, view_uses,
+            share_inputs,
         })
+    }
+
+    /// What tells it from every other pipeline for as long as it lives, also
+    /// when its object is made again.
+    #[inline(always)]
+    pub(crate) fn id(&self) -> usize {
+        super::pipeline_id(&self.built.name) as usize
+    }
+
+    /// Its object, for a bind now: made again here if it was let go. `None`
+    /// if that failed.
+    #[inline]
+    pub(crate) fn live(&self) -> Option<&LivePso> {
+        self.live.get().or_else(|| shaderroom::again(self, 1))
+    }
+
+    pub(crate) fn into_live(self) -> Option<LivePso> {
+        self.live.into_inner()
+    }
+
+    /// Whether `other`'s object runs under this one's root signature and
+    /// bindings: root signatures and translations are kept for the run, so
+    /// the same ones have the same addresses.
+    pub(crate) fn same_layout(&self, other: &HostPipeline) -> bool {
+        self.root.as_raw() == other.root.as_raw()
+            && self.stages.len() == other.stages.len()
+            && self.stages.iter().zip(&other.stages).all(|(a, b)| std::ptr::eq(a.translated(), b.translated()))
     }
 }
 
@@ -1504,7 +1591,7 @@ impl HostPipeline {
 use super::{blobs, quad_mask_stage, samplers};
 mod builder {
 use super::*;
-use super::BuiltPipeline as HostPipeline;
+use super::Parts as HostPipeline;
 use super::tracing::{self, pipeline_host as host};
 
 impl HostPipeline {

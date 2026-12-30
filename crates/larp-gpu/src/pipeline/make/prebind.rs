@@ -39,9 +39,10 @@ fn exercise(
     elapsed: &mut Option<Duration>,
 ) -> Result<Scratch> {
     let mut owner: Option<ID3D12Device> = None;
+    let live = p.live().context("PSO let go")?;
     // SAFETY: the still-private PSO is alive throughout recording. Query its
     // actual device, including when the host is using a device interposer.
-    unsafe { p.pso.GetDevice(&mut owner) }.context("PSO GetDevice")?;
+    unsafe { live.pso.GetDevice(&mut owner) }.context("PSO GetDevice")?;
     let device = owner.context("PSO GetDevice returned no device")?;
     let scratch = if let Some(scratch) = idle {
         ensure!(device == scratch.device, "PSO and prebind list have different devices");
@@ -66,10 +67,10 @@ fn exercise(
     if eligible(pending) {
         // This is the PSO's first bind, so it takes the same turn as a title
         // list's (`FirstBind`). The time is the call's own, without the wait.
-        *elapsed = Some(p.first_bind.run(p.pso.as_raw() as usize, || {
+        *elapsed = Some(live.first_bind.run(live.pso.as_raw() as usize, || {
             let start = Instant::now();
             // SAFETY: an open direct list and a live PSO of its device.
-            unsafe { scratch.list.SetPipelineState(&p.pso) };
+            unsafe { scratch.list.SetPipelineState(&live.pso) };
             start.elapsed()
         }));
     }
@@ -177,7 +178,7 @@ pub(super) fn record(pending: &Pending, p: &mut HostPipeline) {
                 elapsed_us = time.as_micros() as u64,
                 success,
                 kind = if p.compute { "compute" } else { "graphics" },
-                pso = format_args!("{:p}", p.pso.as_raw()),
+                pso = format_args!("{:#x}", p.id()),
                 key = %pending.key(),
                 blob = p.bind_trace.as_deref().map(|trace| trace.blob.as_str()),
                 shaders = %p.name,

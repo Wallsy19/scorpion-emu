@@ -1117,6 +1117,9 @@ struct Structure {
     refitted: bool,
     /// An updated structure: where its newest update's compacted size is written.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// Updates in place since its last full build, a copy's with its source's: each keeps the
+    /// tree of that build ([`standing`]).
+    updates: u32,
 }
 
 impl Structure {
@@ -3103,6 +3106,91 @@ pub(crate) fn memory() -> RtMemory {
     }
 }
 
+/// What the title asked of ray tracing since the start ([`crate::buildup`]). A diagnostics
+/// build's own report takes the counts with it, so a difference of two is kept from going
+/// below nothing.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Asked {
+    pub builds: u64,
+    pub updates: u64,
+    /// Top levels built or updated, and the instances they were given.
+    pub tops: u64,
+    pub instances: u64,
+    pub rehydrates: u64,
+    pub copies: u64,
+}
+
+/// The instances of all top levels built ([`Asked`]).
+static TOP_INSTANCES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn asked() -> Asked {
+    let get = |i: usize| C[i].load(Ordering::Relaxed);
+    Asked {
+        builds: get(C_BUILDS),
+        updates: get(C_UPDATES),
+        tops: get(C_TOPS),
+        instances: TOP_INSTANCES.load(Ordering::Relaxed),
+        rehydrates: get(C_REHYDRATES),
+        copies: get(C_COPIES),
+    }
+}
+
+impl Asked {
+    pub(crate) fn since(&self, before: &Asked) -> Asked {
+        Asked {
+            builds: self.builds.saturating_sub(before.builds),
+            updates: self.updates.saturating_sub(before.updates),
+            tops: self.tops.saturating_sub(before.tops),
+            instances: self.instances.saturating_sub(before.instances),
+            rehydrates: self.rehydrates.saturating_sub(before.rehydrates),
+            copies: self.copies.saturating_sub(before.copies),
+        }
+    }
+}
+
+/// The structures of one level that stand, and the updates they took since they were last
+/// built in full ([`Structure::updates`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Level {
+    pub count: u64,
+    pub bytes: u64,
+    /// Those with an update, the sum of their updates, and the most one has.
+    pub updated: u64,
+    pub updates: u64,
+    pub most: u32,
+    /// Those with 100, 1,000 and 10,000 updates or more.
+    pub often: [u64; 3],
+}
+
+impl Level {
+    fn add(&mut self, bytes: u64, updates: u32) {
+        self.count += 1;
+        self.bytes += bytes;
+        self.updated += u64::from(updates > 0);
+        self.updates += u64::from(updates);
+        self.most = self.most.max(updates);
+        for (n, at) in self.often.iter_mut().zip([100, 1_000, 10_000]) {
+            *n += u64::from(updates >= at);
+        }
+    }
+}
+
+pub(crate) struct Standing {
+    pub bottoms: Level,
+    pub tops: Level,
+}
+
+/// The structures alive, each by its newest build. `None` before the first.
+pub(crate) fn standing() -> Option<Standing> {
+    let guard = map_read();
+    let m = guard.as_ref().filter(|m| !m.is_empty())?;
+    let mut standing = Standing { bottoms: Level::default(), tops: Level::default() };
+    for s in m.values().filter_map(|v| v.latest()) {
+        if s.top { &mut standing.tops } else { &mut standing.bottoms }.add(s.size, s.updates);
+    }
+    Some(standing)
+}
+
 // ---- the title's structure memory ----
 //
 // Lock order: the title's arena lock (taken inside its size and owns entries, `crate::bvh`)
@@ -4259,6 +4347,7 @@ impl Drop for Landed {
                     compacted: None,
                     refitted: false,
                     updated: None,
+                    updates: g.updates,
                 };
                 let old = v.land(c.from_build, data).expect("same standing build under MAP");
                 change_uncompacted(Some(&old), v.submitted.as_deref());
@@ -4642,6 +4731,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compacted,
                 refitted: from.refitted,
                 updated,
+                updates: from.updates,
             });
         }
         l.hold(Box::new(access));
@@ -5843,6 +5933,12 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
             b.structure.compactable = compactable_after_build(b.structure.build_flags, b.updating, prev_compactable);
             b.structure.compacted = compacted;
             b.structure.updated = updated;
+            if b.updating {
+                b.structure.updates = m.get(&b.dest).map_or(0, |s| s.updates).saturating_add(1);
+            }
+            if b.structure.top {
+                TOP_INSTANCES.fetch_add(u64::from(b.desc.Inputs.NumDescs), Ordering::Relaxed);
+            }
             into.recording.put(m, b.dest, into.list, b.structure);
             into.descs.push((b.desc, b.k, at));
             C[b.counter].fetch_add(1, Ordering::Relaxed);
@@ -6204,6 +6300,7 @@ fn record_jobs(
                     compacted: None,
                     refitted: updating,
                     updated: None,
+                    updates: 0,
                 },
             });
         }
@@ -10282,6 +10379,7 @@ mod cpu_overhaul_tests {
             compacted: None,
             refitted: false,
             updated: None,
+            updates: 0,
         }
     }
 
@@ -10400,6 +10498,61 @@ mod cpu_overhaul_tests {
         for at in [overtaken, twice, fresh, 0x7A5E_0000_9000, 0x7A5E_0000_A000] {
             assert!(!active.contains_key(&at), "claims of {at:#x} left");
         }
+    }
+
+    /// Updates add up from one build of a destination to the next, through the real
+    /// `publish_builds`, and a full build starts them again.
+    #[test]
+    fn updates_add_up_until_a_full_build() {
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: count of updates skipped");
+            return;
+        };
+        let resource = warp_buffer(&device).expect("a WARP buffer");
+        // Unique address and list: MAP and COPY_ACCESS are process-wide.
+        let (at, ours) = (0x7A5F_0000_1000u64, 0x7A5F_0001u64);
+        let mut access = ListAccess::new(ours);
+        let (mut writes, mut scratch_len, mut build_memory, mut build_resources) = (Vec::new(), 0u64, Vec::new(), Vec::new());
+        let (mut slots, mut recording, mut descs) = (0u32, Recordings::default(), Vec::new());
+        #[cfg(feature = "diagnostics")]
+        let mut published = Vec::new();
+        let mut seen = Vec::new();
+        for updating in [false, true, true, true, false, true] {
+            assert!(access.write(&mut COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner()), at));
+            let previous = map_read().as_ref().and_then(|m| m.get(&at)).map(|v| v.build);
+            let mut build = accepted(0, at, previous, &resource);
+            build.updating = updating;
+            let mut into = PublishedInto {
+                list: ours,
+                writes: &mut writes,
+                scratch_len: &mut scratch_len,
+                build_memory: &mut build_memory,
+                build_resources: &mut build_resources,
+                slots: &mut slots,
+                recording: &mut recording,
+                descs: &mut descs,
+                #[cfg(feature = "diagnostics")]
+                published: &mut published,
+            };
+            publish_builds(&mut vec![build], &mut into, &mut access);
+            seen.push(map_read().as_ref().unwrap()[&at].updates);
+        }
+        assert_eq!(seen, [0, 1, 2, 3, 0, 1]);
+        drop(recording);
+        drop(access);
+    }
+
+    #[test]
+    fn a_level_sums_its_structures_updates() {
+        let mut level = super::Level::default();
+        for updates in [0, 1, 99, 100, 1_000, 10_000] {
+            level.add(10, updates);
+        }
+        let sums = super::Level { count: 6, bytes: 60, updated: 5, updates: 11_200, most: 10_000, often: [3, 2, 1] };
+        assert_eq!(level, sums);
+        let before = super::Asked { builds: 5, updates: 7, ..Default::default() };
+        let after = super::Asked { builds: 9, updates: 2, ..Default::default() };
+        assert_eq!((after.since(&before).builds, after.since(&before).updates), (4, 0));
     }
 
     /// The final locked pass checks the epoch on every path: a concurrent

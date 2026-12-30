@@ -7067,13 +7067,13 @@ fn trace_graphics_bind(
         blob: trace.blob.as_bytes().try_into().unwrap_or([b'?'; 32]),
         list_id,
         list: list.list.as_raw() as u64,
-        pso: p.pso.as_raw() as u64,
+        pso: p.live().map_or(0, |live| live.pso.as_raw() as u64),
         root: p.root.as_raw() as u64,
         mesh: u8::from(p.mesh),
         prewarmed: u8::from(trace.prewarmed),
         compute_list: u8::from(list.compute),
         compute_pso: u8::from(p.compute),
-        has_pso_unk: u8::from(p.pso_unk.is_some()),
+        has_pso_unk: u8::from(p.live().is_some_and(|live| live.unk.is_some())),
         has_root_unk: u8::from(p.root_unk.is_some()),
         reserved: [0; 2],
     };
@@ -8781,7 +8781,7 @@ impl State {
             self.counted.last_indirect = None;
         }
         if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            crate::cardzones::mark(list, p.id() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
@@ -8807,6 +8807,17 @@ impl State {
             once!("draw or dispatch dropped: a requested descriptor heap is unavailable");
             return false;
         }
+        // Before the list is changed: a pipeline let go (`shaderroom`) is made
+        // again here, and without it there is nothing to run.
+        let live = if self.host_pipeline == p.id() {
+            None
+        } else {
+            let Some(live) = p.live() else {
+                once!("draw or dispatch dropped: its pipeline was let go and could not be made again");
+                return false;
+            };
+            Some(live)
+        };
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -8830,9 +8841,9 @@ impl State {
         } else {
             self.sent.sync_epochs(compute, sent_epochs, p.static_data_params, p.rtas_params);
         }
-        // By host object: a title pipeline released and another made at its
-        // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        // By host pipeline: a title pipeline released and another made at its
+        // address is another one (the list keeps the old one's object).
+        if let Some(live) = live {
             let list_id = list.id();
             if self.kept_list != list_id {
                 self.kept_list = list_id;
@@ -8843,7 +8854,7 @@ impl State {
             // SAFETY: an open list and a live pipeline. A PSO's first bind is
             // not run on two threads at once (`FirstBind`, #2624).
             let set_pipeline = || {
-                p.first_bind.run(p.pso.as_raw() as usize, || unsafe { l.SetPipelineState(&p.pso) })
+                live.first_bind.run(live.pso.as_raw() as usize, || unsafe { l.SetPipelineState(&live.pso) })
             };
             if let Some(trace) = &p.bind_trace {
                 let (bind, elapsed_us) = if compute {
@@ -8858,7 +8869,7 @@ impl State {
                         kind = if compute { "compute" } else { "graphics" },
                         prewarmed = trace.prewarmed,
                         list = list_id,
-                        pso = format_args!("{:p}", p.pso.as_raw()),
+                        pso = format_args!("{:p}", live.pso.as_raw()),
                         blob = %trace.blob,
                         shaders = %p.name,
                         "PSO bind: SetPipelineState"
@@ -8867,12 +8878,12 @@ impl State {
             } else {
                 set_pipeline();
             }
-            self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_pipeline = p.id();
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
             }
-            // The title may release the pipeline before it submits the list.
-            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+            // Its object may be let go before the list has run.
+            self.keep_unk(list, live.pso.as_raw() as usize, live.unk.as_ref());
         }
         // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
         // across all stages (VS/MS + PS) instead of repeating it 2-3 times per draw.
@@ -8943,7 +8954,7 @@ impl State {
         let promoted_cache_on = self.flags.promoted_stage_cache && !crate::shows::stale_any();
         #[cfg(not(feature = "diagnostics"))]
         let promoted_cache_on = self.flags.promoted_stage_cache;
-        let pso_raw = p.pso.as_raw() as usize;
+        let pso_raw = p.id();
         let mut writes_or_replaced = false;
         let mut inputs = ResolveOnce::new(p.share_inputs.then(|| ResolveOnce::scope(self, list)));
         let input_heap = list_ctx.map(|ctx| ctx.0).or_else(|| {
@@ -9727,7 +9738,7 @@ impl State {
         // Only here: a bind given up on above records no dispatch.
         if counting {
             inline_bind::bound(p, compute);
-            let repeat = self.counted.bound(list_id, p.pso.as_raw() as usize);
+            let repeat = self.counted.bound(list_id, p.id());
             crate::tablefill::add(crate::tablefill::N::ComputeRepeat, u64::from(repeat));
         }
         true

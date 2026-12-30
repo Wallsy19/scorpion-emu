@@ -393,6 +393,7 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
     unlisted_moved();
+    crate::pipeline::host::shaderroom::second();
     let force_info = mem_log_enabled();
     if !force_info && !tracing::enabled!(tracing::Level::DEBUG) {
         return;
@@ -447,7 +448,7 @@ fn unlisted_moved() {
         card_mb = used >> 20,
         budget_mb = budget >> 20,
         pipelines = made + loaded,
-        first_binds = crate::pipeline::host::FIRST_BINDS.load(Ordering::Relaxed),
+        first_binds = crate::pipeline::host::first_binds()[0],
         ranked_mb = crate::keepnear::ranked() >> 20,
         pc_shared_mb = shared >> 20,
         frame = crate::frame::current(),
